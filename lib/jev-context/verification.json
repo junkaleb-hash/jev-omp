@@ -1,0 +1,25 @@
+{
+  "upstreamTests": {
+    "passed": 33,
+    "failed": 0
+  },
+  "adapterChecks": [
+    "shadow leaves output unchanged",
+    "active preserves failure location",
+    "original recall exact",
+    "recall survives real OMP restart",
+    "transport errors pass through",
+    "read and source viewers excluded",
+    "off mode no requests"
+  ],
+  "liveSynthetic": {
+    "originalEstimatedTokens": 3943,
+    "proposedEstimatedTokens": 784,
+    "shadowMs": 6218,
+    "activeMs": 6021,
+    "jevEstimatedUsd": 0.000731304
+  },
+  "defaultMode": "shadow",
+  "scope": "bash build/test/check/lint only",
+  "notValidated": "representative user workloads; interaction with downstream memory extraction"
+}
