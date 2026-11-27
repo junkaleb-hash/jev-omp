@@ -2,8 +2,7 @@ import { conversationText, LIMITS } from "./state.ts";
 import { estimateTokens, lineCount, sizeClass, summarizeCall, textOf, truncate } from "./extract.ts";
 import type { ChoiceAnswer, ChoiceQuestion, JevCall, Judge, NoulAnswer, NoulQuestion, Question } from "./jev.ts";
 import { DEFAULT_TRIM, renderTrimmed, type TrimConfig, type Trimmed, type Unit } from "./trim.ts";
-import type { Message } from "./types.ts";
-import type { FreshResult } from "./writetime.ts";
+import type { FreshResult, Message } from "./types.ts";
 
 // v0.2 write-time "sieve" (after run-q1 real-session replays and Winnow's design): every block of a long
 // output gets its own P(needed) and a block is hidden only when Jev is confident it is NOT needed.

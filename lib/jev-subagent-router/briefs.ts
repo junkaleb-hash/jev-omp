@@ -1,4 +1,4 @@
-import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from "node:fs";
+import { closeSync, existsSync, openSync, readdirSync, readSync, realpathSync, statSync } from "node:fs";
 import { extname, join, resolve, sep } from "node:path";
 
 export interface LocalBriefExcerpt {
@@ -98,7 +98,12 @@ export function expandLocalBriefs(
 	localDir: string | undefined,
 ): LocalBriefExcerpt[] {
 	if (!localDir) return [];
-	const root = resolve(localDir);
+	let root: string;
+	try {
+		root = realpathSync(resolve(localDir));
+	} catch {
+		return [];
+	}
 	const refs = extractLocalRefs(texts);
 	if (refs.length === 0) return [];
 	const excerpts: LocalBriefExcerpt[] = [];
@@ -106,7 +111,13 @@ export function expandLocalBriefs(
 	for (const rel of refs) {
 		const ext = extname(rel).toLowerCase();
 		if (!TEXT_EXTENSIONS[ext]) continue;
-		const target = resolve(root, rel);
+		let target: string;
+		try {
+			// Resolve symlinks so a link inside the directory cannot point at a file outside it.
+			target = realpathSync(resolve(root, rel));
+		} catch {
+			continue;
+		}
 		if (target !== root && !target.startsWith(`${root}${sep}`)) continue;
 
 		const raw = readHeadText(target, MAX_BYTES_PER_BRIEF)?.trim();

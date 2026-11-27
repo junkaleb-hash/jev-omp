@@ -3,28 +3,28 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ApiKey } from "@oh-my-pi/pi-ai";
 
-/** 宿主 ModelRegistry 中本模块用到的最小形状。 */
+/** The minimal shape of the host ModelRegistry that this module uses. */
 interface RegistryLike {
 	find(provider: string, id: string): { provider: string; id: string; baseUrl?: string; cost?: { input?: number } } | undefined;
 	resolver(model: never, sessionId: string): ApiKey;
 }
 
 export interface JudgeCandidate {
-	/** `provider/id`，仅用于日志。 */
+	/** `provider/id`, used for logging only. */
 	label: string;
-	/** 完整的 System One 地址。 */
+	/** Full System One URL. */
 	url: string;
-	/** 请求体里的 model 字段。 */
+	/** Value of the request body's `model` field. */
 	model: string;
-	/** 每个输入 token 的估算成本（美元）。 */
+	/** Estimated cost per input token, in USD. */
 	pricePerInputToken: number;
-	/** 该候选所属提供商的原生账号池解析器。 */
+	/** Resolver for the native account pool of the provider this candidate belongs to. */
 	key: ApiKey;
 }
 
 /**
- * 按 config.yml 的 `modelRoles.judge` + `retry.fallbackChains.judge` 顺序生成候选链，
- * 与宿主自身的 judge 角色链保持同一份配置。找不到的模型直接跳过。
+ * Builds the candidate chain in the order of `modelRoles.judge` + `retry.fallbackChains.judge` from config.yml,
+ * so it follows the same configuration as the host's own judge role chain. Models that cannot be found are skipped.
  */
 export function loadJudgeChain(registry: RegistryLike, sessionId: string): JudgeCandidate[] {
 	let selectors: string[];

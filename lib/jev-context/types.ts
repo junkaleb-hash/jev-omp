@@ -33,6 +33,15 @@ export interface ToolResultMessage {
 
 export type Message = UserMessage | AssistantMessage | ToolResultMessage;
 
+/** A tool result as it arrives in `tool_result`, before it enters the model's context. */
+export interface FreshResult {
+	toolCallId: string;
+	toolName: string;
+	input: Record<string, unknown>;
+	text: string;
+	isError: boolean;
+}
+
 export const LABELS = ["KEEP", "TRUNCATE", "DROP"] as const;
 export type Label = (typeof LABELS)[number];
 export type Prediction = Label | "UNCERTAIN";

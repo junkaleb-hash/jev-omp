@@ -1,0 +1,37 @@
+{
+  "mode": "prod",
+  "allowedOmpProfiles": ["default", "Cyber", " cyber ", "default"],
+  "timeoutMs": 4000,
+  "minConfidence": 0.8,
+  "nonSpawnerShare": 2,
+  "roles": { "worker": "work", "ghost": "missing_pool" },
+  "staticEscalations": {
+    "browser": { "marker": "[escalate]", "models": ["acme/big-model"] },
+    "incomplete": { "marker": "", "models": ["acme/big-model"] }
+  },
+  "pools": {
+    "work": {
+      "models": {
+        "small": ["acme/small"],
+        "large": ["acme/large:high", "acme/large-fallback"]
+      },
+      "instructions": "Where does the work live?",
+      "labels": {
+        "simple": { "criteria": "Easy work.", "use": "small" },
+        "hard": {
+          "criteria": "Hard work.",
+          "then": {
+            "instructions": "How hard?",
+            "labels": {
+              "deep": { "criteria": "Very.", "use": ["large", "small"] },
+              "shallow": { "criteria": "Not very.", "use": ["small"] }
+            },
+            "fallback": "deep",
+            "minConfidence": 5
+          }
+        }
+      },
+      "fallback": "hard"
+    }
+  }
+}

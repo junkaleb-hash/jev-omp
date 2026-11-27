@@ -1,0 +1,12 @@
+{
+  "name": "jev-omp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "OMP extensions that call TypeSafe's Jev classifier: subagent model routing and write-time tool-output trimming.",
+  "license": "MIT",
+  "scripts": {
+    "test": "bun test",
+    "link": "bin/link"
+  }
+}
