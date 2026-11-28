@@ -1,0 +1,122 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 360" width="1200" height="360" role="img" aria-label="jev for OMP — Per-spawn subagent model routing and quota balancing powered by TypeSafe Jev">
+  <defs>
+    <linearGradient id="jev-bg-d" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B0F17"/>
+      <stop offset="55%" stop-color="#0F1522"/>
+      <stop offset="100%" stop-color="#0E1A1E"/>
+    </linearGradient>
+    <radialGradient id="jev-glow-teal-d" cx="76%" cy="22%" r="52%">
+      <stop offset="0%" stop-color="#10B981" stop-opacity="0.22"/>
+      <stop offset="65%" stop-color="#10B981" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#10B981" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="jev-glow-sky-d" cx="14%" cy="90%" r="48%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.16"/>
+      <stop offset="65%" stop-color="#38BDF8" stop-opacity="0.03"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="jev-accent-d" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="52%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#F5B82E"/>
+    </linearGradient>
+    <pattern id="jev-grid-d" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#FFFFFF" fill-opacity="0.06"/>
+    </pattern>
+    <filter id="jev-shadow-d" x="-10%" y="-10%" width="125%" height="132%">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#000000" flood-opacity="0.45"/>
+    </filter>
+    <clipPath id="jev-clip-d">
+      <rect x="0.5" y="0.5" width="1199" height="359" rx="18"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#jev-clip-d)">
+    <!-- Canvas backdrop -->
+    <rect x="0" y="0" width="1200" height="360" fill="url(#jev-bg-d)"/>
+    <rect x="0" y="0" width="1200" height="360" fill="url(#jev-grid-d)"/>
+    <rect x="0" y="0" width="1200" height="360" fill="url(#jev-glow-teal-d)"/>
+    <rect x="0" y="0" width="1200" height="360" fill="url(#jev-glow-sky-d)"/>
+    <rect x="0" y="0" width="1200" height="3" fill="url(#jev-accent-d)" opacity="0.9"/>
+
+    <!-- Left column: identity, headline, value proposition, metrics -->
+    <g transform="translate(56, 48)">
+      <!-- Eyebrow pill -->
+      <rect x="0" y="0" width="288" height="28" rx="14" fill="#131B26" stroke="#243245" stroke-width="1"/>
+      <circle cx="15" cy="14" r="4" fill="#10B981"/>
+      <text x="27" y="18.5" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" letter-spacing="0.45">OH-MY-PI EXTENSIONS · TYPESAFE JEV</text>
+
+      <!-- Headline -->
+      <text x="0" y="88" fill="#F9FAFB" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="54" font-weight="800" letter-spacing="-1.4">jev <tspan fill="#34D399" font-weight="400">for</tspan> OMP</text>
+
+      <!-- Subtitle -->
+      <text x="0" y="130" fill="#B6C2D2" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="18" font-weight="400">Per-spawn subagent model routing &amp; subscription quota balance.</text>
+      <text x="0" y="156" fill="#8594A9" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="400">Sub-second Jev classification · write-time log trimming · zero lock-in.</text>
+
+      <!-- Metric pills -->
+      <g transform="translate(0, 196)">
+        <rect x="0" y="0" width="150" height="58" rx="11" fill="#111824" stroke="#222E40" stroke-width="1"/>
+        <text x="16" y="26" fill="#34D399" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="20" font-weight="700">918 ms</text>
+        <text x="16" y="45" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">Median Overhead</text>
+
+        <rect x="164" y="0" width="154" height="58" rx="11" fill="#111824" stroke="#222E40" stroke-width="1"/>
+        <text x="180" y="26" fill="#F5B82E" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="20" font-weight="700">$0.00008</text>
+        <text x="180" y="45" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">Cost per Spawn</text>
+
+        <rect x="332" y="0" width="176" height="58" rx="11" fill="#111824" stroke="#222E40" stroke-width="1"/>
+        <text x="348" y="26" fill="#38BDF8" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="20" font-weight="700">11 models</text>
+        <text x="348" y="45" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">3 Providers · 0 Errors</text>
+      </g>
+    </g>
+
+    <!-- Right column: live router & quota telemetry card -->
+    <g transform="translate(626, 38)" filter="url(#jev-shadow-d)">
+      <rect x="0" y="0" width="522" height="284" rx="14" fill="#111723" stroke="#253247" stroke-width="1.2"/>
+      <path d="M 14 0 H 508 A 14 14 0 0 1 522 14 V 38 H 0 V 14 A 14 14 0 0 1 14 0 Z" fill="#171F2E"/>
+      <line x1="0" y1="38" x2="522" y2="38" stroke="#253247" stroke-width="1"/>
+      <circle cx="20" cy="19" r="5" fill="#E06C75"/>
+      <circle cx="36" cy="19" r="5" fill="#F5B82E"/>
+      <circle cx="52" cy="19" r="5" fill="#34D399"/>
+      <text x="261" y="23" text-anchor="middle" fill="#94A3B8" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">/jev-router status · typesafe/jev-1.14.0</text>
+
+      <g transform="translate(22, 64)" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">
+        <text x="0" y="0" fill="#34D399" font-size="12.5" font-weight="700">❯</text>
+        <text x="16" y="0" fill="#F3F4F6" font-size="12">task <tspan fill="#94A3B8">poteto-feature · "quota balance UI + API"</tspan></text>
+
+        <text x="0" y="28" fill="#7C8BA1" font-size="10.5">JEV CHOICE: <tspan fill="#34D399" font-weight="600">both (0.94)</tspan> · QUOTA PACE WEIGHTS</text>
+
+        <!-- Row 1: picked -->
+        <rect x="0" y="40" width="478" height="36" rx="7" fill="#152328" stroke="#10B981" stroke-opacity="0.45" stroke-width="1"/>
+        <circle cx="14" cy="58" r="3.5" fill="#34D399"/>
+        <text x="26" y="62" fill="#F3F4F6" font-size="11.5">anthropic/opus-5-5</text>
+        <rect x="210" y="53" width="110" height="8" rx="4" fill="#1F2C38"/>
+        <rect x="210" y="53" width="84" height="8" rx="4" fill="#34D399"/>
+        <text x="464" y="62" text-anchor="end" fill="#34D399" font-size="11" font-weight="600">pace 1.42 · PICKED</text>
+
+        <!-- Row 2: ready -->
+        <rect x="0" y="84" width="478" height="36" rx="7" fill="#172030" stroke="#253247" stroke-width="1"/>
+        <circle cx="14" cy="102" r="3.5" fill="#38BDF8"/>
+        <text x="26" y="106" fill="#CBD5E1" font-size="11.5">antigravity/neon</text>
+        <rect x="210" y="97" width="110" height="8" rx="4" fill="#1F2C38"/>
+        <rect x="210" y="97" width="66" height="8" rx="4" fill="#38BDF8"/>
+        <text x="464" y="106" text-anchor="end" fill="#38BDF8" font-size="11">pace 1.15 · ready</text>
+
+        <!-- Row 3: floor hold -->
+        <rect x="0" y="128" width="478" height="36" rx="7" fill="#172030" stroke="#253247" stroke-width="1"/>
+        <circle cx="14" cy="146" r="3.5" fill="#F5B82E"/>
+        <text x="26" y="150" fill="#94A3B8" font-size="11.5">openai-codex/sol</text>
+        <rect x="210" y="141" width="110" height="8" rx="4" fill="#1F2C38"/>
+        <rect x="210" y="141" width="18" height="8" rx="4" fill="#F5B82E"/>
+        <text x="464" y="150" text-anchor="end" fill="#F5B82E" font-size="11">floor 10% · hold</text>
+      </g>
+
+      <line x1="0" y1="248" x2="522" y2="248" stroke="#253247" stroke-width="1"/>
+      <rect x="16" y="256" width="116" height="20" rx="5" fill="#10B981" fill-opacity="0.16" stroke="#10B981" stroke-opacity="0.45" stroke-width="1"/>
+      <text x="74" y="270" text-anchor="middle" fill="#34D399" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600">jev-router: prod</text>
+      <text x="144" y="270" fill="#94A3B8" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">shared ledger · 257 tests</text>
+      <text x="506" y="270" text-anchor="end" fill="#34D399" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">● active</text>
+    </g>
+
+    <rect x="0.5" y="0.5" width="1199" height="359" rx="18" fill="none" stroke="#222E40" stroke-width="1"/>
+  </g>
+</svg>
