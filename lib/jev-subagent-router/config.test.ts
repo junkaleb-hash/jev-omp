@@ -377,3 +377,41 @@ describe("updateRouterMode", () => {
 		expect(result.error).toBeTruthy();
 	});
 });
+
+describe("loadRouterConfig: quotaBalance", () => {
+	test("absent means no quota balance", () => {
+		expect(load({}).config!.quotaBalance).toBeUndefined();
+	});
+
+	test("the reserve defaults to 10% and is kept within [0, 0.5]", () => {
+		expect(load({ quotaBalance: {} }).config!.quotaBalance).toEqual({ reserve: 0.1 });
+		expect(load({ quotaBalance: { reserve: 0.25 } }).config!.quotaBalance).toEqual({ reserve: 0.25 });
+		expect(load({ quotaBalance: { reserve: 5 } }).config!.quotaBalance).toEqual({ reserve: 0.5 });
+	});
+
+	test("a quotaBalance that is not an object is dropped with a warning", () => {
+		const { config, warnings } = load({ quotaBalance: true });
+		expect(config!.quotaBalance).toBeUndefined();
+		expect(warnings).toEqual(["quotaBalance must be an object"]);
+	});
+});
+
+describe("loadRouterConfig: pools that ask no question", () => {
+	const models = { a: ["acme/a"], b: ["acme/b:high"] };
+
+	test("a pool with `use` and no labels allows those members directly", () => {
+		const { config, warnings } = load({ pools: { p: { models, use: ["a", "b"] } } });
+		expect(warnings).toEqual([]);
+		expect(config!.pools.p).toEqual({ models: { a: ["acme/a:auto"], b: ["acme/b:high"] }, use: ["a", "b"] });
+	});
+
+	test("a string `use` becomes a one-member list", () => {
+		expect(load({ pools: { p: { models, use: "b" } } }).config!.pools.p).toMatchObject({ use: ["b"] });
+	});
+
+	test("unknown members, an empty `use`, or `use` beside labels reject the pool", () => {
+		expect(warningsFor({ models, use: ["a", "ghost"] })).toEqual(['pool "p" uses "ghost", which is not in models']);
+		expect(warningsFor({ models, use: [] })).toEqual(['pool "p" has an empty "use"']);
+		expect(warningsFor(pool({ use: ["a"] }))).toEqual(['pool "p" has both "use" and "labels"']);
+	});
+});

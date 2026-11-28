@@ -10,24 +10,43 @@ import {
 	CONFIG_PATH,
 	isOmpProfileAllowed,
 	loadRouterConfig,
+	type PoolConfig,
 	resolveActiveOmpProfile,
 	updateRouterMode,
 } from "../lib/jev-subagent-router/config.ts";
 import { FileLedger } from "../lib/jev-subagent-router/ledger.ts";
+import type { Standing } from "../lib/jev-subagent-router/quota-balance.ts";
+import { describePoolShares, describeQuota } from "../lib/jev-subagent-router/quota-report.ts";
+import {
+	labelWeights,
+	parseSelector,
+	type QuotaSource,
+	quotaSourcesFor,
+	standingsFor,
+} from "../lib/jev-subagent-router/quota-sources.ts";
+import { QuotaStore } from "../lib/jev-subagent-router/quota-store.ts";
 import {
 	applyInjectedNames,
+	assignMember,
 	claimPendingRoute,
 	enqueuePendingRoute,
 	extractTaskItems,
 	matchStaticEscalation,
 	modelId,
 	type ParsedTaskItem,
-	type RouteDecision,
 	type PendingSpawn,
+	type RouteStep,
 	routeTaskItem,
+	type StaticRoute,
 } from "../lib/jev-subagent-router/router.ts";
 
 const LOG_DIR = join(homedir(), ".omp/agent/logs/jev-subagent-router");
+/** A usage reading older than this is asked for again, without holding the spawn that noticed. */
+const QUOTA_REFRESH_AFTER_MS = 120_000;
+/** A usage reading older than this no longer says where a subscription stands. */
+const QUOTA_MAX_AGE_MS = 900_000;
+/** Longest a spawn or the status command waits for a missing reading. */
+const QUOTA_WAIT_MS = 15_000;
 
 interface RecentRecord {
 	ts: string;
@@ -42,10 +61,40 @@ interface RecentRecord {
 	cost?: number;
 }
 
+/** A spawn the router places: the task item, the route that allowed its model, and the model chain it runs on. */
+interface Placement {
+	item: ParsedTaskItem;
+	reason: string;
+	poolName: string;
+	label: string;
+	models: string[];
+	note: string;
+	ms: number;
+	confidence?: number;
+	cost?: number;
+	steps?: RouteStep[];
+	/** The members the route allowed and the weight each had; absent for a static escalation. */
+	weights?: Record<string, number>;
+}
+
+/** A refresh of usage readings under way: the commands it runs, and its end. */
+interface QuotaRefresh {
+	sources: QuotaSource[];
+	done: Promise<void>;
+}
+
+/** First selector of every member of the given pools: the models whose subscriptions set the shares. */
+function poolSelectors(pools: Iterable<PoolConfig>): string[] {
+	const selectors = new Set<string>();
+	for (const pool of pools) for (const chain of Object.values(pool.models)) selectors.add(chain[0]!);
+	return [...selectors];
+}
+
 export default function jevSubagentRouter(pi: ExtensionAPI): void {
 	pi.setLabel("Jev subagent model router");
 	const activeOmpProfile = resolveActiveOmpProfile();
-	const ledger = new FileLedger(join(LOG_DIR, "usage.json"));
+	const ledger = new FileLedger(join(LOG_DIR, "turns.json"));
+	const quotaStore = new QuotaStore(join(LOG_DIR, "quota.json"));
 	let judge: ChainJudge | undefined;
 	let judgeLabels: string[] = [];
 	let logPath = "";
@@ -62,6 +111,30 @@ export default function jevSubagentRouter(pi: ExtensionAPI): void {
 			}
 			appendFileSync(logPath, `${JSON.stringify({ ts: new Date().toISOString(), ...record })}\n`, "utf8");
 		} catch {}
+	};
+
+	/** Start asking for readings of `selectors` that are due; `done` settles once they are in the cache. */
+	const refreshQuota = (selectors: readonly string[]): QuotaRefresh => {
+		const providers = selectors.map((selector) => parseSelector(selector)?.provider).filter((p): p is string => !!p);
+		const sources = quotaSourcesFor(providers, activeOmpProfile);
+		return { sources, done: quotaStore.refresh(sources, QUOTA_REFRESH_AFTER_MS) };
+	};
+
+	/**
+	 * Where `selectors` stand. A provider without a fresh reading makes this wait for the refresh, up to
+	 * QUOTA_WAIT_MS, since the floors cannot be kept without one.
+	 */
+	const readQuota = async (
+		selectors: readonly string[],
+		reserve: number,
+		refresh: QuotaRefresh,
+	): Promise<Map<string, Standing | undefined>> => {
+		const fresh = quotaStore.snapshots(QUOTA_MAX_AGE_MS);
+		if (refresh.sources.some((source) => source.providers.some((provider) => !fresh[provider]))) {
+			await Promise.race([refresh.done, Bun.sleep(QUOTA_WAIT_MS)]);
+		}
+		const now = Date.now();
+		return standingsFor(selectors, quotaStore.snapshots(QUOTA_MAX_AGE_MS, now), reserve, now);
 	};
 
 	const initSession = async (ctx: ExtensionContext) => {
@@ -100,6 +173,9 @@ export default function jevSubagentRouter(pi: ExtensionAPI): void {
 				configWarnings: loaded.warnings,
 				judges: judgeLabels,
 			});
+			if (judge && loaded.config?.mode === "prod" && loaded.config.quotaBalance) {
+				void refreshQuota(poolSelectors(Object.values(loaded.config.pools))).done;
+			}
 		}
 	};
 
@@ -125,14 +201,14 @@ export default function jevSubagentRouter(pi: ExtensionAPI): void {
 		const jevAllowed = isOmpProfileAllowed(config, activeOmpProfile) && config.mode === "prod" && Boolean(judge);
 		const localDir = jevAllowed ? resolveSessionLocalDir(ctx.sessionManager) : undefined;
 
-		const staticMatches: Array<{ item: ParsedTaskItem; decision: RouteDecision }> = [];
+		const staticMatches: Array<{ item: ParsedTaskItem; route: StaticRoute }> = [];
 		const jevCandidates: Array<{ item: ParsedTaskItem; poolName: string }> = [];
 
 		for (const item of items) {
 			if (item.explicitModel || !item.agent) continue;
-			const staticDecision = matchStaticEscalation(item, config.staticEscalations[item.agent]);
-			if (staticDecision) {
-				staticMatches.push({ item, decision: staticDecision });
+			const staticRoute = matchStaticEscalation(item, config.staticEscalations[item.agent]);
+			if (staticRoute) {
+				staticMatches.push({ item, route: staticRoute });
 				continue;
 			}
 			if (!jevAllowed) continue;
@@ -147,16 +223,48 @@ export default function jevSubagentRouter(pi: ExtensionAPI): void {
 		const usedNames = new Set(items.map((item) => item.name?.toLowerCase()).filter((name): name is string => Boolean(name)));
 		const injectedNames = new Map<number, string>();
 
-		const spawnerModel = ctx.model ? modelId(ctx.model.id) : undefined;
-		const jevDecisions = await Promise.all(
+		// Readings are refreshed while Jev answers, so a due refresh rarely holds the spawn.
+		const balance = jevCandidates.length > 0 ? config.quotaBalance : undefined;
+		const selectors = balance ? poolSelectors(new Set(jevCandidates.map(({ poolName }) => config.pools[poolName]!))) : [];
+		const quotaRefresh = balance ? refreshQuota(selectors) : undefined;
+		const decisions = await Promise.all(
 			jevCandidates.map(async ({ item, poolName }) => ({
 				item,
-				decision: await routeTaskItem(judge!, poolName, config.pools[poolName]!, item, config, ledger, spawnerModel),
+				decision: await routeTaskItem(judge!, poolName, config.pools[poolName]!, item, config),
 			})),
 		);
+		const standings = balance && quotaRefresh ? await readQuota(selectors, balance.reserve, quotaRefresh) : undefined;
+		if (standings) writeLog({ event: "quota_standings", standings: Object.fromEntries(standings) });
+
+		// Members are picked one spawn after another, so a batch spreads over them by weight.
+		const spawnerModel = ctx.model ? modelId(ctx.model.id) : undefined;
+		const placements: Placement[] = [
+			...staticMatches.map(({ item, route }) => ({ item, ...route })),
+			...decisions.map(({ item, decision }) => {
+				const pool = config.pools[decision.poolName]!;
+				const chains = decision.use.map((member) => pool.models[member]![0]!);
+				const quota = standings ? labelWeights(chains, standings) : chains.map(() => 1);
+				const weights = quota.map((weight, i) => (modelId(chains[i]!) === spawnerModel ? weight : weight * config.nonSpawnerShare));
+				const assignment = assignMember(decision, pool, weights, ledger);
+				return {
+					item,
+					reason: decision.reason,
+					poolName: decision.poolName,
+					label: decision.label,
+					models: assignment.models,
+					note: assignment.note,
+					ms: decision.ms,
+					confidence: decision.confidence,
+					cost: decision.cost,
+					steps: decision.steps,
+					weights: Object.fromEntries(decision.use.map((member, i) => [member, weights[i]!])),
+				};
+			}),
+		];
 
 		const summaries: string[] = [];
-		for (const { item, decision } of [...staticMatches, ...jevDecisions]) {
+		for (const placement of placements) {
+			const { item } = placement;
 			let routeName = item.name;
 			if (!routeName) {
 				do {
@@ -169,28 +277,28 @@ export default function jevSubagentRouter(pi: ExtensionAPI): void {
 			enqueuePendingRoute(pending, {
 				name: routeName,
 				agent: item.agent!,
-				models: decision.models,
-				note: decision.note,
+				models: placement.models,
+				note: placement.note,
 				createdAt: Date.now(),
 			});
-			const confTag = decision.confidence !== undefined ? `(${decision.confidence.toFixed(2)})` : "";
-			summaries.push(`${item.agent}/${routeName}: ${decision.label}${confTag} -> ${decision.models[0]}`);
+			const confTag = placement.confidence !== undefined ? `(${placement.confidence.toFixed(2)})` : "";
+			summaries.push(`${item.agent}/${routeName}: ${placement.label}${confTag} -> ${placement.models[0]}`);
 
 			const rec: RecentRecord = {
 				ts: new Date().toISOString(),
 				agent: item.agent!,
 				name: routeName,
-				pool: decision.poolName,
-				label: decision.label,
-				confidence: decision.confidence,
-				model: decision.models[0]!,
-				reason: decision.reason,
-				ms: decision.ms,
-				cost: decision.cost,
+				pool: placement.poolName,
+				label: placement.label,
+				confidence: placement.confidence,
+				model: placement.models[0]!,
+				reason: placement.reason,
+				ms: placement.ms,
+				cost: placement.cost,
 			};
 			recent.push(rec);
 			if (recent.length > 20) recent.shift();
-			writeLog({ event: "route_decision", ...rec, spawner: spawnerModel, steps: decision.steps });
+			writeLog({ event: "route_decision", ...rec, spawner: spawnerModel, steps: placement.steps, weights: placement.weights });
 		}
 
 		if (ctx.hasUI) {
@@ -225,7 +333,7 @@ export default function jevSubagentRouter(pi: ExtensionAPI): void {
 		getArgumentCompletions: (prefix) => {
 			const clean = prefix.trim().toLowerCase();
 			return [
-				{ value: "status", label: "status", description: "查看当前模式、各角色的模型池、共用标签的轮流次数和最近记录" },
+				{ value: "status", label: "status", description: "查看当前模式、各家额度、每类活现在怎么分和已派次数、最近记录" },
 				{ value: "prod", label: "prod", description: "开启：按角色在各自的模型池里选模型" },
 				{ value: "off", label: "off", description: "关闭：所有角色用 /agents 里的固定模型" },
 			].filter((item) => item.value.startsWith(clean));
@@ -247,22 +355,28 @@ export default function jevSubagentRouter(pi: ExtensionAPI): void {
 				return;
 			}
 			const allowed = isOmpProfileAllowed(config, activeOmpProfile);
-			const turns = Object.entries(ledger.snapshot());
+			const selectors = poolSelectors(Object.values(config.pools));
+			let standings = new Map<string, Standing | undefined>();
+			let quotaLines: string[] = [];
+			if (config.quotaBalance) {
+				await Promise.race([refreshQuota(selectors).done, Bun.sleep(QUOTA_WAIT_MS)]);
+				const now = Date.now();
+				standings = standingsFor(selectors, quotaStore.snapshots(QUOTA_MAX_AGE_MS, now), config.quotaBalance.reserve, now);
+				quotaLines = describeQuota(selectors, quotaStore.entries(), standings, config.quotaBalance.reserve, now);
+			}
+			const turns = ledger.snapshot();
 			const poolLines = Object.entries(config.pools).map(([poolName, pool]) => {
 				const roles = Object.entries(config.roles)
 					.filter(([, target]) => target === poolName)
 					.map(([agent]) => agent);
-				const shared = turns
-					.filter(([key]) => key.startsWith(`${poolName}/`))
-					.map(([key, count]) => `${key.slice(poolName.length + 1)}=${count}`);
-				const sharedTag = shared.length ? ` | shared labels so far: ${shared.join(" ")}` : "";
-				return `  - ${poolName} [${roles.join(", ") || "no roles"}]: ${Object.keys(pool.models).join(" ")}${sharedTag}`;
+				return `  - ${poolName} [${roles.join(", ") || "no roles"}]: ${describePoolShares(poolName, pool, standings, turns)}`;
 			});
 			const last = recent.slice(-5).map((r) => `${r.agent}[${r.pool}] ${r.label} (${r.confidence?.toFixed(2) ?? "-"}) -> ${r.model} (${r.ms}ms)`);
 			const lines = [
 				`omp profile: ${activeOmpProfile} (${allowed ? "active" : `inactive; allowed: ${config.allowedOmpProfiles.join(", ")}`})`,
 				`mode: ${config.mode} | judges: ${judgeLabels.join(", ") || "none"}`,
-				"pools:",
+				...quotaLines,
+				"pools (share each member gets now, before the spawner's own-model discount; spawns taken so far):",
 				...poolLines,
 				`static escalations: ${Object.entries(config.staticEscalations).map(([a, r]) => `${a}[${r.marker}]->${r.models[0]}`).join(", ") || "(none)"}`,
 				...(warnings.length ? ["config warnings:", ...warnings.map((w) => `  - ${w}`)] : []),

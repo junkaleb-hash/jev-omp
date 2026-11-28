@@ -6,10 +6,10 @@ export type RouterMode = "off" | "prod";
 
 export type CriteriaValue = string | Record<string, unknown> | unknown[];
 
-/** One answer Jev can give to a question: it names the pool members that take such work, or asks a narrower question. */
+/** One answer Jev can give to a question: it names the pool members that may take such work, or asks a narrower question. */
 export type LabelConfig = { criteria: CriteriaValue } & (
 	| {
-			/** One member, or several that take turns at this label's work. */
+			/** One member, or several that share this label's work in proportion to their weights. */
 			use: string[];
 	  }
 	| { then: QuestionConfig }
@@ -25,15 +25,33 @@ export interface QuestionConfig {
 	minConfidence?: number;
 }
 
-/** The closed set of models one group of roles may run on, and the questions that pick among them. */
-export interface PoolConfig extends QuestionConfig {
+/** A pool whose questions let Jev pick which members may take a spawn. */
+export interface QuestionPool extends QuestionConfig {
 	/** Member name -> model selector chain (`provider/model:level`, first entry preferred); a missing level loads as `auto`. */
 	models: Record<string, string[]>;
 }
 
+/** A pool whose members all may take every spawn, so no question is put to Jev. */
+export interface DirectPool {
+	models: Record<string, string[]>;
+	use: string[];
+}
+
+/** The closed set of models one group of roles may run on. */
+export type PoolConfig = QuestionPool | DirectPool;
+
 export interface StaticEscalationConfig {
 	marker: string;
 	models: string[];
+}
+
+/** Share spawns among the members a route allows by how much each one's subscription has left for the time left. */
+export interface QuotaBalanceConfig {
+	/**
+	 * Share of a usage window kept for the main session at the start of the window. It shrinks with the time left
+	 * in the window, reaching nothing at the refill, when whatever is left expires anyway.
+	 */
+	reserve: number;
 }
 
 export interface RouterConfig {
@@ -42,14 +60,16 @@ export interface RouterConfig {
 	timeoutMs: number;
 	minConfidence: number;
 	/**
-	 * When several members share a label, turns each of them takes for every turn of the member that runs the
-	 * spawning session's own model; 1 shares evenly.
+	 * Weight multiplier for members that do not run the spawning session's own model, so a session hands more of
+	 * its work to other models; 1 leaves the weights alone.
 	 */
 	nonSpawnerShare: number;
 	/** Agent name -> pool name. Agents not listed keep their `/agents` model. */
 	roles: Record<string, string>;
 	staticEscalations: Record<string, StaticEscalationConfig>;
 	pools: Record<string, PoolConfig>;
+	/** Absent when the config has none: members then share evenly. */
+	quotaBalance?: QuotaBalanceConfig;
 }
 
 export const CONFIG_PATH = join(homedir(), ".omp/agent/jev-subagent-pools.json");
@@ -139,6 +159,14 @@ function parsePool(raw: unknown): PoolConfig | string {
 	}
 	if (Object.keys(models).length === 0) return "has no models";
 
+	if (raw.use !== undefined) {
+		if (raw.labels !== undefined) return 'has both "use" and "labels"';
+		const use = typeof raw.use === "string" ? asStringArray([raw.use]) : asStringArray(raw.use);
+		if (use.length === 0) return 'has an empty "use"';
+		const unknown = use.find((member) => !models[member]);
+		if (unknown) return `uses "${unknown}", which is not in models`;
+		return { models, use };
+	}
 	const question = parseQuestion(raw, models);
 	return typeof question === "string" ? question : { ...question, models };
 }
@@ -178,7 +206,12 @@ function parseQuestion(raw: Record<string, unknown>, models: Record<string, stri
 	return question;
 }
 
-/** Load the config; `warnings` lists pools and roles that were dropped because they cannot route. */
+function parseQuotaBalance(raw: unknown): QuotaBalanceConfig | string {
+	if (!isRecord(raw)) return "must be an object";
+	return { reserve: clamp(raw.reserve, 0, 0.5, 0.1) };
+}
+
+/** Load the config; `warnings` lists the pools, roles and quota balance that were dropped as unusable. */
 export function loadRouterConfig(path = CONFIG_PATH): { config?: RouterConfig; error?: string; warnings: string[] } {
 	let raw: unknown;
 	try {
@@ -225,8 +258,25 @@ export function loadRouterConfig(path = CONFIG_PATH): { config?: RouterConfig; e
 		else warnings.push(`role "${agentName}" points at pool "${poolName}", which is missing or unusable`);
 	}
 
+	let quotaBalance: QuotaBalanceConfig | undefined;
+	if (raw.quotaBalance !== undefined) {
+		const parsed = parseQuotaBalance(raw.quotaBalance);
+		if (typeof parsed === "string") warnings.push(`quotaBalance ${parsed}`);
+		else quotaBalance = parsed;
+	}
+
 	return {
-		config: { mode, allowedOmpProfiles, timeoutMs, minConfidence, nonSpawnerShare, roles, staticEscalations, pools },
+		config: {
+			mode,
+			allowedOmpProfiles,
+			timeoutMs,
+			minConfidence,
+			nonSpawnerShare,
+			roles,
+			staticEscalations,
+			pools,
+			quotaBalance,
+		},
 		warnings,
 	};
 }

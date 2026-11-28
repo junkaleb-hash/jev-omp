@@ -1,7 +1,7 @@
 import type { Judge, Question } from "../jev-context/jev.ts";
 import type { LocalBriefExcerpt } from "./briefs.ts";
 import type { CriteriaValue, PoolConfig, QuestionConfig, RouterConfig, StaticEscalationConfig } from "./config.ts";
-import type { UsageLedger } from "./ledger.ts";
+import type { TurnLedger } from "./ledger.ts";
 
 export interface ParsedTaskItem {
 	index: number;
@@ -27,21 +27,36 @@ export interface RouteStep {
 	label: string;
 }
 
+/** Where a pool's questions led a spawn: the label path and the pool members that may take it. */
 export interface RouteDecision {
-	/** "routed", "static_escalation", or "fallback: <why Jev's answer was not used>". */
+	/** "routed", "direct" (the pool asks no question), or "fallback: <why Jev's answer was not used>". */
 	reason: string;
 	poolName: string;
-	/** Labels followed from the pool's first question down, joined by "/". */
+	/** Labels followed from the pool's first question down, joined by "/"; "*" for a pool that asks no question. */
 	label: string;
-	models: string[];
-	note: string;
+	/** Members that may take the spawn. */
+	use: string[];
 	/** Jev's margin at the pool's first question. */
 	confidence?: number;
-	/** One entry per question on the path; absent for a static escalation. */
+	/** One entry per question on the path; absent for a pool that asks no question. */
 	steps?: RouteStep[];
 	ms: number;
 	cost?: number;
 	judgeModel?: string;
+}
+
+/** The model chain a spawn runs on, and the note shown with it. */
+export interface Assignment {
+	models: string[];
+	note: string;
+}
+
+/** A spawn sent straight to a stronger model by the marker in its task. */
+export interface StaticRoute extends Assignment {
+	reason: "static_escalation";
+	poolName: "static_escalation";
+	label: string;
+	ms: 0;
 }
 
 export interface PendingSpawn {
@@ -115,7 +130,7 @@ export function extractTaskItems(input: unknown): ParsedTaskItem[] {
 export function matchStaticEscalation(
 	item: ParsedTaskItem,
 	rule: StaticEscalationConfig | undefined,
-): RouteDecision | undefined {
+): StaticRoute | undefined {
 	if (!rule || rule.models.length === 0) return undefined;
 	const needle = rule.marker.toLowerCase();
 	if (!needle) return undefined;
@@ -150,9 +165,9 @@ function collectQuestions(question: QuestionConfig, id: string, out: Record<stri
 	};
 }
 
-/** Build the Jev state payload and every question of the pool for one task item. */
+/** Build the Jev state payload and every question under `question` for one task item. */
 export function buildJevRequest(
-	pool: PoolConfig,
+	question: QuestionConfig,
 	item: ParsedTaskItem,
 ): { state: Record<string, unknown>; questions: Record<string, Question> } {
 	const state: Record<string, unknown> = {
@@ -168,7 +183,7 @@ export function buildJevRequest(
 	}
 
 	const questions: Record<string, Question> = {};
-	collectQuestions(pool, ROOT_QUESTION, questions);
+	collectQuestions(question, ROOT_QUESTION, questions);
 	return { state, questions };
 }
 
@@ -177,38 +192,20 @@ export function modelId(ref: string): string {
 	return (ref.split("/").pop() ?? ref).replace(/:[a-z]+$/, "");
 }
 
-/** Member whose turn it is at a shared label: each round a member takes `weights[i]` turns, spread evenly through the round. */
-function memberAtTurn(members: readonly string[], weights: readonly number[], turn: number): string {
-	const total = weights.reduce((sum, weight) => sum + weight, 0);
-	const credit = weights.map(() => 0);
-	let pick = 0;
-	for (let step = turn % total; step >= 0; step--) {
-		pick = 0;
-		for (let i = 0; i < credit.length; i++) {
-			credit[i] = credit[i]! + weights[i]!;
-			if (credit[i]! > credit[pick]!) pick = i;
-		}
-		credit[pick] = credit[pick]! - total;
-	}
-	return members[pick]!;
-}
-
 /**
- * Ask Jev every question of the pool in one call, then follow its answers from the first question down to
- * the pool members that take the work. A failed or unsure answer follows that question's fallback label, so
- * the spawn always stays inside its pool. Members sharing the final label take turns, and one that runs
- * `spawnerModel` (the model id of the session making the spawn) takes fewer of them.
+ * Ask Jev every question of the pool in one call, then follow its answers from the first question down to the
+ * members that may take the work. A failed or unsure answer follows that question's fallback label, so the spawn
+ * always stays inside its pool. A pool that asks no question allows all its listed members without a Jev call.
  */
 export async function routeTaskItem(
 	judge: Judge,
 	poolName: string,
 	pool: PoolConfig,
 	item: ParsedTaskItem,
-	config: Pick<RouterConfig, "timeoutMs" | "minConfidence" | "nonSpawnerShare">,
-	ledger: UsageLedger,
-	spawnerModel: string | undefined,
+	config: Pick<RouterConfig, "timeoutMs" | "minConfidence">,
 	signal?: AbortSignal,
 ): Promise<RouteDecision> {
+	if ("use" in pool) return { reason: "direct", poolName, label: "*", use: pool.use, ms: 0 };
 	const { state, questions } = buildJevRequest(pool, item);
 	const call = await judge.decide(state, questions, config.timeoutMs, signal);
 
@@ -247,28 +244,44 @@ export async function routeTaskItem(
 		id = `${id}.${label}`;
 	}
 
-	const label = steps.map((step) => step.label).join("/");
-	let member = use[0]!;
-	if (use.length > 1) {
-		const weights = use.map((name) => (modelId(pool.models[name]![0]!) === spawnerModel ? 1 : config.nonSpawnerShare));
-		member = memberAtTurn(use, weights, ledger.next(`${poolName}/${label}`));
-	}
-	const models = pool.models[member]!;
-	const shortModel = models[0]!.split("/").pop() ?? models[0]!;
-	const confTag = reason === "routed" ? steps.map((step) => step.confidence!.toFixed(2)).join(", ") : "fallback";
-
 	return {
 		reason,
 		poolName,
-		label,
-		models,
-		note: `[jev:${poolName}] ${label} (${confTag}) -> ${shortModel}`,
+		label: steps.map((step) => step.label).join("/"),
+		use,
 		confidence: steps[0]!.confidence,
 		steps,
 		ms: call.ms,
 		cost: call.cost,
 		judgeModel: call.model,
 	};
+}
+
+/**
+ * Pick the member that takes a routed spawn from those the route allows, in proportion to `weights` (one per
+ * allowed member) over the spawns that reach the same pool and label.
+ */
+export function assignMember(
+	decision: RouteDecision,
+	pool: PoolConfig,
+	weights: readonly number[],
+	ledger: TurnLedger,
+): Assignment & { member: string } {
+	const member = ledger.pick(`${decision.poolName}/${decision.label}`, decision.use, weights);
+	const models = pool.models[member]!;
+	const shortModel = models[0]!.split("/").pop() ?? models[0]!;
+	let path = "";
+	if (decision.reason !== "direct") {
+		const confTag =
+			decision.reason === "routed" ? decision.steps!.map((step) => step.confidence!.toFixed(2)).join(", ") : "fallback";
+		path = ` ${decision.label} (${confTag})`;
+	}
+	const total = weights.reduce((sum, weight) => sum + weight, 0);
+	const shares =
+		decision.use.length > 1 && total > 0
+			? ` [${decision.use.map((name, i) => `${name} ${Math.round((weights[i]! / total) * 100)}%`).join(" ")}]`
+			: "";
+	return { member, models, note: `[jev:${decision.poolName}]${path} -> ${shortModel}${shares}` };
 }
 
 /** Immutably attach generated names onto unnamed task items so `before_subagent_spawn` can correlate via `spawnKey`. */

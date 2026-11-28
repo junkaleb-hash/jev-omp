@@ -4,11 +4,17 @@
   "timeoutMs": 6000,
   "minConfidence": 0.7,
   "nonSpawnerShare": 2,
+  "quotaBalance": {
+    "reserve": 0.1
+  },
   "roles": {
     "poteto-feature": "work",
     "poteto-agent": "work",
     "poteto-swarm-worker": "light",
     "poteto-task": "light",
+    "poteto-readonly": "readonly",
+    "poteto-explorer": "readonly",
+    "scout": "readonly",
     "poteto-bug-fix": "bug_fix",
     "poteto-perf-issue": "perf",
     "poteto-hillclimb": "perf",
@@ -31,47 +37,19 @@
       "labels": {
         "backend": {
           "criteria": "Almost all of it is server-side or non-UI code: services, APIs, databases or migrations, schedulers or workers, CLIs, scripts, build or test tooling, deploy or infra config, agent or LLM pipelines, or their tests. UI files are untouched or only trivially wired.",
-          "then": {
-            "instructions": "How hard is this server-side assignment?",
-            "labels": {
-              "hard": {
-                "criteria": "Design or correctness is the hard part: several services or modules change together, state machines, concurrency or locking, data migrations, security or permission boundaries, protocol or contract changes, or a root cause that is still open.",
-                "use": ["sol", "neon"]
-              },
-              "routine": {
-                "criteria": "The approach is already given and the change is contained: an endpoint, CRUD, query, script, config, CLI command, or tests in one module or a few closely related files.",
-                "use": "sol"
-              }
-            },
-            "fallback": "hard",
-            "minConfidence": 0.5
-          }
+          "use": ["sol", "neon"]
         },
         "frontend": {
           "criteria": "Almost all of it is user-interface code: pages, components, styles, design tokens, layout, motion, UI copy, client-side state, or their tests. Server-side code is untouched or only trivially wired.",
-          "then": {
-            "instructions": "Is any part of the look and feel of this user-interface assignment left for the worker to decide?",
-            "labels": {
-              "design": {
-                "criteria": "Yes, at least part of it: visual style, layout or page structure, typography, color or theme palettes, spacing, motion or transitions, interaction design, or a redesign, overhaul or visual polish pass.",
-                "use": "opus"
-              },
-              "development": {
-                "criteria": "No: every visual decision is already made by a spec, sketch, mockup, existing pattern or exact wording, or the work has no visual side at all (wiring data or endpoints, client-state logic, refactors, fixes, tests, cleanup).",
-                "use": "neon"
-              }
-            },
-            "fallback": "design",
-            "minConfidence": 0.5
-          }
+          "use": ["opus", "neon"]
         },
         "both": {
           "criteria": "Substantial work on both sides: user-interface code and server-side code change together in this one assignment.",
-          "use": ["opus", "neon"]
+          "use": ["opus", "neon", "sol"]
         },
         "other": {
           "criteria": "No code is written or changed: documentation, planning, or agent configuration only.",
-          "use": ["opus", "neon"]
+          "use": ["opus", "neon", "sol"]
         }
       },
       "fallback": "both"
@@ -79,64 +57,48 @@
     "light": {
       "models": {
         "terra": ["openai-codex/gpt-6.1-terra:xhigh"],
-        "hydrogen": ["antigravity-cli/gemini-4-hydrogen:xhigh"]
+        "hydrogen": ["antigravity-cli/gemini-4-hydrogen:xhigh"],
+        "sonnet": ["anthropic/claude-sonnet-5-5:auto"],
+        "dsflash": ["opencode-go/deepseek-v4.1-flash:auto"]
       },
-      "instructions": "Classify this lightweight worker assignment by what the worker mainly does.",
+      "instructions": "Does this lightweight worker assignment require the worker to look at images?",
       "labels": {
-        "run_and_collect": {
-          "criteria": "Carry out steps that are already given and record what happened: run tests, builds, CLI or deploy checks, drive a live UI through a described flow, capture evidence or screenshots, search logs, or make mechanical batch edits such as lint fixes, renames, or comment translation.",
-          "use": "terra"
-        },
-        "read_and_judge": {
-          "criteria": "Read code or documents and reach conclusions that need judgment: audits, bug hunts or root-cause investigation, citation or spec-compliance checks, contract comparison, or small edits where following the instructions exactly matters.",
-          "use": "hydrogen"
+        "text": {
+          "criteria": "No: everything it works from is text, such as code, documents, logs, command output, search results or web pages read as text. Running steps, collecting evidence as text, research, audits, bug hunts, reviews and small edits all count here.",
+          "use": ["terra", "hydrogen", "sonnet", "dsflash"]
         },
         "visual_review": {
-          "criteria": "Judge the visual quality of screenshots or recordings: layout, spacing, clipping, dark and light parity, aesthetics.",
-          "use": "hydrogen"
+          "criteria": "Yes: it judges screenshots, recordings, rendered pages or other images, for example layout, spacing, clipping, dark and light parity or aesthetics, or it drives a UI by looking at the screen.",
+          "use": ["terra", "hydrogen", "sonnet"]
         }
       },
-      "fallback": "read_and_judge"
+      "fallback": "visual_review"
+    },
+    "readonly": {
+      "models": {
+        "terra": ["openai-codex/gpt-6.1-terra:xhigh"],
+        "haiku": ["anthropic/claude-haiku-5-5:xhigh"],
+        "dsflash": ["opencode-go/deepseek-v4.1-flash:auto"]
+      },
+      "instructions": "Does this read-only assignment require the worker to look at images?",
+      "labels": {
+        "text": {
+          "criteria": "No: everything it works from is text, such as code, documents, logs, command output, search results or web pages read as text. Web search, research, code search, reading given files or line ranges, audits and fact checks all count here.",
+          "use": ["terra", "haiku", "dsflash"]
+        },
+        "visual_review": {
+          "criteria": "Yes: it judges screenshots, recordings, rendered pages or other images.",
+          "use": ["terra", "haiku"]
+        }
+      },
+      "fallback": "visual_review"
     },
     "bug_fix": {
       "models": {
         "astra": ["openai-codex/gpt-6.2-astra:auto"],
         "neon": ["antigravity-cli/gemini-4-neon:xhigh"]
       },
-      "instructions": "Where does the code this delegated assignment works on live?",
-      "labels": {
-        "backend": {
-          "criteria": "Almost all of it is server-side or non-UI code: services, APIs, databases or migrations, schedulers or workers, CLIs, scripts, build or test tooling, deploy or infra config, agent or LLM pipelines, or their tests. UI files are untouched or only trivially wired.",
-          "then": {
-            "instructions": "How far across the codebase do this delegated assignment's changes spread?",
-            "labels": {
-              "focused": {
-                "criteria": "One subsystem, module, or feature area: a single service, package, page, pipeline stage, or a handful of closely related files and their tests.",
-                "use": "astra"
-              },
-              "wide": {
-                "criteria": "Several subsystems change together in this one assignment: three or more modules, packages, services, or layers, or a sweep across the repository.",
-                "use": "neon"
-              }
-            },
-            "fallback": "focused",
-            "minConfidence": 0
-          }
-        },
-        "frontend": {
-          "criteria": "Almost all of it is user-interface code: pages, components, styles, design tokens, layout, motion, UI copy, client-side state, or their tests. Server-side code is untouched or only trivially wired.",
-          "use": "neon"
-        },
-        "both": {
-          "criteria": "Substantial work on both sides: user-interface code and server-side code change together in this one assignment.",
-          "use": "neon"
-        },
-        "other": {
-          "criteria": "No code is written or changed: documentation, planning, or agent configuration only.",
-          "use": "neon"
-        }
-      },
-      "fallback": "both"
+      "use": ["astra", "neon"]
     },
     "perf": {
       "models": {
@@ -144,36 +106,14 @@
         "neon": ["antigravity-cli/gemini-4-neon:xhigh"],
         "opus": ["anthropic/claude-opus-5-5:auto"]
       },
-      "instructions": "Classify this performance assignment by where the slow path is.",
-      "labels": {
-        "backend_systems": {
-          "criteria": "The slow path is in server-side or systems code: service CPU, memory or I/O, database queries, concurrency, model inference or batch pipelines, or service build and startup.",
-          "use": "astra"
-        },
-        "general": {
-          "criteria": "Anything else: rendering or interaction performance in a browser, app, or game client (DOM, canvas, WebGL, shaders, frame time), latency that crosses layers, or a bottleneck that is not yet located.",
-          "use": ["opus", "neon"]
-        }
-      },
-      "fallback": "general"
+      "use": ["astra", "neon", "opus"]
     },
     "review": {
       "models": {
         "sol": ["openai-codex/gpt-6.2-sol:auto"],
         "neon": ["antigravity-cli/gemini-4-neon:xhigh"]
       },
-      "instructions": "Classify this independent code review by where the code under review lives.",
-      "labels": {
-        "backend_heavy": {
-          "criteria": "The code under review is mostly server-side or non-UI code: services, APIs, databases or migrations, schedulers, CLIs, scripts, deploy or infra, or their tests. UI files are untouched or only trivially wired.",
-          "use": "neon"
-        },
-        "general": {
-          "criteria": "Anything else: user-interface code, changes that touch front end and back end together, or changes that cut across many modules.",
-          "use": ["sol", "neon"]
-        }
-      },
-      "fallback": "general"
+      "use": ["sol", "neon"]
     }
   }
 }

@@ -1,9 +1,13 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { judgeAnswering, judgeFailing } from "./__fixtures__/fake-judge.ts";
-import type { PoolConfig } from "./config.ts";
-import type { UsageLedger } from "./ledger.ts";
+import type { DirectPool, QuestionPool } from "./config.ts";
+import { FileLedger } from "./ledger.ts";
 import {
 	applyInjectedNames,
+	assignMember,
 	buildJevRequest,
 	claimPendingRoute,
 	enqueuePendingRoute,
@@ -19,9 +23,9 @@ import {
  * Pool under test:
  *   label "backend" -> narrower question "label.backend" (hard -> sol+neon, routine -> sol)
  *   label "frontend" -> opus
- *   label "other" -> opus + neon (rotating)
+ *   label "other" -> opus + neon (shared by weight)
  */
-const POOL: PoolConfig = {
+const POOL: QuestionPool = {
 	models: {
 		opus: ["anthropic/opus:auto"],
 		neon: ["acme/neon:xhigh"],
@@ -47,15 +51,19 @@ const POOL: PoolConfig = {
 	fallback: "other",
 };
 
-const ROUTING = { timeoutMs: 1500, minConfidence: 0.7, nonSpawnerShare: 1 };
+const ROUTING = { timeoutMs: 1500, minConfidence: 0.7 };
 
-class MemoryLedger implements UsageLedger {
-	readonly counts = new Map<string, number>();
-	next(key: string): number {
-		const turn = this.counts.get(key) ?? 0;
-		this.counts.set(key, turn + 1);
-		return turn;
-	}
+let dir: string;
+let ledgerCount = 0;
+beforeAll(() => {
+	dir = mkdtempSync(join(tmpdir(), "jev-router-test-"));
+});
+afterAll(() => {
+	rmSync(dir, { recursive: true, force: true });
+});
+
+function freshLedger(): FileLedger {
+	return new FileLedger(join(dir, `turns-${ledgerCount++}.json`));
 }
 
 function item(overrides: Partial<ParsedTaskItem> = {}): ParsedTaskItem {
@@ -127,14 +135,13 @@ describe("buildJevRequest", () => {
 });
 
 describe("routeTaskItem", () => {
-	test("confident answer picks the label's member and records the path", async () => {
+	test("confident answer allows the label's members and records the path", async () => {
 		const judge = judgeAnswering({ label: ["frontend", 0.9] });
-		const decision = await routeTaskItem(judge, "work", POOL, item(), ROUTING, new MemoryLedger(), undefined);
+		const decision = await routeTaskItem(judge, "work", POOL, item(), ROUTING);
 		expect(decision.reason).toBe("routed");
 		expect(decision.label).toBe("frontend");
-		expect(decision.models).toEqual(["anthropic/opus:auto"]);
+		expect(decision.use).toEqual(["opus"]);
 		expect(decision.confidence).toBe(0.9);
-		expect(decision.note).toBe("[jev:work] frontend (0.90) -> opus:auto");
 		expect(decision.steps).toHaveLength(1);
 		expect(decision.judgeModel).toBe("fake-jev");
 		expect(decision.cost).toBe(0.001);
@@ -143,7 +150,7 @@ describe("routeTaskItem", () => {
 
 	test("one judge call carries every question of the pool and the configured timeout", async () => {
 		const judge = judgeAnswering({ label: ["frontend", 0.9] });
-		await routeTaskItem(judge, "work", POOL, item(), ROUTING, new MemoryLedger(), undefined);
+		await routeTaskItem(judge, "work", POOL, item(), ROUTING);
 		expect(judge.calls).toHaveLength(1);
 		expect(Object.keys(judge.calls[0]!.questions).sort()).toEqual(["label", "label.backend"]);
 		expect(judge.calls[0]!.timeoutMs).toBe(1500);
@@ -151,59 +158,56 @@ describe("routeTaskItem", () => {
 
 	test("low margin at the root follows the fallback label", async () => {
 		const judge = judgeAnswering({ label: ["frontend", 0.4] });
-		const decision = await routeTaskItem(judge, "work", POOL, item(), ROUTING, new MemoryLedger(), undefined);
+		const decision = await routeTaskItem(judge, "work", POOL, item(), ROUTING);
 		expect(decision.reason).toBe("fallback: low confidence in frontend (0.40 < 0.7)");
 		expect(decision.label).toBe("other");
+		expect(decision.use).toEqual(["opus", "neon"]);
 		expect(decision.steps![0]!.choice).toBe("frontend");
 		expect(decision.steps![0]!.label).toBe("other");
-		expect(decision.note).toContain("(fallback)");
 	});
 
 	test("a margin exactly at the threshold is accepted", async () => {
 		const judge = judgeAnswering({ label: ["frontend", 0.7] });
-		const decision = await routeTaskItem(judge, "work", POOL, item(), ROUTING, new MemoryLedger(), undefined);
+		const decision = await routeTaskItem(judge, "work", POOL, item(), ROUTING);
 		expect(decision.reason).toBe("routed");
 		expect(decision.label).toBe("frontend");
 	});
 
 	test("judge error follows the fallback label and reports the error", async () => {
 		const judge = judgeFailing("http 503: down");
-		const decision = await routeTaskItem(judge, "work", POOL, item(), ROUTING, new MemoryLedger(), undefined);
+		const decision = await routeTaskItem(judge, "work", POOL, item(), ROUTING);
 		expect(decision.reason).toBe("fallback: http 503: down");
 		expect(decision.label).toBe("other");
-		expect(decision.models).toHaveLength(1);
-		expect(["anthropic/opus:auto", "acme/neon:xhigh"]).toContain(decision.models[0]!);
 		expect(decision.confidence).toBeUndefined();
 	});
 
 	test("an answer naming an unknown label counts as unusable", async () => {
 		const judge = judgeAnswering({ label: ["nonsense", 0.99] });
-		const decision = await routeTaskItem(judge, "work", POOL, item(), ROUTING, new MemoryLedger(), undefined);
+		const decision = await routeTaskItem(judge, "work", POOL, item(), ROUTING);
 		expect(decision.reason).toBe("fallback: no usable answer");
 		expect(decision.label).toBe("other");
 	});
 
 	test("nested question: both answers confident follow the `then` path", async () => {
 		const judge = judgeAnswering({ label: ["backend", 0.9], "label.backend": ["routine", 0.8] });
-		const decision = await routeTaskItem(judge, "work", POOL, item(), ROUTING, new MemoryLedger(), undefined);
+		const decision = await routeTaskItem(judge, "work", POOL, item(), ROUTING);
 		expect(decision.reason).toBe("routed");
 		expect(decision.label).toBe("backend/routine");
-		expect(decision.models).toEqual(["openai/sol:auto"]);
+		expect(decision.use).toEqual(["sol"]);
 		expect(decision.steps!.map((step) => step.question)).toEqual(["label", "label.backend"]);
 		expect(decision.confidence).toBe(0.9);
-		expect(decision.note).toBe("[jev:work] backend/routine (0.90, 0.80) -> sol:auto");
 	});
 
 	test("nested question uses its own minConfidence (0.5) instead of the global one", async () => {
 		const judge = judgeAnswering({ label: ["backend", 0.9], "label.backend": ["routine", 0.55] });
-		const decision = await routeTaskItem(judge, "work", POOL, item(), ROUTING, new MemoryLedger(), undefined);
+		const decision = await routeTaskItem(judge, "work", POOL, item(), ROUTING);
 		expect(decision.reason).toBe("routed");
 		expect(decision.label).toBe("backend/routine");
 	});
 
 	test("nested question below its floor follows the nested fallback", async () => {
 		const judge = judgeAnswering({ label: ["backend", 0.9], "label.backend": ["routine", 0.3] });
-		const decision = await routeTaskItem(judge, "work", POOL, item(), ROUTING, new MemoryLedger(), undefined);
+		const decision = await routeTaskItem(judge, "work", POOL, item(), ROUTING);
 		expect(decision.reason).toBe("fallback: low confidence in routine (0.30 < 0.5)");
 		expect(decision.label).toBe("backend/hard");
 		expect(decision.steps).toHaveLength(2);
@@ -211,69 +215,66 @@ describe("routeTaskItem", () => {
 
 	test("nested question missing from the answers follows the nested fallback", async () => {
 		const judge = judgeAnswering({ label: ["backend", 0.9] });
-		const decision = await routeTaskItem(judge, "work", POOL, item(), ROUTING, new MemoryLedger(), undefined);
+		const decision = await routeTaskItem(judge, "work", POOL, item(), ROUTING);
 		expect(decision.reason).toBe("fallback: no usable answer");
 		expect(decision.label).toBe("backend/hard");
 	});
 
 	test("a failed root answer keeps the first failure reason even when the fallback has a `then`", async () => {
-		const pool: PoolConfig = { ...POOL, fallback: "backend" };
+		const pool: QuestionPool = { ...POOL, fallback: "backend" };
 		const judge = judgeFailing("timeout");
-		const decision = await routeTaskItem(judge, "work", pool, item(), ROUTING, new MemoryLedger(), undefined);
+		const decision = await routeTaskItem(judge, "work", pool, item(), ROUTING);
 		expect(decision.reason).toBe("fallback: timeout");
 		expect(decision.label).toBe("backend/hard");
 	});
 
-	test("members sharing a label take turns through the ledger", async () => {
-		const ledger = new MemoryLedger();
-		const picked: string[] = [];
-		for (let turn = 0; turn < 4; turn++) {
-			const judge = judgeAnswering({ label: ["other", 0.9] });
-			const decision = await routeTaskItem(judge, "work", POOL, item(), ROUTING, ledger, undefined);
-			picked.push(decision.models[0]!);
-		}
-		expect(picked).toEqual([
-			"anthropic/opus:auto",
-			"acme/neon:xhigh",
-			"anthropic/opus:auto",
-			"acme/neon:xhigh",
-		]);
-		expect(ledger.counts.get("work/other")).toBe(4);
+	test("a pool that asks no question allows all its members without calling Jev", async () => {
+		const pool: DirectPool = { models: { astra: ["openai/astra:auto"], neon: ["acme/neon:xhigh"] }, use: ["astra", "neon"] };
+		const judge = judgeAnswering({});
+		const decision = await routeTaskItem(judge, "bug_fix", pool, item(), ROUTING);
+		expect(judge.calls).toHaveLength(0);
+		expect(decision).toEqual({ reason: "direct", poolName: "bug_fix", label: "*", use: ["astra", "neon"], ms: 0 });
+	});
+});
+
+describe("assignMember", () => {
+	test("a single allowed member takes the spawn", async () => {
+		const decision = await routeTaskItem(judgeAnswering({ label: ["frontend", 0.9] }), "work", POOL, item(), ROUTING);
+		const assignment = assignMember(decision, POOL, [1], freshLedger());
+		expect(assignment.member).toBe("opus");
+		expect(assignment.models).toEqual(["anthropic/opus:auto"]);
+		expect(assignment.note).toBe("[jev:work] frontend (0.90) -> opus:auto");
 	});
 
-	test("a single-member label does not touch the ledger", async () => {
-		const ledger = new MemoryLedger();
-		await routeTaskItem(judgeAnswering({ label: ["frontend", 0.9] }), "work", POOL, item(), ROUTING, ledger, undefined);
-		expect(ledger.counts.size).toBe(0);
-	});
-
-	test("the spawner's own model takes fewer turns when nonSpawnerShare > 1", async () => {
-		const ledger = new MemoryLedger();
-		const config = { ...ROUTING, nonSpawnerShare: 3 };
-		const picked: string[] = [];
-		for (let turn = 0; turn < 8; turn++) {
-			const judge = judgeAnswering({ label: ["other", 0.9] });
-			// The spawning session runs opus, so opus takes 1 turn for every 3 of neon.
-			const decision = await routeTaskItem(judge, "work", POOL, item(), config, ledger, "opus");
-			picked.push(modelId(decision.models[0]!));
-		}
-		expect(picked.slice(0, 4).filter((id) => id === "opus")).toHaveLength(1);
-		expect(picked.slice(0, 4).filter((id) => id === "neon")).toHaveLength(3);
-		expect(picked.slice(4)).toEqual(picked.slice(0, 4));
-	});
-
-	test("rotation is keyed by pool and final label path", async () => {
-		const ledger = new MemoryLedger();
-		await routeTaskItem(
-			judgeAnswering({ label: ["backend", 0.9], "label.backend": ["hard", 0.9] }),
+	test("the note shows every question's margin, or that the route fell back", async () => {
+		const nested = await routeTaskItem(
+			judgeAnswering({ label: ["backend", 0.9], "label.backend": ["routine", 0.8] }),
 			"work",
 			POOL,
 			item(),
 			ROUTING,
-			ledger,
-			undefined,
 		);
-		expect([...ledger.counts.keys()]).toEqual(["work/backend/hard"]);
+		expect(assignMember(nested, POOL, [1], freshLedger()).note).toBe("[jev:work] backend/routine (0.90, 0.80) -> sol:auto");
+		const fallback = await routeTaskItem(judgeFailing("down"), "work", POOL, item(), ROUTING);
+		expect(assignMember(fallback, POOL, [1, 1], freshLedger()).note).toBe("[jev:work] other (fallback) -> opus:auto [opus 50% neon 50%]");
+	});
+
+	test("members sharing a label split the spawns by weight, and the note shows the shares", async () => {
+		const decision = await routeTaskItem(judgeAnswering({ label: ["other", 0.9] }), "work", POOL, item(), ROUTING);
+		const ledger = freshLedger();
+		const picked = Array.from({ length: 4 }, () => assignMember(decision, POOL, [3, 1], ledger));
+		expect(picked.map((assignment) => assignment.member)).toEqual(["opus", "opus", "neon", "opus"]);
+		expect(picked[0]!.note).toBe("[jev:work] other (0.90) -> opus:auto [opus 75% neon 25%]");
+		expect(ledger.snapshot()["work/other"]!.picks).toEqual({ opus: 3, neon: 1 });
+	});
+
+	test("a pool that asks no question keys its turns by pool and shows no label", () => {
+		const pool: DirectPool = { models: { astra: ["openai/astra:auto"], neon: ["acme/neon:xhigh"] }, use: ["astra", "neon"] };
+		const ledger = freshLedger();
+		const assignment = assignMember({ reason: "direct", poolName: "bug_fix", label: "*", use: ["astra", "neon"], ms: 0 }, pool, [0, 1], ledger);
+		expect(assignment.member).toBe("neon");
+		expect(assignment.note).toBe("[jev:bug_fix] -> neon:xhigh [astra 0% neon 100%]");
+		expect(Object.keys(ledger.snapshot())).toEqual(["bug_fix/*"]);
 	});
 });
 

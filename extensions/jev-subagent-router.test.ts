@@ -276,3 +276,102 @@ describe("jev-subagent-router extension", () => {
 		expect(spawn.model).toEqual(["acme/fast:auto"]);
 	});
 });
+
+describe("jev-subagent-router extension: quota balance", () => {
+	const OPUS = ["anthropic/claude-opus:auto"];
+	const NEON = ["antigravity-cli/gemini-neon:high"];
+	const BALANCED = {
+		...POOLS,
+		quotaBalance: { reserve: 0.1 },
+		pools: {
+			work: {
+				models: { opus: OPUS, neon: NEON },
+				instructions: "Which kind of work is this?",
+				labels: {
+					easy: { criteria: "easy work", use: ["opus"] },
+					hard: { criteria: "hard work", use: ["opus", "neon"] },
+				},
+				fallback: "hard",
+			},
+		},
+	};
+	const HOUR = 3_600_000;
+	const WEEK = 168 * HOUR;
+
+	/**
+	 * Seed the shared usage cache as just checked, so the extension reads it instead of running `omp` and `agy`.
+	 * Each subscription gets a weekly window with `left` of it remaining and `timeLeft` of the week to go.
+	 */
+	function writeReadings(
+		opus: { left: number; timeLeft: number },
+		neon: { left: number; timeLeft: number; fiveHourLeft?: number },
+		readAt = Date.now(),
+	): void {
+		const weekly = (id: string, left: number, timeLeft: number, scope?: string) => ({
+			id,
+			remaining: left,
+			durationMs: WEEK,
+			resetsAt: readAt + timeLeft * WEEK,
+			scope,
+		});
+		const neonWindows = [weekly("gemini-weekly", neon.left, neon.timeLeft, "gemini")];
+		if (neon.fiveHourLeft !== undefined) {
+			neonWindows.push({ id: "gemini-5h", remaining: neon.fiveHourLeft, durationMs: 5 * HOUR, resetsAt: readAt + 2.5 * HOUR, scope: "gemini" });
+		}
+		const logDir = join(AGENT_DIR, "logs/jev-subagent-router");
+		mkdirSync(logDir, { recursive: true });
+		rmSync(join(logDir, "turns.json"), { force: true });
+		writeFileSync(
+			join(logDir, "quota.json"),
+			JSON.stringify({
+				anthropic: { checkedAt: Date.now(), snapshot: { fetchedAt: readAt, windows: [weekly("anthropic:7d", opus.left, opus.timeLeft)] } },
+				"antigravity-cli": { checkedAt: Date.now(), snapshot: { fetchedAt: readAt, windows: neonWindows } },
+			}),
+		);
+	}
+
+	/** Route a batch of `count` hard spawns and return the model each one was given. */
+	async function spawnBatch(count: number): Promise<string[]> {
+		stubJudge(() => "hard");
+		const ext = await startExtension();
+		const result = await ext.toolCall({ tasks: Array.from({ length: count }, (_, i) => ({ agent: "worker", task: `t${i}` })) });
+		const models: string[] = [];
+		for (const task of result.input.tasks) models.push((await ext.spawn(task.name, "worker")).model[0]);
+		return models;
+	}
+
+	function tally(models: string[]): Record<string, number> {
+		const counts: Record<string, number> = {};
+		for (const model of models) counts[model] = (counts[model] ?? 0) + 1;
+		return counts;
+	}
+
+	test("a batch splits by pace: twice the pace takes twice the spawns", async () => {
+		writeConfig(BALANCED);
+		// opus: 90% left with 90% of the week to go (pace 1.0); neon: 25% left with half the week to go (pace 0.5).
+		writeReadings({ left: 0.9, timeLeft: 0.9 }, { left: 0.25, timeLeft: 0.5 });
+		expect(tally(await spawnBatch(6))).toEqual({ [OPUS[0]!]: 4, [NEON[0]!]: 2 });
+	});
+
+	test("a subscription whose 5h window is at its floor takes none of the batch", async () => {
+		writeConfig(BALANCED);
+		// neon's week is fine, but its 5h window has 0.4% left halfway through, under the 5% floor.
+		writeReadings({ left: 0.5, timeLeft: 0.9 }, { left: 0.9, timeLeft: 0.5, fiveHourLeft: 0.004 });
+		expect(tally(await spawnBatch(4))).toEqual({ [OPUS[0]!]: 4 });
+	});
+
+	test("the note of a shared spawn shows the shares", async () => {
+		writeConfig(BALANCED);
+		writeReadings({ left: 0.9, timeLeft: 0.9 }, { left: 0.25, timeLeft: 0.5 });
+		stubJudge(() => "hard");
+		const ext = await startExtension();
+		const result = await ext.toolCall({ agent: "worker", task: "x" });
+		expect((await ext.spawn(result.input.name, "worker")).note).toBe("[jev:work] hard (0.95) -> claude-opus:auto [opus 67% neon 33%]");
+	});
+
+	test("readings too old to trust leave the members sharing evenly", async () => {
+		writeConfig(BALANCED);
+		writeReadings({ left: 0.9, timeLeft: 0.9 }, { left: 0.25, timeLeft: 0.5 }, Date.now() - HOUR);
+		expect(tally(await spawnBatch(4))).toEqual({ [OPUS[0]!]: 2, [NEON[0]!]: 2 });
+	});
+});
