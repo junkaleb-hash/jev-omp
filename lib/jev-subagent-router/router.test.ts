@@ -12,6 +12,7 @@ import {
 	claimPendingRoute,
 	enqueuePendingRoute,
 	extractTaskItems,
+	lastResort,
 	matchStaticEscalation,
 	modelId,
 	type ParsedTaskItem,
@@ -21,9 +22,9 @@ import {
 
 /**
  * Pool under test:
- *   label "backend" -> narrower question "label.backend" (hard -> sol+neon, routine -> sol)
+ *   label "backend" -> narrower question "label.backend" (hard -> sol and neon sharing, routine -> sol)
  *   label "frontend" -> opus
- *   label "other" -> opus + neon (shared by weight)
+ *   label "other" -> opus and neon sharing
  */
 const POOL: QuestionPool = {
 	models: {
@@ -38,15 +39,15 @@ const POOL: QuestionPool = {
 			then: {
 				instructions: "How hard?",
 				labels: {
-					hard: { criteria: "hard", use: ["sol", "neon"] },
-					routine: { criteria: "routine", use: ["sol"] },
+					hard: { criteria: "hard", use: [["sol", "neon"]] },
+					routine: { criteria: "routine", use: [["sol"]] },
 				},
 				fallback: "hard",
 				minConfidence: 0.5,
 			},
 		},
-		frontend: { criteria: "ui", use: ["opus"] },
-		other: { criteria: "docs", use: ["opus", "neon"] },
+		frontend: { criteria: "ui", use: [["opus"]] },
+		other: { criteria: "docs", use: [["opus", "neon"]] },
 	},
 	fallback: "other",
 };
@@ -140,7 +141,7 @@ describe("routeTaskItem", () => {
 		const decision = await routeTaskItem(judge, "work", POOL, item(), ROUTING);
 		expect(decision.reason).toBe("routed");
 		expect(decision.label).toBe("frontend");
-		expect(decision.use).toEqual(["opus"]);
+		expect(decision.use).toEqual([["opus"]]);
 		expect(decision.confidence).toBe(0.9);
 		expect(decision.steps).toHaveLength(1);
 		expect(decision.judgeModel).toBe("fake-jev");
@@ -161,7 +162,7 @@ describe("routeTaskItem", () => {
 		const decision = await routeTaskItem(judge, "work", POOL, item(), ROUTING);
 		expect(decision.reason).toBe("fallback: low confidence in frontend (0.40 < 0.7)");
 		expect(decision.label).toBe("other");
-		expect(decision.use).toEqual(["opus", "neon"]);
+		expect(decision.use).toEqual([["opus", "neon"]]);
 		expect(decision.steps![0]!.choice).toBe("frontend");
 		expect(decision.steps![0]!.label).toBe("other");
 	});
@@ -193,7 +194,7 @@ describe("routeTaskItem", () => {
 		const decision = await routeTaskItem(judge, "work", POOL, item(), ROUTING);
 		expect(decision.reason).toBe("routed");
 		expect(decision.label).toBe("backend/routine");
-		expect(decision.use).toEqual(["sol"]);
+		expect(decision.use).toEqual([["sol"]]);
 		expect(decision.steps!.map((step) => step.question)).toEqual(["label", "label.backend"]);
 		expect(decision.confidence).toBe(0.9);
 	});
@@ -229,18 +230,20 @@ describe("routeTaskItem", () => {
 	});
 
 	test("a pool that asks no question allows all its members without calling Jev", async () => {
-		const pool: DirectPool = { models: { astra: ["openai/astra:auto"], neon: ["acme/neon:xhigh"] }, use: ["astra", "neon"] };
+		const pool: DirectPool = { models: { astra: ["openai/astra:auto"], neon: ["acme/neon:xhigh"] }, use: [["astra"], ["neon"]] };
 		const judge = judgeAnswering({});
 		const decision = await routeTaskItem(judge, "bug_fix", pool, item(), ROUTING);
 		expect(judge.calls).toHaveLength(0);
-		expect(decision).toEqual({ reason: "direct", poolName: "bug_fix", label: "*", use: ["astra", "neon"], ms: 0 });
+		expect(decision).toEqual({ reason: "direct", poolName: "bug_fix", label: "*", use: [["astra"], ["neon"]], ms: 0 });
 	});
 });
 
 describe("assignMember", () => {
-	test("a single allowed member takes the spawn", async () => {
+	const only = (member: string) => ({ members: [member], weights: [1], held: [] });
+
+	test("a single candidate takes the spawn", async () => {
 		const decision = await routeTaskItem(judgeAnswering({ label: ["frontend", 0.9] }), "work", POOL, item(), ROUTING);
-		const assignment = assignMember(decision, POOL, [1], freshLedger());
+		const assignment = assignMember(decision, POOL, only("opus"), freshLedger());
 		expect(assignment.member).toBe("opus");
 		expect(assignment.models).toEqual(["anthropic/opus:auto"]);
 		expect(assignment.note).toBe("[jev:work] frontend (0.90) -> opus:auto");
@@ -254,27 +257,56 @@ describe("assignMember", () => {
 			item(),
 			ROUTING,
 		);
-		expect(assignMember(nested, POOL, [1], freshLedger()).note).toBe("[jev:work] backend/routine (0.90, 0.80) -> sol:auto");
+		expect(assignMember(nested, POOL, only("sol"), freshLedger()).note).toBe("[jev:work] backend/routine (0.90, 0.80) -> sol:auto");
 		const fallback = await routeTaskItem(judgeFailing("down"), "work", POOL, item(), ROUTING);
-		expect(assignMember(fallback, POOL, [1, 1], freshLedger()).note).toBe("[jev:work] other (fallback) -> opus:auto [opus 50% neon 50%]");
+		const shared = { members: ["opus", "neon"], weights: [1, 1], held: [] };
+		expect(assignMember(fallback, POOL, shared, freshLedger()).note).toBe("[jev:work] other (fallback) -> opus:auto [opus 50% neon 50%]");
 	});
 
-	test("members sharing a label split the spawns by weight, and the note shows the shares", async () => {
+	test("candidates sharing a place split the spawns by weight, and the note shows the shares", async () => {
 		const decision = await routeTaskItem(judgeAnswering({ label: ["other", 0.9] }), "work", POOL, item(), ROUTING);
 		const ledger = freshLedger();
-		const picked = Array.from({ length: 4 }, () => assignMember(decision, POOL, [3, 1], ledger));
+		const shared = { members: ["opus", "neon"], weights: [3, 1], held: [] };
+		const picked = Array.from({ length: 4 }, () => assignMember(decision, POOL, shared, ledger));
 		expect(picked.map((assignment) => assignment.member)).toEqual(["opus", "opus", "neon", "opus"]);
 		expect(picked[0]!.note).toBe("[jev:work] other (0.90) -> opus:auto [opus 75% neon 25%]");
 		expect(ledger.snapshot()["work/other"]!.picks).toEqual({ opus: 3, neon: 1 });
 	});
 
+	test("the note names the members passed over and why", () => {
+		const pool: DirectPool = { models: { astra: ["openai/astra:auto"], neon: ["acme/neon:xhigh"] }, use: [["astra", "neon"]] };
+		const decision = { reason: "direct", poolName: "review", label: "*", use: pool.use, ms: 0 };
+		expect(assignMember(decision, pool, { ...only("neon"), held: ["astra"] }, freshLedger()).note).toBe(
+			"[jev:review] -> neon:xhigh (astra held)",
+		);
+		expect(assignMember(decision, pool, { ...only("neon"), author: "astra" }, freshLedger()).note).toBe(
+			"[jev:review] -> neon:xhigh (astra wrote the code)",
+		);
+		expect(assignMember(decision, pool, { ...only("astra"), held: ["neon"], author: "astra" }, freshLedger()).note).toBe(
+			"[jev:review] -> astra:auto (neon held)",
+		);
+	});
+
 	test("a pool that asks no question keys its turns by pool and shows no label", () => {
-		const pool: DirectPool = { models: { astra: ["openai/astra:auto"], neon: ["acme/neon:xhigh"] }, use: ["astra", "neon"] };
+		const pool: DirectPool = { models: { astra: ["openai/astra:auto"], neon: ["acme/neon:xhigh"] }, use: [["astra", "neon"]] };
 		const ledger = freshLedger();
-		const assignment = assignMember({ reason: "direct", poolName: "bug_fix", label: "*", use: ["astra", "neon"], ms: 0 }, pool, [0, 1], ledger);
+		const decision = { reason: "direct", poolName: "bug_fix", label: "*", use: pool.use, ms: 0 };
+		const assignment = assignMember(decision, pool, { members: ["astra", "neon"], weights: [0, 1], held: [] }, ledger);
 		expect(assignment.member).toBe("neon");
 		expect(assignment.note).toBe("[jev:bug_fix] -> neon:xhigh [astra 0% neon 100%]");
 		expect(Object.keys(ledger.snapshot())).toEqual(["bug_fix/*"]);
+	});
+});
+
+describe("lastResort", () => {
+	test("moves a member behind every other place, dropping a place it leaves empty", () => {
+		expect(lastResort([["sol", "neon"]], "sol")).toEqual([["neon"], ["sol"]]);
+		expect(lastResort([["opus"], ["neon"]], "opus")).toEqual([["neon"], ["opus"]]);
+	});
+
+	test("a member outside the order never joins it", () => {
+		const order = [["sol", "neon"]];
+		expect(lastResort(order, "opus")).toBe(order);
 	});
 });
 

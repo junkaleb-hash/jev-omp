@@ -58,42 +58,43 @@ OMP leaves `task.perCallModel` off by default, locking each agent to one static 
 
 1. **Pools & question trees:** [`config/jev-subagent-pools.json`](config/jev-subagent-pools.json) maps agents to **pools**. A pool pairs candidate models with a question tree (instructions, labels with criteria, fallback label)—or lists members directly under `use` to skip Jev and balance only.
 2. **Batch classification:** When an agent calls `task`, the router gathers every pooled item without an explicit model and resolves each question path via Jev (trees over 20 questions batch at 20 per HTTP request), sending the target agent, task brief, `solutionSpace`, shared context, and linked `local://` files.
-3. **Confidence, weights & shared ledger:** Answers meeting `minConfidence` (default `0.7`) follow that label; lower confidence takes the fallback. Multi-model labels distribute spawns by weight (`1` each by default, or quota pace with `quotaBalance`, multiplied by `nonSpawnerShare` for models different from the parent session). A file-backed ledger coordinates across all open OMP tabs so a batch of six parallel spawns spreads cleanly instead of piling onto one model.
-4. **Static escalations:** Bypass Jev completely. For example, a `computer-use` task carrying `[escalate]` jumps straight to a fixed stronger model even when Jev routing is `off` or the active profile is outside `allowedOmpProfiles`.
-5. **Native hook & audit log:** Chosen models apply inside `before_subagent_spawn`, and every decision logs to `~/.omp/agent/logs/jev-subagent-router/`.
+3. **Order, quota & shared ledger:** Answers meeting `minConfidence` (default `0.7`) follow that label; lower confidence takes the fallback. A label's `use` lists members in order of preference, and a nested list puts members in one shared place: `["sol", ["opus", "neon"]]` gives every spawn to sol, and to opus and neon only once sol's quota is at its floor. Members sharing a place split spawns by weight (`1` each, or quota pace with `quotaBalance`). A file-backed ledger coordinates across all open OMP tabs so a batch of six parallel spawns spreads cleanly instead of piling onto one model.
+4. **Reviews skip the author:** A pool with `reviews` (the reviewer pool lists the pools that write code) moves the model that wrote all of a session's code since its last review behind every other member, so another model reviews it unless none has quota left.
+5. **Static escalations:** Bypass Jev completely. For example, a `computer-use` task carrying `[escalate]` jumps straight to a fixed stronger model even when Jev routing is `off` or the active profile is outside `allowedOmpProfiles`.
+6. **Native hook & audit log:** Chosen models apply inside `before_subagent_spawn`, and every decision logs to `~/.omp/agent/logs/jev-subagent-router/`.
 
 ### Quota Balance
 
-Enable `quotaBalance` so each model's weight tracks its subscription's remaining pace—burning down multiple subscriptions together instead of exhausting one while another expires half-unused. Reads Anthropic, OpenAI Codex, and OpenCode Go via `omp usage --json`, and Antigravity via `agy -p "/usage"` on `PATH` (no model turn). Models sharing a subscription share one reading.
+Enable `quotaBalance` so a member whose subscription runs low hands its spawns to the next one in its order, and members sharing a place split spawns by how much each subscription has left for the time left. Reads Anthropic, OpenAI Codex, and OpenCode Go via `omp usage --json`, and Antigravity via `agy -p "/usage"` on `PATH` (no model turn). Models sharing a subscription share one reading.
 
 | Mechanism | Behavior |
 | :--- | :--- |
-| **Pace** | Remaining share of the longest window (weekly) divided by time left in that window (`1` hits zero at reset; `3` leaves two-thirds unused; `0.5` runs out halfway). |
-| **Floor** | Reserves `reserve` (default `10%`) of each window for your main session, scaled by time left so it reaches zero at reset. Any subscription at or below a window floor (including the 5-hour window) pauses subagent spawns while another candidate sits above its floor; if all hit a floor, pace breaks the tie. |
+| **Pace** | Remaining share of the longest window (weekly) divided by time left in that window (`1` hits zero at reset; `3` leaves two-thirds unused; `0.5` runs out halfway). Members sharing a place split spawns by pace. |
+| **Floor** | Reserves `reserve` (default `10%`) of each window for your main session, scaled by time left so it reaches zero at reset. A member with any window (including the 5-hour window) at or below its floor passes its spawns to the next place in `use`; if every member is at a floor, pace decides among all of them. |
 | **Cache** | Stored in `~/.omp/agent/logs/jev-subagent-router/quota.json`, refreshed in the background after 2 minutes while Jev answers. Readings older than 15 minutes fall back to weight `1`; missing readings wait up to 15 seconds. |
 
-Because a spawn's exact token spend is unknown upfront, weights act as a feedback loop: whichever subscription drains faster automatically receives fewer of the next spawns.
+Because a spawn's exact token spend is unknown upfront, the weights in a shared place act as a feedback loop: whichever subscription drains faster automatically receives fewer of the next spawns.
 
 ```json
 "quotaBalance": { "reserve": 0.1 }
 ```
 
-Example `"light"` pool from [`config/jev-subagent-pools.json`](config/jev-subagent-pools.json) — DeepSeek V4.1 Flash has no image input, so screenshot tasks and low-confidence calls stay on the three vision-capable models:
+Example `"work"` pool from [`config/jev-subagent-pools.json`](config/jev-subagent-pools.json)—each kind of code goes to the model best at it, and the others step in only once its quota runs low:
 
 ```json
-"light": {
+"work": {
   "models": {
-    "terra":    ["openai-codex/gpt-6.1-terra:xhigh"],
-    "hydrogen": ["antigravity-cli/gemini-4-hydrogen:xhigh"],
-    "sonnet":   ["anthropic/claude-sonnet-5-5:auto"],
-    "dsflash":  ["opencode-go/deepseek-v4.1-flash:auto"]
+    "opus": ["anthropic/claude-opus-5-5:auto"],
+    "neon": ["antigravity-cli/gemini-4-neon:xhigh"],
+    "sol":  ["openai-codex/gpt-6.2-sol:auto"]
   },
-  "instructions": "Does this lightweight worker assignment require the worker to look at images?",
+  "instructions": "Where does the code this delegated assignment works on live?",
   "labels": {
-    "text":          { "criteria": "No: everything it works from is text ...", "use": ["terra", "hydrogen", "sonnet", "dsflash"] },
-    "visual_review": { "criteria": "Yes: it judges screenshots, recordings ...", "use": ["terra", "hydrogen", "sonnet"] }
+    "backend":  { "criteria": "Almost all of it is server-side or non-UI code ...", "use": ["sol", ["opus", "neon"]] },
+    "frontend": { "criteria": "Almost all of it is user-interface code ...", "use": ["opus", "neon"] },
+    "both":     { "criteria": "Anything else: UI and server code change together, or no code ...", "use": [["opus", "neon"], "sol"] }
   },
-  "fallback": "visual_review"
+  "fallback": "both"
 }
 ```
 
@@ -158,7 +159,7 @@ Requirements: **OMP**, **Bun**, and a configured provider serving Jev *(I call T
 bun test
 ```
 
-Runs **257 tests across 12 files** with zero network calls—covering config parsing, request building, fake-judge routing, quota pacing and floors, fallbacks, static escalation, spawn matching, and context trimming.
+Runs **267 tests across 12 files** with zero network calls—covering config parsing, request building, fake-judge routing, member order, quota pacing and floors, review authorship, fallbacks, static escalation, spawn matching, and context trimming.
 
 ### Privacy Note for Offline Auditing (`audit-history.ts`)
 

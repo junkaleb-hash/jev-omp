@@ -15,11 +15,11 @@ import {
 	updateRouterMode,
 } from "../lib/jev-subagent-router/config.ts";
 import { FileLedger } from "../lib/jev-subagent-router/ledger.ts";
-import type { Standing } from "../lib/jev-subagent-router/quota-balance.ts";
+import { openPlace, type Standing } from "../lib/jev-subagent-router/quota-balance.ts";
 import { describePoolShares, describeQuota } from "../lib/jev-subagent-router/quota-report.ts";
 import {
-	labelWeights,
 	parseSelector,
+	placeWeights,
 	type QuotaSource,
 	quotaSourcesFor,
 	standingsFor,
@@ -31,6 +31,7 @@ import {
 	claimPendingRoute,
 	enqueuePendingRoute,
 	extractTaskItems,
+	lastResort,
 	matchStaticEscalation,
 	modelId,
 	type ParsedTaskItem,
@@ -73,8 +74,12 @@ interface Placement {
 	confidence?: number;
 	cost?: number;
 	steps?: RouteStep[];
-	/** The members the route allowed and the weight each had; absent for a static escalation. */
+	/** The members that could take the spawn when it was placed and the weight each had; absent for a static escalation. */
 	weights?: Record<string, number>;
+	/** Members passed over because their quota was at a floor. */
+	held?: string[];
+	/** The member moved behind the others because it wrote the code under review. */
+	author?: string;
 }
 
 /** A refresh of usage readings under way: the commands it runs, and its end. */
@@ -102,6 +107,22 @@ export default function jevSubagentRouter(pi: ExtensionAPI): void {
 	let nameSeq = 0;
 	const pending: PendingSpawn[] = [];
 	const recent: RecentRecord[] = [];
+	/** Models of the code spawns placed in this session since its last review, and whether a review has come since. */
+	const wave = { models: new Set<string>(), reviewed: false };
+	/** Count a code spawn's model toward the wave the next review looks at; the first code spawn after a review starts a new wave. */
+	const noteCodeSpawn = (model: string) => {
+		if (wave.reviewed) {
+			wave.models.clear();
+			wave.reviewed = false;
+		}
+		wave.models.add(model);
+	};
+	/** The member of a reviewing pool that runs the one model that wrote the whole wave, if one did. */
+	const authorIn = (pool: PoolConfig): string | undefined => {
+		if (wave.models.size !== 1) return undefined;
+		const [model] = wave.models;
+		return Object.keys(pool.models).find((member) => modelId(pool.models[member]![0]!) === model);
+	};
 	const writeLog = (record: Record<string, unknown>) => {
 		if (!logPath) return;
 		try {
@@ -139,6 +160,8 @@ export default function jevSubagentRouter(pi: ExtensionAPI): void {
 
 	const initSession = async (ctx: ExtensionContext) => {
 		pending.length = 0;
+		wave.models.clear();
+		wave.reviewed = false;
 		const loaded = loadRouterConfig();
 		const sessionId = ctx.sessionManager.getSessionId();
 		logPath = join(LOG_DIR, `${Date.now()}-${sessionId.slice(0, 8)}.jsonl`);
@@ -236,16 +259,23 @@ export default function jevSubagentRouter(pi: ExtensionAPI): void {
 		const standings = balance && quotaRefresh ? await readQuota(selectors, balance.reserve, quotaRefresh) : undefined;
 		if (standings) writeLog({ event: "quota_standings", standings: Object.fromEntries(standings) });
 
-		// Members are picked one spawn after another, so a batch spreads over them by weight.
+		// Members are picked one spawn after another, so a batch spreads over them by quota weight.
 		const spawnerModel = ctx.model ? modelId(ctx.model.id) : undefined;
+		const reviewedPools = new Set(Object.values(config.pools).flatMap((pool) => pool.reviews ?? []));
 		const placements: Placement[] = [
 			...staticMatches.map(({ item, route }) => ({ item, ...route })),
 			...decisions.map(({ item, decision }) => {
 				const pool = config.pools[decision.poolName]!;
-				const chains = decision.use.map((member) => pool.models[member]![0]!);
-				const quota = standings ? labelWeights(chains, standings) : chains.map(() => 1);
-				const weights = quota.map((weight, i) => (modelId(chains[i]!) === spawnerModel ? weight : weight * config.nonSpawnerShare));
-				const assignment = assignMember(decision, pool, weights, ledger);
+				const selectorOf = (member: string) => pool.models[member]![0]!;
+				const author = pool.reviews ? authorIn(pool) : undefined;
+				const order = author ? lastResort(decision.use, author) : decision.use;
+				const place = standings
+					? openPlace(order, (member) => standings.get(selectorOf(member)))
+					: { members: order[0]!, held: [] };
+				const weights = standings ? placeWeights(place.members.map(selectorOf), standings) : place.members.map(() => 1);
+				const assignment = assignMember(decision, pool, { ...place, weights, author }, ledger);
+				if (pool.reviews) wave.reviewed = true;
+				else if (reviewedPools.has(decision.poolName)) noteCodeSpawn(modelId(assignment.models[0]!));
 				return {
 					item,
 					reason: decision.reason,
@@ -257,7 +287,9 @@ export default function jevSubagentRouter(pi: ExtensionAPI): void {
 					confidence: decision.confidence,
 					cost: decision.cost,
 					steps: decision.steps,
-					weights: Object.fromEntries(decision.use.map((member, i) => [member, weights[i]!])),
+					weights: Object.fromEntries(place.members.map((member, i) => [member, weights[i]!])),
+					held: place.held,
+					author,
 				};
 			}),
 		];
@@ -298,7 +330,15 @@ export default function jevSubagentRouter(pi: ExtensionAPI): void {
 			};
 			recent.push(rec);
 			if (recent.length > 20) recent.shift();
-			writeLog({ event: "route_decision", ...rec, spawner: spawnerModel, steps: placement.steps, weights: placement.weights });
+			writeLog({
+				event: "route_decision",
+				...rec,
+				spawner: spawnerModel,
+				steps: placement.steps,
+				weights: placement.weights,
+				held: placement.held?.length ? placement.held : undefined,
+				author: placement.author,
+			});
 		}
 
 		if (ctx.hasUI) {
@@ -376,7 +416,7 @@ export default function jevSubagentRouter(pi: ExtensionAPI): void {
 				`omp profile: ${activeOmpProfile} (${allowed ? "active" : `inactive; allowed: ${config.allowedOmpProfiles.join(", ")}`})`,
 				`mode: ${config.mode} | judges: ${judgeLabels.join(", ") || "none"}`,
 				...quotaLines,
-				"pools (share each member gets now, before the spawner's own-model discount; spawns taken so far):",
+				"pools (who takes the next spawn now, then the backups; spawns taken so far):",
 				...poolLines,
 				`static escalations: ${Object.entries(config.staticEscalations).map(([a, r]) => `${a}[${r.marker}]->${r.models[0]}`).join(", ") || "(none)"}`,
 				...(warnings.length ? ["config warnings:", ...warnings.map((w) => `  - ${w}`)] : []),

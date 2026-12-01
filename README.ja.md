@@ -58,42 +58,43 @@ OMP はデフォルトで `task.perCallModel` がオフのため、各エージ�
 
 1. **プールと質問ツリー：** [`config/jev-subagent-pools.json`](config/jev-subagent-pools.json) でエージェントを**モデルプール**へ割り当てます。候補モデルと質問ツリー（指示・判定基準付きラベル・フォールバック）を定義でき、`use` だけ並べて Jev を呼ばず配分のみ行うことも可能です。
 2. **一括分類：** `task` 呼び出し時にモデル未指定のプール対象項目をまとめて収集し、1 回の Jev 呼び出しで質問パスを解決します（20 問超は 1 リクエスト最大 20 問に分割）。対象エージェント、タスク内容、`solutionSpace`、共有コンテキスト、参照された `local://` ファイルを渡します。
-3. **信頼度・重み・共有台帳：** `minConfidence`（デフォルト `0.7`）以上なら命中ラベルを採用、未満はフォールバック。複数モデルを持つラベルは重み比率で配分します（デフォルト各 `1`、`quotaBalance` 有効時は残枠ペース、親セッションと別モデルなら `nonSpawnerShare` 倍）。複数 OMP ウィンドウ間で共有するファイル台帳により、6 並列起動も綺麗に分散します。
-4. **静的エスカレーション：** Jev を完全バイパス。例えば `computer-use` のタスクに `[escalate]` が含まれると、Jev ルーティングが無効でも `allowedOmpProfiles` 外でも即座に上位モデルへ切り替えます。
-5. **ネイティブフックとログ：** 選定結果は `before_subagent_spawn` で適用され、全件を `~/.omp/agent/logs/jev-subagent-router/` に記録します。
+3. **信頼度・優先順・共有台帳：** `minConfidence`（デフォルト `0.7`）以上なら命中ラベルを採用、未満はフォールバック。ラベルの `use` はモデルを優先順に並べ、入れ子のリストは同じ順位で分け合うモデルを表します。`["sol", ["opus", "neon"]]` なら全件 sol に回し、sol の残枠が下限以下になったときだけ opus と neon が引き継ぎます。同じ順位のモデルは重み比率で配分します（デフォルト各 `1`、`quotaBalance` 有効時は残枠ペース）。複数 OMP ウィンドウ間で共有するファイル台帳により、6 並列起動も綺麗に分散します。
+4. **レビューは作者を避ける：** `reviews` を持つプール（レビュー用プールにコードを書くプールを列挙）は、そのセッションで前回のレビュー以降のコードを 1 つのモデルだけが書いた場合、そのモデルを最後に回して別のモデルにレビューさせます。他のモデルに残枠がないときだけ作者自身がレビューします。
+5. **静的エスカレーション：** Jev を完全バイパス。例えば `computer-use` のタスクに `[escalate]` が含まれると、Jev ルーティングが無効でも `allowedOmpProfiles` 外でも即座に上位モデルへ切り替えます。
+6. **ネイティブフックとログ：** 選定結果は `before_subagent_spawn` で適用され、全件を `~/.omp/agent/logs/jev-subagent-router/` に記録します。
 
 ### 枠バランス（Quota balance）
 
-`quotaBalance` を有効にすると各モデルの重みがサブスク残枠ペースに連動し、片方だけ先に枯渇してもう片方が余る状態を防ぎます。Anthropic・OpenAI Codex・OpenCode Go は `omp usage --json`、Antigravity は `PATH` 上の `agy -p "/usage"`（モデル消費なし）から取得し、同一サブスク配下のモデルは読取値を共有します。
+`quotaBalance` を有効にすると、残枠が 2 つのことを決めます：優先順の前のモデルが下限以下になったら次の順位へ引き継ぐこと、同じ順位のモデルをサブスク残枠ペースで配分すること。Anthropic・OpenAI Codex・OpenCode Go は `omp usage --json`、Antigravity は `PATH` 上の `agy -p "/usage"`（モデル消費なし）から取得し、同一サブスク配下のモデルは読取値を共有します。
 
 | 仕組み | 挙動 |
 | :--- | :--- |
-| **ペース（Pace）** | 最長ウィンドウ（週枠）の残割合 ÷ 残り時間割合。`1` でリセット直前に使い切るペース、`3` は 2/3 余るペース、`0.5` は折り返しで尽きるペース。 |
-| **下限（Floor）** | メインセッション用に各ウィンドウの `reserve`（デフォルト `10%`）を残り時間比例で確保。5 時間枠を含めいずれかのウィンドウが下限以下のサブスクは、他に余裕がある間は起動を一時見送り、全員下限到達時はペースで決定。 |
+| **ペース（Pace）** | 最長ウィンドウ（週枠）の残割合 ÷ 残り時間割合。`1` でリセット直前に使い切るペース、`3` は 2/3 余るペース、`0.5` は折り返しで尽きるペース。同じ順位のモデルはペースで配分。 |
+| **下限（Floor）** | メインセッション用に各ウィンドウの `reserve`（デフォルト `10%`）を残り時間比例で確保。5 時間枠を含めいずれかのウィンドウが下限以下のモデルは `use` の次の順位へ引き継ぎ、全員下限到達時は全候補をペースで配分。 |
 | **キャッシュ** | `~/.omp/agent/logs/jev-subagent-router/quota.json` に保存し、2 分超で Jev 判定と並行して裏更新。15 分超の古い値は無効扱い（重み `1`）、初回欠損時は最大 15 秒待機。 |
 
-1 回の起動コストは事前には分からないため、重みはフィードバックループとして機能し、減りが早いサブスクほど次以降の割り当てが自動で減ります。
+1 回の起動コストは事前には分からないため、同じ順位のモデル間の重みはフィードバックループとして機能し、減りが早いサブスクほど次以降の割り当てが自動で減ります。
 
 ```json
 "quotaBalance": { "reserve": 0.1 }
 ```
 
-[`config/jev-subagent-pools.json`](config/jev-subagent-pools.json) の `"light"` プール実例——DeepSeek V4.1 Flash は画像入力非対応のため、スクリーンショット確認や判定に迷ったタスクは画像対応の 3 モデルに留まります：
+[`config/jev-subagent-pools.json`](config/jev-subagent-pools.json) の `"work"` プール実例——コードの種類ごとに最も得意なモデルへ回し、その残枠が下限以下になったときだけ後ろのモデルが引き継ぎます：
 
 ```json
-"light": {
+"work": {
   "models": {
-    "terra":    ["openai-codex/gpt-6.1-terra:xhigh"],
-    "hydrogen": ["antigravity-cli/gemini-4-hydrogen:xhigh"],
-    "sonnet":   ["anthropic/claude-sonnet-5-5:auto"],
-    "dsflash":  ["opencode-go/deepseek-v4.1-flash:auto"]
+    "opus": ["anthropic/claude-opus-5-5:auto"],
+    "neon": ["antigravity-cli/gemini-4-neon:xhigh"],
+    "sol":  ["openai-codex/gpt-6.2-sol:auto"]
   },
-  "instructions": "Does this lightweight worker assignment require the worker to look at images?",
+  "instructions": "Where does the code this delegated assignment works on live?",
   "labels": {
-    "text":          { "criteria": "No: everything it works from is text ...", "use": ["terra", "hydrogen", "sonnet", "dsflash"] },
-    "visual_review": { "criteria": "Yes: it judges screenshots, recordings ...", "use": ["terra", "hydrogen", "sonnet"] }
+    "backend":  { "criteria": "Almost all of it is server-side or non-UI code ...", "use": ["sol", ["opus", "neon"]] },
+    "frontend": { "criteria": "Almost all of it is user-interface code ...", "use": ["opus", "neon"] },
+    "both":     { "criteria": "Anything else: UI and server code change together, or no code ...", "use": [["opus", "neon"], "sol"] }
   },
-  "fallback": "visual_review"
+  "fallback": "both"
 }
 ```
 
@@ -158,7 +159,7 @@ OMP はデフォルトで `task.perCallModel` がオフのため、各エージ�
 bun test
 ```
 
-ネットワーク通信なしで **12 ファイル・257 テスト**を実行し、設定パース・リクエスト構築・モック judge ルーティング・枠ペースと下限・フォールバック・静的エスカレーション・起動マッチング・コンテキストトリムを検証します。
+ネットワーク通信なしで **12 ファイル・267 テスト**を実行し、設定パース・リクエスト構築・モック judge ルーティング・優先順・枠ペースと下限・レビュー作者回避・フォールバック・静的エスカレーション・起動マッチング・コンテキストトリムを検証します。
 
 ### オフライン監査スクリプトのプライバシー注意（`audit-history.ts`）
 

@@ -1,4 +1,4 @@
-import { type QuotaSnapshot, type QuotaWindow, quotaWeights, type Standing, standingOf } from "./quota-balance.ts";
+import { type QuotaSnapshot, type QuotaWindow, type Standing, standingOf } from "./quota-balance.ts";
 
 /** A command that reports what is left of one or more providers' subscriptions. */
 export interface QuotaSource {
@@ -148,19 +148,18 @@ export function windowsFor(snapshot: QuotaSnapshot, provider: string, model: str
 }
 
 /**
- * Quota weight of each selector a label allows: its subscription's weight from `quotaWeights`, split evenly among
- * the label's selectors on the same subscription, so two models on one subscription take no more than one would.
+ * Weight of each selector sharing a place: its subscription's pace, split evenly among the place's selectors on the
+ * same subscription, so two models on one subscription take no more than one would. A selector without a reading
+ * counts as on pace.
  */
-export function labelWeights(selectors: readonly string[], standings: Map<string, Standing | undefined>): number[] {
+export function placeWeights(selectors: readonly string[], standings: Map<string, Standing | undefined>): number[] {
 	const subscriptions = selectors.map((selector) => {
 		const parsed = parseSelector(selector);
 		return parsed ? subscriptionOf(parsed.provider, parsed.model) : selector;
 	});
 	const counts: Record<string, number> = {};
 	for (const subscription of subscriptions) counts[subscription] = (counts[subscription] ?? 0) + 1;
-	return quotaWeights(selectors.map((selector) => standings.get(selector))).map(
-		(weight, i) => weight / counts[subscriptions[i]!]!,
-	);
+	return selectors.map((selector, i) => (standings.get(selector)?.pace ?? 1) / counts[subscriptions[i]!]!);
 }
 
 /** Where each selector's subscription stands, from the providers' readings; none for a selector without one. */

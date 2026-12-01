@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { quotaWeights, type Standing, standingOf } from "./quota-balance.ts";
+import { openPlace, type Standing, standingOf } from "./quota-balance.ts";
 
 const HOUR = 3_600_000;
 const WEEK = 168 * HOUR;
@@ -73,20 +73,30 @@ function standing(pace: number, held = false): Standing {
 	return { pace, held, windows: [] };
 }
 
-describe("quotaWeights", () => {
-	test("weights are the paces", () => {
-		expect(quotaWeights([standing(0.98), standing(0.7), standing(3.04)])).toEqual([0.98, 0.7, 3.04]);
+describe("openPlace", () => {
+	const of = (standings: Record<string, Standing | undefined>) => (member: string) => standings[member];
+
+	test("the first place takes the spawn while one of its members is above its floor, however far ahead the rest are", () => {
+		const standings = of({ sol: standing(0.3), opus: standing(2), neon: standing(2) });
+		expect(openPlace([["sol"], ["opus", "neon"]], standings)).toEqual({ members: ["sol"], held: [] });
 	});
 
-	test("a held member gets nothing while another is open", () => {
-		expect(quotaWeights([standing(0.98), standing(0.7, true)])).toEqual([0.98, 0]);
+	test("a held member leaves its place to the others in it", () => {
+		const standings = of({ opus: standing(1), neon: standing(0.7, true), sol: standing(1) });
+		expect(openPlace([["opus", "neon"], ["sol"]], standings)).toEqual({ members: ["opus"], held: ["neon"] });
 	});
 
-	test("once every member is held, pace alone decides again", () => {
-		expect(quotaWeights([standing(0.4, true), standing(0.2, true)])).toEqual([0.4, 0.2]);
+	test("a place whose members are all held passes the spawn to the next place", () => {
+		const standings = of({ sol: standing(0.9, true), opus: standing(1), neon: standing(0.5) });
+		expect(openPlace([["sol"], ["opus", "neon"]], standings)).toEqual({ members: ["opus", "neon"], held: ["sol"] });
 	});
 
-	test("a member without a reading counts as on pace and keeps the others' floors in force", () => {
-		expect(quotaWeights([undefined, standing(0.7, true)])).toEqual([1, 0]);
+	test("once every member is held, all of them take part again and pace decides", () => {
+		const standings = of({ sol: standing(0.4, true), opus: standing(0.2, true) });
+		expect(openPlace([["sol"], ["opus"]], standings)).toEqual({ members: ["sol", "opus"], held: ["sol", "opus"] });
+	});
+
+	test("a member without a reading is never held", () => {
+		expect(openPlace([["sol"], ["opus"]], of({ sol: undefined, opus: standing(1) }))).toEqual({ members: ["sol"], held: [] });
 	});
 });

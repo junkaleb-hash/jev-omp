@@ -58,42 +58,43 @@ OMP 默认关闭 `task.perCallModel`，每个代理在 `/agents` 里只绑死一
 
 1. **模型池与问题树：** [`config/jev-subagent-pools.json`](config/jev-subagent-pools.json) 把代理映射到不同**模型池**。池内可配一组候选模型与一棵问题树（判断说明、带标准的标签、兜底标签）；若直接用 `use` 列出候选模型、不配问题树，则跳过 Jev 直接分摊。
 2. **批量分类：** 代理调 `task` 时，路由器收集所有属于模型池且未指定模型的条目，发一次 Jev 请求走完整条问题路径（超过 20 题自动按每批最多 20 题拆包），输入涵盖目标代理、任务说明、`solutionSpace`、共享上下文与引用的 `local://` 文件。
-3. **置信门槛、权重与跨窗账本：** 置信分达到 `minConfidence`（默认 `0.7`）即走命中标签，否则走兜底标签。多模型标签按权重分活（默认各 `1`，开 `quotaBalance` 后按额度节奏算，和主会话不同家的模型再乘 `nonSpawnerShare`）。所有 OMP 窗口共用本地账本文件，一口气派 6 个并行子代理会自动摊开，不会全砸到单个模型。
-4. **静态升级：** 完全绕过 Jev。例如 `computer-use` 任务带 `[escalate]` 标记时，无论 Jev 路由开关状态或当前配置档是否在 `allowedOmpProfiles` 内，都直接切到指定的强模型。
-5. **原生钩子与审计日志：** 选定模型在 `before_subagent_spawn` 写入，每次决策记录到 `~/.omp/agent/logs/jev-subagent-router/`。
+3. **置信门槛、先后顺序与跨窗账本：** 置信分达到 `minConfidence`（默认 `0.7`）即走命中标签，否则走兜底标签。标签的 `use` 按先后顺序列出模型，再套一层方括号表示这几个模型并列、一起分活：`["sol", ["opus", "neon"]]` 表示活都给 sol，只有 sol 的额度跌到底线以下，才交给 opus 和 neon。并列的模型按权重分活（默认各 `1`，开 `quotaBalance` 后按额度节奏算）。所有 OMP 窗口共用本地账本文件，一口气派 6 个并行子代理会自动摊开，不会全砸到单个模型。
+4. **评审避开作者：** 配了 `reviews` 的池子（评审池列出会写代码的池子）会看本窗口上次评审之后的代码是谁写的：全是同一个模型写的，就把它排到最后，换别的模型来审；别的模型额度都不够时，才让它自己审。
+5. **静态升级：** 完全绕过 Jev。例如 `computer-use` 任务带 `[escalate]` 标记时，无论 Jev 路由开关状态或当前配置档是否在 `allowedOmpProfiles` 内，都直接切到指定的强模型。
+6. **原生钩子与审计日志：** 选定模型在 `before_subagent_spawn` 写入，每次决策记录到 `~/.omp/agent/logs/jev-subagent-router/`。
 
 ### 额度均衡（Quota balance）
 
-开启 `quotaBalance` 后，各模型权重跟随其订阅剩余额度节奏浮动，几家订阅一起平缓消耗，避免这家快见底、那家到期还剩一大半。Anthropic、OpenAI Codex、OpenCode Go 通过一次 `omp usage --json` 读取，Antigravity 通过 `PATH` 里的 `agy -p "/usage"` 读取（不消耗模型轮次）；同一订阅下的模型共用读数。
+开启 `quotaBalance` 后，额度决定两件事：排在前面的模型额度跌到底线以下时，把活交给后面的模型；并列的几个模型按各自订阅剩余额度的节奏分活。Anthropic、OpenAI Codex、OpenCode Go 通过一次 `omp usage --json` 读取，Antigravity 通过 `PATH` 里的 `agy -p "/usage"` 读取（不消耗模型轮次）；同一订阅下的模型共用读数。
 
 | 机制 | 规则说明 |
 | :--- | :--- |
-| **节奏（Pace）** | 订阅最长周期（周额度）的剩余比例 ÷ 剩余时间比例：`1` 表示刚好重置前用完，`3` 表示到期会剩三分之二，`0.5` 表示过半耗尽。 |
-| **底线（Floor）** | 每个窗口给主会话预留 `reserve`（默认 `10%`），按剩余时间等比缩减至重置清零。任一窗口（含 5 小时窗口）掉到底线以下且同标签还有其他候选在底线之上时，暂停接活；全员触底再按节奏比。 |
+| **节奏（Pace）** | 订阅最长周期（周额度）的剩余比例 ÷ 剩余时间比例：`1` 表示刚好重置前用完，`3` 表示到期会剩三分之二，`0.5` 表示过半耗尽。并列的模型按节奏分活。 |
+| **底线（Floor）** | 每个窗口给主会话预留 `reserve`（默认 `10%`），按剩余时间等比缩减至重置清零。任一窗口（含 5 小时窗口）掉到底线以下的模型，把活交给 `use` 里排在后面的模型；全员触底时，所有候选一起按节奏分。 |
 | **缓存（Cache）** | 存于 `~/.omp/agent/logs/jev-subagent-router/quota.json`，超 2 分钟在 Jev 分类同时后台刷新；超 15 分钟作废（权重退回 `1`）；完全缺读数时最多等 15 秒。 |
 
-单次子代理实际开销无法提前精确预估，所以权重天然是一个反馈环：哪家掉得比节奏快，接下来的派活自动少分给它。
+单次子代理实际开销无法提前精确预估，所以并列模型之间的权重天然是一个反馈环：哪家掉得比节奏快，接下来的派活自动少分给它。
 
 ```json
 "quotaBalance": { "reserve": 0.1 }
 ```
 
-[`config/jev-subagent-pools.json`](config/jev-subagent-pools.json) 中正在使用的 `"light"` 池示例——DeepSeek V4.1 Flash 不支持看图，因此需要看截图或 Jev 拿不准的任务会自动留在能看图的三个模型里：
+[`config/jev-subagent-pools.json`](config/jev-subagent-pools.json) 中正在使用的 `"work"` 池示例——每类代码先交给最擅长的模型，它的额度跌到底线以下时才轮到后面的模型：
 
 ```json
-"light": {
+"work": {
   "models": {
-    "terra":    ["openai-codex/gpt-6.1-terra:xhigh"],
-    "hydrogen": ["antigravity-cli/gemini-4-hydrogen:xhigh"],
-    "sonnet":   ["anthropic/claude-sonnet-5-5:auto"],
-    "dsflash":  ["opencode-go/deepseek-v4.1-flash:auto"]
+    "opus": ["anthropic/claude-opus-5-5:auto"],
+    "neon": ["antigravity-cli/gemini-4-neon:xhigh"],
+    "sol":  ["openai-codex/gpt-6.2-sol:auto"]
   },
-  "instructions": "Does this lightweight worker assignment require the worker to look at images?",
+  "instructions": "Where does the code this delegated assignment works on live?",
   "labels": {
-    "text":          { "criteria": "No: everything it works from is text ...", "use": ["terra", "hydrogen", "sonnet", "dsflash"] },
-    "visual_review": { "criteria": "Yes: it judges screenshots, recordings ...", "use": ["terra", "hydrogen", "sonnet"] }
+    "backend":  { "criteria": "Almost all of it is server-side or non-UI code ...", "use": ["sol", ["opus", "neon"]] },
+    "frontend": { "criteria": "Almost all of it is user-interface code ...", "use": ["opus", "neon"] },
+    "both":     { "criteria": "Anything else: UI and server code change together, or no code ...", "use": [["opus", "neon"], "sol"] }
   },
-  "fallback": "visual_review"
+  "fallback": "both"
 }
 ```
 
@@ -158,7 +159,7 @@ OMP 默认关闭 `task.perCallModel`，每个代理在 `/agents` 里只绑死一
 bun test
 ```
 
-共 **12 个文件、257 条测试**，全程不发任何网络请求——覆盖配置解析、请求拼装、假 judge 路由、额度节奏与底线、兜底回退、静态升级、派活匹配与上下文裁剪。
+共 **12 个文件、267 条测试**，全程不发任何网络请求——覆盖配置解析、请求拼装、假 judge 路由、先后顺序、额度节奏与底线、评审避开作者、兜底回退、静态升级、派活匹配与上下文裁剪。
 
 ### 离线审计脚本隐私说明（`audit-history.ts`）
 

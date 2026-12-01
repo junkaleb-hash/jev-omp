@@ -6,14 +6,14 @@ export type RouterMode = "off" | "prod";
 
 export type CriteriaValue = string | Record<string, unknown> | unknown[];
 
+/**
+ * Pool members in order of preference. Each place holds one member, or several that share its spawns by weight;
+ * a spawn goes to the first place with a member whose quota is above its floor.
+ */
+export type MemberOrder = string[][];
+
 /** One answer Jev can give to a question: it names the pool members that may take such work, or asks a narrower question. */
-export type LabelConfig = { criteria: CriteriaValue } & (
-	| {
-			/** One member, or several that share this label's work in proportion to their weights. */
-			use: string[];
-	  }
-	| { then: QuestionConfig }
-);
+export type LabelConfig = { criteria: CriteriaValue } & ({ use: MemberOrder } | { then: QuestionConfig });
 
 /** A choice question put to Jev about a spawn, and what each answer leads to. */
 export interface QuestionConfig {
@@ -25,16 +25,23 @@ export interface QuestionConfig {
 	minConfidence?: number;
 }
 
-/** A pool whose questions let Jev pick which members may take a spawn. */
-export interface QuestionPool extends QuestionConfig {
+/** What every pool has: the models of its members, and the pools whose code it reviews. */
+export interface PoolMembers {
 	/** Member name -> model selector chain (`provider/model:level`, first entry preferred); a missing level loads as `auto`. */
 	models: Record<string, string[]>;
+	/**
+	 * Pools whose code this pool reviews. When every spawn of those pools in a session since its last review ran on
+	 * one model, the member running that model goes behind every other member.
+	 */
+	reviews?: string[];
 }
 
+/** A pool whose questions let Jev pick which members may take a spawn. */
+export interface QuestionPool extends QuestionConfig, PoolMembers {}
+
 /** A pool whose members all may take every spawn, so no question is put to Jev. */
-export interface DirectPool {
-	models: Record<string, string[]>;
-	use: string[];
+export interface DirectPool extends PoolMembers {
+	use: MemberOrder;
 }
 
 /** The closed set of models one group of roles may run on. */
@@ -45,7 +52,10 @@ export interface StaticEscalationConfig {
 	models: string[];
 }
 
-/** Share spawns among the members a route allows by how much each one's subscription has left for the time left. */
+/**
+ * Pass a member's spawns to the next place once its subscription is at a floor, and split a shared place by how much
+ * each subscription has left for the time left.
+ */
 export interface QuotaBalanceConfig {
 	/**
 	 * Share of a usage window kept for the main session at the start of the window. It shrinks with the time left
@@ -59,16 +69,11 @@ export interface RouterConfig {
 	allowedOmpProfiles: string[];
 	timeoutMs: number;
 	minConfidence: number;
-	/**
-	 * Weight multiplier for members that do not run the spawning session's own model, so a session hands more of
-	 * its work to other models; 1 leaves the weights alone.
-	 */
-	nonSpawnerShare: number;
 	/** Agent name -> pool name. Agents not listed keep their `/agents` model. */
 	roles: Record<string, string>;
 	staticEscalations: Record<string, StaticEscalationConfig>;
 	pools: Record<string, PoolConfig>;
-	/** Absent when the config has none: members then share evenly. */
+	/** Absent when the config has none: spawns then go to the first place, whose members share evenly. */
 	quotaBalance?: QuotaBalanceConfig;
 }
 
@@ -147,6 +152,25 @@ function clamp(value: unknown, min: number, max: number, fallback: number): numb
 	return Math.min(max, Math.max(min, value));
 }
 
+/**
+ * Parse `use`: a member name, or places in order of preference, each a member name or a list of members sharing it.
+ * A string result names the problem; undefined when no member is listed.
+ */
+function parseUse(raw: unknown, models: Record<string, string[]>): MemberOrder | string | undefined {
+	const order: MemberOrder = [];
+	const listed = new Set<string>();
+	for (const place of typeof raw === "string" ? [raw] : Array.isArray(raw) ? raw : []) {
+		const members = asStringArray(typeof place === "string" ? [place] : place);
+		for (const member of members) {
+			if (!models[member]) return `uses "${member}", which is not in models`;
+			if (listed.has(member)) return `lists "${member}" twice in "use"`;
+			listed.add(member);
+		}
+		if (members.length > 0) order.push(members);
+	}
+	return order.length > 0 ? order : undefined;
+}
+
 /** Parse one pool; a string result names the first problem that makes the pool unusable. */
 function parsePool(raw: unknown): PoolConfig | string {
 	if (!isRecord(raw)) return "must be an object";
@@ -158,17 +182,17 @@ function parsePool(raw: unknown): PoolConfig | string {
 		}
 	}
 	if (Object.keys(models).length === 0) return "has no models";
+	const reviews = asStringArray(raw.reviews);
+	const members: PoolMembers = reviews.length > 0 ? { models, reviews } : { models };
 
 	if (raw.use !== undefined) {
 		if (raw.labels !== undefined) return 'has both "use" and "labels"';
-		const use = typeof raw.use === "string" ? asStringArray([raw.use]) : asStringArray(raw.use);
-		if (use.length === 0) return 'has an empty "use"';
-		const unknown = use.find((member) => !models[member]);
-		if (unknown) return `uses "${unknown}", which is not in models`;
-		return { models, use };
+		const use = parseUse(raw.use, models);
+		if (use === undefined) return 'has an empty "use"';
+		return typeof use === "string" ? use : { ...members, use };
 	}
 	const question = parseQuestion(raw, models);
-	return typeof question === "string" ? question : { ...question, models };
+	return typeof question === "string" ? question : { ...question, ...members };
 }
 
 /** Parse a question and the narrower questions under its labels; a string result names the first problem. */
@@ -190,10 +214,9 @@ function parseQuestion(raw: Record<string, unknown>, models: Record<string, stri
 				labels[label] = { criteria, then };
 				continue;
 			}
-			const use = typeof rawLabel.use === "string" ? asStringArray([rawLabel.use]) : asStringArray(rawLabel.use);
-			if (use.length === 0) return `label "${label}" has no "use"`;
-			const unknown = use.find((member) => !models[member]);
-			if (unknown) return `label "${label}" uses "${unknown}", which is not in models`;
+			const use = parseUse(rawLabel.use, models);
+			if (use === undefined) return `label "${label}" has no "use"`;
+			if (typeof use === "string") return `label "${label}" ${use}`;
 			labels[label] = { criteria, use };
 		}
 	}
@@ -228,7 +251,6 @@ export function loadRouterConfig(path = CONFIG_PATH): { config?: RouterConfig; e
 	const allowedOmpProfiles = rawAllowed.length > 0 ? Array.from(new Set(rawAllowed)) : ["default"];
 	const timeoutMs = clamp(raw.timeoutMs, 500, 30000, 6000);
 	const minConfidence = clamp(raw.minConfidence, 0, 1, 0.7);
-	const nonSpawnerShare = Math.round(clamp(raw.nonSpawnerShare, 1, 10, 1));
 	const warnings: string[] = [];
 
 	const staticEscalations: Record<string, StaticEscalationConfig> = {};
@@ -251,6 +273,15 @@ export function loadRouterConfig(path = CONFIG_PATH): { config?: RouterConfig; e
 			else pools[poolName] = parsed;
 		}
 	}
+	for (const [poolName, pool] of Object.entries(pools)) {
+		if (!pool.reviews) continue;
+		for (const name of pool.reviews) {
+			if (!pools[name]) warnings.push(`pool "${poolName}" reviews "${name}", which is missing or unusable`);
+		}
+		const reviewed = pool.reviews.filter((name) => pools[name]);
+		if (reviewed.length > 0) pool.reviews = reviewed;
+		else delete pool.reviews;
+	}
 
 	const roles: Record<string, string> = {};
 	for (const [agentName, poolName] of Object.entries(asStringMap(raw.roles))) {
@@ -271,7 +302,6 @@ export function loadRouterConfig(path = CONFIG_PATH): { config?: RouterConfig; e
 			allowedOmpProfiles,
 			timeoutMs,
 			minConfidence,
-			nonSpawnerShare,
 			roles,
 			staticEscalations,
 			pools,

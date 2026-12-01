@@ -1,6 +1,6 @@
 import type { Judge, Question } from "../jev-context/jev.ts";
 import type { LocalBriefExcerpt } from "./briefs.ts";
-import type { CriteriaValue, PoolConfig, QuestionConfig, RouterConfig, StaticEscalationConfig } from "./config.ts";
+import type { CriteriaValue, MemberOrder, PoolConfig, QuestionConfig, RouterConfig, StaticEscalationConfig } from "./config.ts";
 import type { TurnLedger } from "./ledger.ts";
 
 export interface ParsedTaskItem {
@@ -34,8 +34,8 @@ export interface RouteDecision {
 	poolName: string;
 	/** Labels followed from the pool's first question down, joined by "/"; "*" for a pool that asks no question. */
 	label: string;
-	/** Members that may take the spawn. */
-	use: string[];
+	/** Members that may take the spawn, in order of preference. */
+	use: MemberOrder;
 	/** Jev's margin at the pool's first question. */
 	confidence?: number;
 	/** One entry per question on the path; absent for a pool that asks no question. */
@@ -213,7 +213,7 @@ export async function routeTaskItem(
 	let reason = "routed";
 	let question: QuestionConfig = pool;
 	let id = ROOT_QUESTION;
-	let use: string[];
+	let use: MemberOrder;
 	for (;;) {
 		const answer = call.answers?.[id];
 		const choice = answer?.type === "choice" && question.labels[answer.choice] ? answer : undefined;
@@ -257,17 +257,28 @@ export async function routeTaskItem(
 	};
 }
 
+/** The members a spawn may go to now and the weight of each, with the members passed over on the way. */
+export interface Candidates {
+	members: string[];
+	weights: number[];
+	/** Members ahead of or beside these whose quota is at its floor. */
+	held: string[];
+	/** The member moved behind the others because it wrote the code under review. */
+	author?: string;
+}
+
 /**
- * Pick the member that takes a routed spawn from those the route allows, in proportion to `weights` (one per
- * allowed member) over the spawns that reach the same pool and label.
+ * Pick the member that takes a routed spawn from `candidates`, in proportion to their weights over the spawns that
+ * reach the same pool and label.
  */
 export function assignMember(
 	decision: RouteDecision,
 	pool: PoolConfig,
-	weights: readonly number[],
+	candidates: Candidates,
 	ledger: TurnLedger,
 ): Assignment & { member: string } {
-	const member = ledger.pick(`${decision.poolName}/${decision.label}`, decision.use, weights);
+	const { members, weights, held, author } = candidates;
+	const member = ledger.pick(`${decision.poolName}/${decision.label}`, members, weights);
 	const models = pool.models[member]!;
 	const shortModel = models[0]!.split("/").pop() ?? models[0]!;
 	let path = "";
@@ -278,10 +289,22 @@ export function assignMember(
 	}
 	const total = weights.reduce((sum, weight) => sum + weight, 0);
 	const shares =
-		decision.use.length > 1 && total > 0
-			? ` [${decision.use.map((name, i) => `${name} ${Math.round((weights[i]! / total) * 100)}%`).join(" ")}]`
+		members.length > 1 && total > 0
+			? ` [${members.map((name, i) => `${name} ${Math.round((weights[i]! / total) * 100)}%`).join(" ")}]`
 			: "";
-	return { member, models, note: `[jev:${decision.poolName}]${path} -> ${shortModel}${shares}` };
+	const passed = [
+		...(held.length > 0 ? [`${held.join(", ")} held`] : []),
+		...(author && author !== member ? [`${author} wrote the code`] : []),
+	];
+	const why = passed.length > 0 ? ` (${passed.join("; ")})` : "";
+	return { member, models, note: `[jev:${decision.poolName}]${path} -> ${shortModel}${shares}${why}` };
+}
+
+/** `order` with `member` moved behind every other place, so it takes the spawn only when no other member can. */
+export function lastResort(order: MemberOrder, member: string): MemberOrder {
+	if (!order.some((place) => place.includes(member))) return order;
+	const rest = order.map((place) => place.filter((name) => name !== member)).filter((place) => place.length > 0);
+	return [...rest, [member]];
 }
 
 /** Immutably attach generated names onto unnamed task items so `before_subagent_spawn` can correlate via `spawnKey`. */

@@ -288,8 +288,8 @@ describe("jev-subagent-router extension: quota balance", () => {
 				models: { opus: OPUS, neon: NEON },
 				instructions: "Which kind of work is this?",
 				labels: {
-					easy: { criteria: "easy work", use: ["opus"] },
-					hard: { criteria: "hard work", use: ["opus", "neon"] },
+					easy: { criteria: "easy work", use: ["opus", "neon"] },
+					hard: { criteria: "hard work", use: [["opus", "neon"]] },
 				},
 				fallback: "hard",
 			},
@@ -330,9 +330,9 @@ describe("jev-subagent-router extension: quota balance", () => {
 		);
 	}
 
-	/** Route a batch of `count` hard spawns and return the model each one was given. */
-	async function spawnBatch(count: number): Promise<string[]> {
-		stubJudge(() => "hard");
+	/** Route a batch of `count` spawns Jev puts under `label` and return the model each one was given. */
+	async function spawnBatch(count: number, label = "hard"): Promise<string[]> {
+		stubJudge(() => label);
 		const ext = await startExtension();
 		const result = await ext.toolCall({ tasks: Array.from({ length: count }, (_, i) => ({ agent: "worker", task: `t${i}` })) });
 		const models: string[] = [];
@@ -373,5 +373,56 @@ describe("jev-subagent-router extension: quota balance", () => {
 		writeConfig(BALANCED);
 		writeReadings({ left: 0.9, timeLeft: 0.9 }, { left: 0.25, timeLeft: 0.5 }, Date.now() - HOUR);
 		expect(tally(await spawnBatch(4))).toEqual({ [OPUS[0]!]: 2, [NEON[0]!]: 2 });
+	});
+
+	test("the first member takes every spawn while its quota is above its floor, however far ahead the next one is", async () => {
+		writeConfig(BALANCED);
+		// neon's pace is nine times opus's, but opus comes first and is above its 9% floor.
+		writeReadings({ left: 0.3, timeLeft: 0.9 }, { left: 0.9, timeLeft: 0.3 });
+		expect(tally(await spawnBatch(4, "easy"))).toEqual({ [OPUS[0]!]: 4 });
+	});
+
+	test("a first member at its floor passes the spawns to the next one, and the note says why", async () => {
+		writeConfig(BALANCED);
+		// opus has 5% left with 90% of the week to go: under its 9% floor.
+		writeReadings({ left: 0.05, timeLeft: 0.9 }, { left: 0.5, timeLeft: 0.5 });
+		expect(tally(await spawnBatch(3, "easy"))).toEqual({ [NEON[0]!]: 3 });
+		stubJudge(() => "easy");
+		const ext = await startExtension();
+		const result = await ext.toolCall({ agent: "worker", task: "x" });
+		expect((await ext.spawn(result.input.name, "worker")).note).toBe("[jev:work] easy (0.95) -> gemini-neon:high (opus held)");
+	});
+
+	const REVIEWED = {
+		...BALANCED,
+		roles: { worker: "work", reviewer: "review" },
+		pools: {
+			...BALANCED.pools,
+			review: { models: { opus: OPUS, neon: NEON }, use: [["opus", "neon"]], reviews: ["work"] },
+		},
+	};
+
+	test("a review goes past the model that wrote all the code since the session's last review", async () => {
+		writeConfig(REVIEWED);
+		writeReadings({ left: 0.9, timeLeft: 0.9 }, { left: 0.5, timeLeft: 0.5 });
+		stubJudge(() => "easy");
+		const ext = await startExtension();
+		const work = await ext.toolCall({ agent: "worker", task: "build it" });
+		expect((await ext.spawn(work.input.name, "worker")).model).toEqual(OPUS);
+		const review = await ext.toolCall({ agent: "reviewer", task: "review it" });
+		const spawn = await ext.spawn(review.input.name, "reviewer");
+		expect(spawn.model).toEqual(NEON);
+		expect(spawn.note).toBe("[jev:review] -> gemini-neon:high (opus wrote the code)");
+	});
+
+	test("the author still reviews when the other reviewer is at its floor", async () => {
+		writeConfig(REVIEWED);
+		// neon's 5h window has 0.4% left halfway through, under its 5% floor.
+		writeReadings({ left: 0.9, timeLeft: 0.9 }, { left: 0.9, timeLeft: 0.5, fiveHourLeft: 0.004 });
+		stubJudge(() => "easy");
+		const ext = await startExtension();
+		await ext.toolCall({ agent: "worker", task: "build it" });
+		const review = await ext.toolCall({ agent: "reviewer", task: "review it" });
+		expect((await ext.spawn(review.input.name, "reviewer")).model).toEqual(OPUS);
 	});
 });

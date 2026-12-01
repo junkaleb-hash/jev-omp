@@ -3,7 +3,6 @@
   "allowedOmpProfiles": ["default", "Cyber", " cyber ", "default"],
   "timeoutMs": 4000,
   "minConfidence": 0.8,
-  "nonSpawnerShare": 2,
   "roles": { "worker": "work", "ghost": "missing_pool" },
   "staticEscalations": {
     "browser": { "marker": "[escalate]", "models": ["acme/big-model"] },

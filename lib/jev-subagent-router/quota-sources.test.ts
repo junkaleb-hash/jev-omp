@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { QuotaSnapshot, Standing } from "./quota-balance.ts";
-import { labelWeights, parseAgyUsage, parseOmpUsage, parseSelector, quotaSourcesFor, standingsFor, windowsFor } from "./quota-sources.ts";
+import { parseAgyUsage, parseOmpUsage, parseSelector, placeWeights, quotaSourcesFor, standingsFor, windowsFor } from "./quota-sources.ts";
 
 const HOUR = 3_600_000;
 const WEEK = 168 * HOUR;
@@ -189,10 +189,10 @@ describe("standingsFor", () => {
 	});
 });
 
-describe("labelWeights", () => {
+describe("placeWeights", () => {
 	const standing = (pace: number, held = false): Standing => ({ pace, held, windows: [] });
 
-	test("two models on one subscription split its share, so the light pool's Claude pair weighs as one", () => {
+	test("two models on one subscription split its share, so together they weigh as one", () => {
 		const selectors = [
 			"openai-codex/gpt-6.1-terra:xhigh",
 			"anthropic/claude-sonnet-5-5:auto",
@@ -206,24 +206,22 @@ describe("labelWeights", () => {
 			[selectors[2]!, claude],
 			[selectors[3]!, standing(3.04)],
 		]);
-		expect(labelWeights(selectors, standings)).toEqual([0.96, 0.49, 0.49, 3.04]);
+		expect(placeWeights(selectors, standings)).toEqual([0.96, 0.49, 0.49, 3.04]);
 	});
 
 	test("Gemini and the other models on agy are separate allowances", () => {
 		const selectors = ["antigravity-cli/gemini-4-neon:xhigh", "antigravity-cli/claude-opus-5-5:high"];
 		const standings = new Map<string, Standing | undefined>(selectors.map((selector) => [selector, standing(1)]));
-		expect(labelWeights(selectors, standings)).toEqual([1, 1]);
+		expect(placeWeights(selectors, standings)).toEqual([1, 1]);
 	});
 
-	test("a held subscription gives its models nothing while another is open", () => {
-		const selectors = ["anthropic/claude-sonnet-5-5:auto", "anthropic/claude-haiku-5-5:xhigh", "openai-codex/gpt-6.1-terra:xhigh"];
-		const held = standing(2, true);
+	test("a selector without a reading weighs as on pace", () => {
+		const selectors = ["anthropic/claude-sonnet-5-5:auto", "openai-codex/gpt-6.1-terra:xhigh"];
 		const standings = new Map<string, Standing | undefined>([
-			[selectors[0]!, held],
-			[selectors[1]!, held],
-			[selectors[2]!, standing(0.5)],
+			[selectors[0]!, undefined],
+			[selectors[1]!, standing(0.5)],
 		]);
-		expect(labelWeights(selectors, standings)).toEqual([0, 0, 0.5]);
+		expect(placeWeights(selectors, standings)).toEqual([1, 0.5]);
 	});
 });
 

@@ -58,7 +58,6 @@ describe("loadRouterConfig: valid config", () => {
 		expect(config.mode).toBe("prod");
 		expect(config.timeoutMs).toBe(4000);
 		expect(config.minConfidence).toBe(0.8);
-		expect(config.nonSpawnerShare).toBe(2);
 	});
 
 	test("normalizes and de-duplicates allowedOmpProfiles", () => {
@@ -71,9 +70,9 @@ describe("loadRouterConfig: valid config", () => {
 		expect(models.large).toEqual(["acme/large:high", "acme/large-fallback:auto"]);
 	});
 
-	test("a string `use` becomes a one-member list", () => {
+	test("a string `use` is one place with one member", () => {
 		const simple = loaded.config!.pools.work!.labels.simple!;
-		expect("use" in simple && simple.use).toEqual(["small"]);
+		expect("use" in simple && simple.use).toEqual([["small"]]);
 	});
 
 	test("nested `then` questions are parsed with their own fallback", () => {
@@ -138,7 +137,6 @@ describe("loadRouterConfig: defaults and clamping", () => {
 			allowedOmpProfiles: ["default"],
 			timeoutMs: 6000,
 			minConfidence: 0.7,
-			nonSpawnerShare: 1,
 			roles: {},
 			staticEscalations: {},
 			pools: {},
@@ -162,12 +160,6 @@ describe("loadRouterConfig: defaults and clamping", () => {
 		expect(load({ timeoutMs: 10 }).config!.timeoutMs).toBe(500);
 		expect(load({ timeoutMs: 999999 }).config!.timeoutMs).toBe(30000);
 		expect(load({ timeoutMs: Number.NaN }).config!.timeoutMs).toBe(6000);
-	});
-
-	test("nonSpawnerShare rounds and clamps to [1, 10]", () => {
-		expect(load({ nonSpawnerShare: 0 }).config!.nonSpawnerShare).toBe(1);
-		expect(load({ nonSpawnerShare: 2.6 }).config!.nonSpawnerShare).toBe(3);
-		expect(load({ nonSpawnerShare: 50 }).config!.nonSpawnerShare).toBe(10);
 	});
 
 	test("allowedOmpProfiles falls back to [default] when empty or invalid", () => {
@@ -221,6 +213,14 @@ describe("loadRouterConfig: pool rejection paths", () => {
 			y: { criteria: "cy", use: ["b"] },
 		};
 		expect(warningsFor(pool({ labels }))).toEqual(['pool "p" label "x" uses "ghost", which is not in models']);
+	});
+
+	test("a member listed twice in `use`", () => {
+		const labels = {
+			x: { criteria: "cx", use: ["a", ["a", "b"]] },
+			y: { criteria: "cy", use: ["b"] },
+		};
+		expect(warningsFor(pool({ labels }))).toEqual(['pool "p" label "x" lists "a" twice in "use"']);
 	});
 
 	test("label without criteria, without use, or that is not an object", () => {
@@ -400,18 +400,34 @@ describe("loadRouterConfig: pools that ask no question", () => {
 	const models = { a: ["acme/a"], b: ["acme/b:high"] };
 
 	test("a pool with `use` and no labels allows those members directly", () => {
-		const { config, warnings } = load({ pools: { p: { models, use: ["a", "b"] } } });
+		const { config, warnings } = load({ pools: { p: { models, use: [["a", "b"]] } } });
 		expect(warnings).toEqual([]);
-		expect(config!.pools.p).toEqual({ models: { a: ["acme/a:auto"], b: ["acme/b:high"] }, use: ["a", "b"] });
+		expect(config!.pools.p).toEqual({ models: { a: ["acme/a:auto"], b: ["acme/b:high"] }, use: [["a", "b"]] });
 	});
 
-	test("a string `use` becomes a one-member list", () => {
-		expect(load({ pools: { p: { models, use: "b" } } }).config!.pools.p).toMatchObject({ use: ["b"] });
+	test("a string `use` is one place with one member", () => {
+		expect(load({ pools: { p: { models, use: "b" } } }).config!.pools.p).toMatchObject({ use: [["b"]] });
 	});
 
 	test("unknown members, an empty `use`, or `use` beside labels reject the pool", () => {
 		expect(warningsFor({ models, use: ["a", "ghost"] })).toEqual(['pool "p" uses "ghost", which is not in models']);
 		expect(warningsFor({ models, use: [] })).toEqual(['pool "p" has an empty "use"']);
 		expect(warningsFor(pool({ use: ["a"] }))).toEqual(['pool "p" has both "use" and "labels"']);
+	});
+});
+
+describe("loadRouterConfig: member order and reviews", () => {
+	const models = { a: ["acme/a"], b: ["acme/b"], c: ["acme/c"] };
+
+	test("`use` lists places in order, and a nested list makes its members share one place", () => {
+		const { config, warnings } = load({ pools: { p: { models, use: ["a", ["b", "c"]] } } });
+		expect(warnings).toEqual([]);
+		expect(config!.pools.p).toMatchObject({ use: [["a"], ["b", "c"]] });
+	});
+
+	test("a pool names the pools whose code it reviews; unknown names are dropped with a warning", () => {
+		const { config, warnings } = load({ pools: { work: pool(), review: { models, use: [["a", "b"]], reviews: ["work", "ghost"] } } });
+		expect(config!.pools.review!.reviews).toEqual(["work"]);
+		expect(warnings).toEqual(['pool "review" reviews "ghost", which is missing or unusable']);
 	});
 });

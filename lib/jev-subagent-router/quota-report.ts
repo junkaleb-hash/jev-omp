@@ -1,7 +1,7 @@
-import type { PoolConfig, QuestionConfig } from "./config.ts";
+import type { MemberOrder, PoolConfig, QuestionConfig } from "./config.ts";
 import type { LabelTurns } from "./ledger.ts";
-import type { Standing } from "./quota-balance.ts";
-import { labelWeights, parseSelector } from "./quota-sources.ts";
+import { openPlace, type Standing } from "./quota-balance.ts";
+import { parseSelector, placeWeights } from "./quota-sources.ts";
 import type { QuotaEntry } from "./quota-store.ts";
 
 function span(ms: number): string {
@@ -27,7 +27,7 @@ export function describeQuota(
 	now: number,
 ): string[] {
 	const lines = [
-		`quota: weight = pace = share left of the longest window / share of it still to run | floor = ${percent(reserve)} of a window, shrinking to 0 at its refill`,
+		`quota: a member at or under a floor passes its spawns to the next place | members sharing a place split by pace = share left of the longest window / share of it still to run | floor = ${percent(reserve)} of a window, shrinking to 0 at its refill`,
 	];
 	// Models counted by the same windows of one provider share a line.
 	const groups = new Map<string, string[]>();
@@ -56,10 +56,10 @@ export function describeQuota(
 	return lines;
 }
 
-/** Every label path of a pool that ends in members, with those members; "*" for a pool that asks no question. */
-function labelUses(pool: PoolConfig): Array<[string, string[]]> {
+/** Every label path of a pool that ends in members, with their order; "*" for a pool that asks no question. */
+function labelUses(pool: PoolConfig): Array<[string, MemberOrder]> {
 	if ("use" in pool) return [["*", pool.use]];
-	const out: Array<[string, string[]]> = [];
+	const out: Array<[string, MemberOrder]> = [];
 	const walk = (question: QuestionConfig, prefix: string) => {
 		for (const [label, config] of Object.entries(question.labels)) {
 			const path = prefix ? `${prefix}/${label}` : label;
@@ -72,8 +72,8 @@ function labelUses(pool: PoolConfig): Array<[string, string[]]> {
 }
 
 /**
- * Per label of a pool: the share of spawns each member's quota gives it right now, before the discount on the
- * spawning session's own model, and how many spawns each has taken there so far.
+ * Per label of a pool: who takes the next spawn right now and at what share, the members held at a floor, the places
+ * behind them, and how many spawns each member has taken there so far.
  */
 export function describePoolShares(
 	poolName: string,
@@ -81,16 +81,22 @@ export function describePoolShares(
 	standings: Map<string, Standing | undefined>,
 	turns: Record<string, LabelTurns>,
 ): string {
+	const selectorOf = (member: string) => pool.models[member]![0]!;
 	return labelUses(pool)
-		.map(([label, use]) => {
-			const weights = labelWeights(use.map((member) => pool.models[member]![0]!), standings);
+		.map(([label, order]) => {
+			const { members, held } = openPlace(order, (member) => standings.get(selectorOf(member)));
+			const weights = placeWeights(members.map(selectorOf), standings);
 			const total = weights.reduce((sum, weight) => sum + weight, 0);
 			const picks = turns[`${poolName}/${label}`]?.picks ?? {};
-			const members = use.map((member, i) => {
-				const share = use.length > 1 ? ` ${total > 0 ? percent(weights[i]! / total) : percent(1 / use.length)}` : "";
+			const now = members.map((member, i) => {
+				const share = members.length > 1 ? ` ${total > 0 ? percent(weights[i]! / total) : percent(1 / members.length)}` : "";
 				return `${member}${share}${picks[member] ? ` (${picks[member]} taken)` : ""}`;
 			});
-			return `${label}: ${members.join(" ")}`;
+			const allHeld = held.length === order.flat().length;
+			const at = order.findIndex((place) => place.some((member) => members.includes(member)));
+			const backups = allHeld ? [] : order.slice(at + 1).map((place) => place.join("/"));
+			const heldNote = held.length > 0 ? ` [${held.join(", ")} held]` : "";
+			return `${label}: ${now.join(" ")}${heldNote}${backups.length > 0 ? ` then ${backups.join(" then ")}` : ""}`;
 		})
 		.join(" · ");
 }

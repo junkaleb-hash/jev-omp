@@ -79,14 +79,19 @@ export function standingOf(windows: readonly QuotaWindow[], reserve: number, now
 }
 
 /**
- * Weight of each candidate for a spawn: its pace, so a subscription with more left for the time left takes more
- * of the spawns. A held candidate takes none while another is open; once all are held, pace alone decides again.
- * A candidate without a reading counts as on pace.
+ * The place in `order` that takes a spawn: the first with a member whose quota is above its floor, without its held
+ * members, and every member passed over as held. When every member is held, all of them take part again, so pace
+ * alone decides. A member without a reading is never held.
  */
-export function quotaWeights(standings: ReadonlyArray<Standing | undefined>): number[] {
-	const anyOpen = standings.some((standing) => !standing?.held);
-	return standings.map((standing) => {
-		if (!standing) return 1;
-		return standing.held && anyOpen ? 0 : standing.pace;
-	});
+export function openPlace(
+	order: ReadonlyArray<readonly string[]>,
+	standingOf: (member: string) => Standing | undefined,
+): { members: string[]; held: string[] } {
+	const held: string[] = [];
+	for (const place of order) {
+		const open = place.filter((member) => !standingOf(member)?.held);
+		held.push(...place.filter((member) => standingOf(member)?.held));
+		if (open.length > 0) return { members: open, held };
+	}
+	return { members: order.flat(), held };
 }
