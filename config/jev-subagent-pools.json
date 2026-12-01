@@ -57,7 +57,6 @@
     "light": {
       "models": {
         "terra": ["openai-codex/gpt-6.1-terra:xhigh"],
-        "hydrogen": ["antigravity-cli/gemini-4-hydrogen:xhigh"],
         "sonnet": ["anthropic/claude-sonnet-5-5:auto"],
         "dsflash": ["opencode-go/deepseek-v4.1-flash:auto"]
       },
@@ -65,11 +64,11 @@
       "labels": {
         "text": {
           "criteria": "No: everything it works from is text, such as code, documents, logs, command output, search results or web pages read as text. Running steps, collecting evidence as text, research, audits, bug hunts, reviews and small edits all count here.",
-          "use": ["terra", "hydrogen", "sonnet", "dsflash"]
+          "use": ["terra", "sonnet", "dsflash"]
         },
         "visual_review": {
           "criteria": "Yes: it judges screenshots, recordings, rendered pages or other images, for example layout, spacing, clipping, dark and light parity or aesthetics, or it drives a UI by looking at the screen.",
-          "use": ["terra", "hydrogen", "sonnet"]
+          "use": ["terra", "sonnet"]
         }
       },
       "fallback": "visual_review"
