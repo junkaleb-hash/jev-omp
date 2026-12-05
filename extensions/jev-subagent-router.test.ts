@@ -76,7 +76,7 @@ function stubJudge(choose: (id: string) => string, confidence = 0.95, status = 2
 
 type Handler = (event: any, ctx: any) => Promise<any> | any;
 
-async function startExtension(options: { profile?: string } = {}) {
+async function startExtension(options: { profile?: string; modelId?: string } = {}) {
 	// Pin the profile explicitly so an inherited OMP_PROFILE / PI_PROFILE cannot leak into the test.
 	const previous = { OMP_PROFILE: process.env.OMP_PROFILE, PI_PROFILE: process.env.PI_PROFILE };
 	process.env.OMP_PROFILE = options.profile ?? "default";
@@ -103,7 +103,7 @@ async function startExtension(options: { profile?: string } = {}) {
 			resolver: () => "test-key",
 		},
 		agent: { kind: "main" },
-		model: { id: "spawner-model" },
+		model: { id: options.modelId ?? "spawner-model" },
 		hasUI: false,
 	};
 	await handlers.get("session_start")!({}, ctx);
@@ -346,11 +346,25 @@ describe("jev-subagent-router extension: quota balance", () => {
 		return counts;
 	}
 
-	test("a batch splits by pace: twice the pace takes twice the spawns", async () => {
+	test("a batch of healthy members in a shared place splits by pace", async () => {
 		writeConfig(BALANCED);
-		// opus: 90% left with 90% of the week to go (pace 1.0); neon: 25% left with half the week to go (pace 0.5).
-		writeReadings({ left: 0.9, timeLeft: 0.9 }, { left: 0.25, timeLeft: 0.5 });
+		// opus: pace 1.45, neon: pace 0.96 (both healthy, neither surplus -> ~60% / 40% -> 4 / 2, away from the 3.5 tie).
+		writeReadings({ left: 0.725, timeLeft: 0.5 }, { left: 0.48, timeLeft: 0.5 });
 		expect(tally(await spawnBatch(6))).toEqual({ [OPUS[0]!]: 4, [NEON[0]!]: 2 });
+	});
+
+	test("a batch of all-tight members shares proportionally by pace", async () => {
+		writeConfig(BALANCED);
+		// opus: pace 0.8, neon: pace 0.4 (both below 0.95 -> 2:1 split -> 4 / 2).
+		writeReadings({ left: 0.4, timeLeft: 0.5 }, { left: 0.2, timeLeft: 0.5 });
+		expect(tally(await spawnBatch(6))).toEqual({ [OPUS[0]!]: 4, [NEON[0]!]: 2 });
+	});
+
+	test("a tight member steps aside while another candidate is healthy", async () => {
+		writeConfig(BALANCED);
+		// opus: pace 1.0 (healthy); neon: pace 0.5 (tight) -> opus takes every spawn.
+		writeReadings({ left: 0.9, timeLeft: 0.9 }, { left: 0.25, timeLeft: 0.5 });
+		expect(tally(await spawnBatch(4))).toEqual({ [OPUS[0]!]: 4 });
 	});
 
 	test("a subscription whose 5h window is at its floor takes none of the batch", async () => {
@@ -362,7 +376,7 @@ describe("jev-subagent-router extension: quota balance", () => {
 
 	test("the note of a shared spawn shows the shares", async () => {
 		writeConfig(BALANCED);
-		writeReadings({ left: 0.9, timeLeft: 0.9 }, { left: 0.25, timeLeft: 0.5 });
+		writeReadings({ left: 0.4, timeLeft: 0.5 }, { left: 0.2, timeLeft: 0.5 });
 		stubJudge(() => "hard");
 		const ext = await startExtension();
 		const result = await ext.toolCall({ agent: "worker", task: "x" });
@@ -375,11 +389,25 @@ describe("jev-subagent-router extension: quota balance", () => {
 		expect(tally(await spawnBatch(4))).toEqual({ [OPUS[0]!]: 2, [NEON[0]!]: 2 });
 	});
 
-	test("the first member takes every spawn while its quota is above its floor, however far ahead the next one is", async () => {
+	test("when all candidates are healthy, the preferred first place takes every spawn", async () => {
 		writeConfig(BALANCED);
-		// neon's pace is nine times opus's, but opus comes first and is above its 9% floor.
-		writeReadings({ left: 0.3, timeLeft: 0.9 }, { left: 0.9, timeLeft: 0.3 });
+		// opus: pace 1.0, neon: pace 1.4 (both healthy, neither surplus) -> opus comes first.
+		writeReadings({ left: 0.5, timeLeft: 0.5 }, { left: 0.7, timeLeft: 0.5 });
 		expect(tally(await spawnBatch(4, "easy"))).toEqual({ [OPUS[0]!]: 4 });
+	});
+
+	test("a tight first member yields to a healthy backup, and surplus takes priority", async () => {
+		writeConfig(BALANCED);
+		// opus: pace 0.6 (tight), neon: pace 1.2 (healthy) -> neon takes over and note says opus tight.
+		writeReadings({ left: 0.3, timeLeft: 0.5 }, { left: 0.6, timeLeft: 0.5 });
+		stubJudge(() => "easy");
+		const ext = await startExtension();
+		const result = await ext.toolCall({ agent: "worker", task: "x" });
+		expect((await ext.spawn(result.input.name, "worker")).note).toBe("[jev:work] easy (0.95) -> gemini-neon:high (opus tight)");
+
+		// opus: pace 1.0 (healthy), neon: pace 2.0 (surplus >= 1.5) -> neon burns expiring quota first.
+		writeReadings({ left: 0.5, timeLeft: 0.5 }, { left: 0.8, timeLeft: 0.4 });
+		expect(tally(await spawnBatch(4, "easy"))).toEqual({ [NEON[0]!]: 4 });
 	});
 
 	test("a first member at its floor passes the spawns to the next one, and the note says why", async () => {
@@ -393,6 +421,7 @@ describe("jev-subagent-router extension: quota balance", () => {
 		expect((await ext.spawn(result.input.name, "worker")).note).toBe("[jev:work] easy (0.95) -> gemini-neon:high (opus held)");
 	});
 
+	const SOL = ["openai-codex/gpt-sol:auto"];
 	const REVIEWED = {
 		...BALANCED,
 		roles: { worker: "work", reviewer: "review" },
@@ -402,7 +431,7 @@ describe("jev-subagent-router extension: quota balance", () => {
 		},
 	};
 
-	test("a review goes past the model that wrote all the code since the session's last review", async () => {
+	test("a review goes past the model that wrote the wave's code", async () => {
 		writeConfig(REVIEWED);
 		writeReadings({ left: 0.9, timeLeft: 0.9 }, { left: 0.5, timeLeft: 0.5 });
 		stubJudge(() => "easy");
@@ -415,6 +444,37 @@ describe("jev-subagent-router extension: quota balance", () => {
 		expect(spawn.note).toBe("[jev:review] -> gemini-neon:high (opus wrote the code)");
 	});
 
+	test("when two models wrote code in the same wave, review picks the third untouched model", async () => {
+		writeConfig({
+			...BALANCED,
+			roles: { worker: "work", reviewer: "review" },
+			pools: {
+				work: {
+					models: { opus: OPUS, neon: NEON, sol: SOL },
+					instructions: "Which?",
+					labels: {
+						a: { criteria: "a", use: ["sol"] },
+						b: { criteria: "b", use: ["neon"] },
+					},
+					fallback: "a",
+				},
+				review: { models: { opus: OPUS, neon: NEON, sol: SOL }, use: [["opus", "neon", "sol"]], reviews: ["work"] },
+			},
+		});
+		writeReadings({ left: 0.5, timeLeft: 0.5 }, { left: 0.5, timeLeft: 0.5 });
+		let calls = 0;
+		stubJudge(() => (++calls === 1 ? "a" : "b"));
+		const ext = await startExtension();
+		const w1 = await ext.toolCall({ agent: "worker", task: "part 1" });
+		expect((await ext.spawn(w1.input.name, "worker")).model).toEqual(SOL);
+		const w2 = await ext.toolCall({ agent: "worker", task: "part 2" });
+		expect((await ext.spawn(w2.input.name, "worker")).model).toEqual(NEON);
+		const review = await ext.toolCall({ agent: "reviewer", task: "review it" });
+		const spawn = await ext.spawn(review.input.name, "reviewer");
+		expect(spawn.model).toEqual(OPUS);
+		expect(spawn.note).toBe("[jev:review] -> claude-opus:auto (neon, sol wrote the code)");
+	});
+
 	test("the author still reviews when the other reviewer is at its floor", async () => {
 		writeConfig(REVIEWED);
 		// neon's 5h window has 0.4% left halfway through, under its 5% floor.
@@ -424,5 +484,31 @@ describe("jev-subagent-router extension: quota balance", () => {
 		await ext.toolCall({ agent: "worker", task: "build it" });
 		const review = await ext.toolCall({ agent: "reviewer", task: "review it" });
 		expect((await ext.spawn(review.input.name, "reviewer")).model).toEqual(OPUS);
+	});
+
+	test("when no code subagent ran yet, review avoids the main session's own model", async () => {
+		writeConfig(REVIEWED);
+		writeReadings({ left: 0.9, timeLeft: 0.9 }, { left: 0.5, timeLeft: 0.5 });
+		const ext = await startExtension({ modelId: "claude-opus" });
+		const review = await ext.toolCall({ agent: "reviewer", task: "review my edits" });
+		const spawn = await ext.spawn(review.input.name, "reviewer");
+		expect(spawn.model).toEqual(NEON);
+		expect(spawn.note).toBe("[jev:review] -> gemini-neon:high (opus wrote the code)");
+	});
+
+	test("providerReserve holds a main-session provider at its higher floor while leaving subagent-only providers open", async () => {
+		writeConfig({
+			...BALANCED,
+			quotaBalance: { reserve: 0.1, providerReserve: { anthropic: 0.15, "antigravity-cli": 0.05 } },
+		});
+		// opus: 12% left with 90% week left -> floor = 13.5% (held under 15% override, would not be held under 10%).
+		// neon: 8% left with 90% week left -> floor = 4.5% (open under 5% override, would be held under 10%).
+		writeReadings({ left: 0.12, timeLeft: 0.9 }, { left: 0.08, timeLeft: 0.9 });
+		stubJudge(() => "easy");
+		const ext = await startExtension();
+		const result = await ext.toolCall({ agent: "worker", task: "x" });
+		const spawn = await ext.spawn(result.input.name, "worker");
+		expect(spawn.model).toEqual(NEON);
+		expect(spawn.note).toBe("[jev:work] easy (0.95) -> gemini-neon:high (opus held)");
 	});
 });

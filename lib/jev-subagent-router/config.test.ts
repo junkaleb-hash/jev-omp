@@ -383,10 +383,38 @@ describe("loadRouterConfig: quotaBalance", () => {
 		expect(load({}).config!.quotaBalance).toBeUndefined();
 	});
 
-	test("the reserve defaults to 10% and is kept within [0, 0.5]", () => {
-		expect(load({ quotaBalance: {} }).config!.quotaBalance).toEqual({ reserve: 0.1 });
-		expect(load({ quotaBalance: { reserve: 0.25 } }).config!.quotaBalance).toEqual({ reserve: 0.25 });
-		expect(load({ quotaBalance: { reserve: 5 } }).config!.quotaBalance).toEqual({ reserve: 0.5 });
+	test("reserve, healthyPace, and surplusPace default cleanly and clamp within bounds", () => {
+		expect(load({ quotaBalance: {} }).config!.quotaBalance).toEqual({
+			reserve: 0.1,
+			healthyPace: 0.95,
+			surplusPace: 1.5,
+		});
+		expect(load({ quotaBalance: { reserve: 0.25, healthyPace: 1.0, surplusPace: 1.8 } }).config!.quotaBalance).toEqual({
+			reserve: 0.25,
+			healthyPace: 1.0,
+			surplusPace: 1.8,
+		});
+		expect(load({ quotaBalance: { reserve: 5, healthyPace: 2.0, surplusPace: 1.2 } }).config!.quotaBalance).toEqual({
+			reserve: 0.5,
+			healthyPace: 2.0,
+			surplusPace: 2.0,
+		});
+	});
+
+	test("providerReserve overrides are parsed and clamped to [0, 0.5]", () => {
+		expect(
+			load({
+				quotaBalance: {
+					reserve: 0.1,
+					providerReserve: { anthropic: 0.15, "openai-codex": 0.05, "opencode-go": 0, bad: "x", high: 0.9 },
+				},
+			}).config!.quotaBalance,
+		).toEqual({
+			reserve: 0.1,
+			providerReserve: { anthropic: 0.15, "openai-codex": 0.05, "opencode-go": 0, high: 0.5 },
+			healthyPace: 0.95,
+			surplusPace: 1.5,
+		});
 	});
 
 	test("a quotaBalance that is not an object is dropped with a warning", () => {

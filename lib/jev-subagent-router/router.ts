@@ -263,8 +263,10 @@ export interface Candidates {
 	weights: number[];
 	/** Members ahead of or beside these whose quota is at its floor. */
 	held: string[];
-	/** The member moved behind the others because it wrote the code under review. */
-	author?: string;
+	/** Members passed over because their pace was below the healthy threshold. */
+	tight?: string[];
+	/** Members moved behind the others because they wrote the code under review. */
+	authors?: string[];
 }
 
 /**
@@ -277,7 +279,7 @@ export function assignMember(
 	candidates: Candidates,
 	ledger: TurnLedger,
 ): Assignment & { member: string } {
-	const { members, weights, held, author } = candidates;
+	const { members, weights, held, tight = [], authors = [] } = candidates;
 	const member = ledger.pick(`${decision.poolName}/${decision.label}`, members, weights);
 	const models = pool.models[member]!;
 	const shortModel = models[0]!.split("/").pop() ?? models[0]!;
@@ -292,19 +294,38 @@ export function assignMember(
 		members.length > 1 && total > 0
 			? ` [${members.map((name, i) => `${name} ${Math.round((weights[i]! / total) * 100)}%`).join(" ")}]`
 			: "";
+	const skippedAuthors = authors.filter((name) => name !== member);
 	const passed = [
 		...(held.length > 0 ? [`${held.join(", ")} held`] : []),
-		...(author && author !== member ? [`${author} wrote the code`] : []),
+		...(tight.length > 0 ? [`${tight.join(", ")} tight`] : []),
+		...(skippedAuthors.length > 0 ? [`${skippedAuthors.join(", ")} wrote the code`] : []),
 	];
 	const why = passed.length > 0 ? ` (${passed.join("; ")})` : "";
 	return { member, models, note: `[jev:${decision.poolName}]${path} -> ${shortModel}${shares}${why}` };
 }
 
-/** `order` with `member` moved behind every other place, so it takes the spawn only when no other member can. */
-export function lastResort(order: MemberOrder, member: string): MemberOrder {
-	if (!order.some((place) => place.includes(member))) return order;
-	const rest = order.map((place) => place.filter((name) => name !== member)).filter((place) => place.length > 0);
-	return [...rest, [member]];
+/**
+ * Split `order` into non-authors and excluded authors so review pools avoid every model that wrote the wave
+ * unless no non-author has usable quota left.
+ */
+export function splitAuthors(
+	order: MemberOrder,
+	authors: readonly string[],
+): { preferred: MemberOrder; excluded: MemberOrder; matched: string[] } {
+	if (authors.length === 0) return { preferred: order, excluded: [], matched: [] };
+	const authorSet = new Set(authors);
+	const matched: string[] = [];
+	const preferred: MemberOrder = [];
+	for (const place of order) {
+		const kept: string[] = [];
+		for (const name of place) {
+			if (authorSet.has(name)) matched.push(name);
+			else kept.push(name);
+		}
+		if (kept.length > 0) preferred.push(kept);
+	}
+	if (matched.length === 0) return { preferred: order, excluded: [], matched: [] };
+	return { preferred, excluded: [matched], matched };
 }
 
 /** Immutably attach generated names onto unnamed task items so `before_subagent_spawn` can correlate via `spawnKey`. */

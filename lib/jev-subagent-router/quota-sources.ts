@@ -168,14 +168,16 @@ export function standingsFor(
 	snapshots: Record<string, QuotaSnapshot>,
 	reserve: number,
 	now: number,
+	providerReserve?: Readonly<Record<string, number>>,
 ): Map<string, Standing | undefined> {
 	const standings = new Map<string, Standing | undefined>();
 	for (const selector of selectors) {
 		const parsed = parseSelector(selector);
 		const snapshot = parsed ? snapshots[parsed.provider] : undefined;
+		const effectiveReserve = parsed ? (providerReserve?.[parsed.provider] ?? reserve) : reserve;
 		standings.set(
 			selector,
-			parsed && snapshot ? standingOf(windowsFor(snapshot, parsed.provider, parsed.model), reserve, now) : undefined,
+			parsed && snapshot ? standingOf(windowsFor(snapshot, parsed.provider, parsed.model), effectiveReserve, now) : undefined,
 		);
 	}
 	return standings;

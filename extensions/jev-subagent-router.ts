@@ -15,7 +15,7 @@ import {
 	updateRouterMode,
 } from "../lib/jev-subagent-router/config.ts";
 import { FileLedger } from "../lib/jev-subagent-router/ledger.ts";
-import { openPlace, type Standing } from "../lib/jev-subagent-router/quota-balance.ts";
+import { DEFAULT_QUOTA_POLICY, openPlace, type QuotaPolicy, type QuotaTier, type Standing } from "../lib/jev-subagent-router/quota-balance.ts";
 import { describePoolShares, describeQuota } from "../lib/jev-subagent-router/quota-report.ts";
 import {
 	parseSelector,
@@ -31,7 +31,7 @@ import {
 	claimPendingRoute,
 	enqueuePendingRoute,
 	extractTaskItems,
-	lastResort,
+	splitAuthors,
 	matchStaticEscalation,
 	modelId,
 	type ParsedTaskItem,
@@ -76,10 +76,14 @@ interface Placement {
 	steps?: RouteStep[];
 	/** The members that could take the spawn when it was placed and the weight each had; absent for a static escalation. */
 	weights?: Record<string, number>;
+	/** Active quota tier that produced the candidates. */
+	tier?: QuotaTier;
 	/** Members passed over because their quota was at a floor. */
 	held?: string[];
-	/** The member moved behind the others because it wrote the code under review. */
-	author?: string;
+	/** Members passed over because their pace fell below `healthyPace`. */
+	tight?: string[];
+	/** Members moved behind the others because they wrote the code under review. */
+	authors?: string[];
 }
 
 /** A refresh of usage readings under way: the commands it runs, and its end. */
@@ -107,21 +111,34 @@ export default function jevSubagentRouter(pi: ExtensionAPI): void {
 	let nameSeq = 0;
 	const pending: PendingSpawn[] = [];
 	const recent: RecentRecord[] = [];
-	/** Models of the code spawns placed in this session since its last review, and whether a review has come since. */
-	const wave = { models: new Set<string>(), reviewed: false };
+	/** Spawn counts per code model in this session since its last review, and whether a review has come since. */
+	const wave = { counts: new Map<string, number>(), reviewed: false };
 	/** Count a code spawn's model toward the wave the next review looks at; the first code spawn after a review starts a new wave. */
 	const noteCodeSpawn = (model: string) => {
 		if (wave.reviewed) {
-			wave.models.clear();
+			wave.counts.clear();
 			wave.reviewed = false;
 		}
-		wave.models.add(model);
+		wave.counts.set(model, (wave.counts.get(model) ?? 0) + 1);
 	};
-	/** The member of a reviewing pool that runs the one model that wrote the whole wave, if one did. */
-	const authorIn = (pool: PoolConfig): string | undefined => {
-		if (wave.models.size !== 1) return undefined;
-		const [model] = wave.models;
-		return Object.keys(pool.models).find((member) => modelId(pool.models[member]![0]!) === model);
+	/**
+	 * Members of a reviewing pool to avoid because they wrote this wave's code.
+	 * When every member wrote code, avoid only those with more spawns than the minimum;
+	 * when no code subagent ran yet, avoid the main session's own model.
+	 */
+	const authorsIn = (pool: PoolConfig, spawner: string | undefined): string[] => {
+		const entries = Object.keys(pool.models).map((member) => ({
+			member,
+			model: modelId(pool.models[member]![0]!),
+		}));
+		if (wave.counts.size === 0) {
+			return spawner ? entries.filter((entry) => entry.model === spawner).map((entry) => entry.member) : [];
+		}
+		const authored = entries.filter((entry) => wave.counts.has(entry.model));
+		if (authored.length === 0) return [];
+		if (authored.length < entries.length) return authored.map((entry) => entry.member);
+		const minCount = Math.min(...authored.map((entry) => wave.counts.get(entry.model)!));
+		return authored.filter((entry) => wave.counts.get(entry.model)! > minCount).map((entry) => entry.member);
 	};
 	const writeLog = (record: Record<string, unknown>) => {
 		if (!logPath) return;
@@ -149,18 +166,19 @@ export default function jevSubagentRouter(pi: ExtensionAPI): void {
 		selectors: readonly string[],
 		reserve: number,
 		refresh: QuotaRefresh,
+		providerReserve?: Readonly<Record<string, number>>,
 	): Promise<Map<string, Standing | undefined>> => {
 		const fresh = quotaStore.snapshots(QUOTA_MAX_AGE_MS);
 		if (refresh.sources.some((source) => source.providers.some((provider) => !fresh[provider]))) {
 			await Promise.race([refresh.done, Bun.sleep(QUOTA_WAIT_MS)]);
 		}
 		const now = Date.now();
-		return standingsFor(selectors, quotaStore.snapshots(QUOTA_MAX_AGE_MS, now), reserve, now);
+		return standingsFor(selectors, quotaStore.snapshots(QUOTA_MAX_AGE_MS, now), reserve, now, providerReserve);
 	};
 
 	const initSession = async (ctx: ExtensionContext) => {
 		pending.length = 0;
-		wave.models.clear();
+		wave.counts.clear();
 		wave.reviewed = false;
 		const loaded = loadRouterConfig();
 		const sessionId = ctx.sessionManager.getSessionId();
@@ -256,24 +274,40 @@ export default function jevSubagentRouter(pi: ExtensionAPI): void {
 				decision: await routeTaskItem(judge!, poolName, config.pools[poolName]!, item, config),
 			})),
 		);
-		const standings = balance && quotaRefresh ? await readQuota(selectors, balance.reserve, quotaRefresh) : undefined;
+		const standings =
+			balance && quotaRefresh ? await readQuota(selectors, balance.reserve, quotaRefresh, balance.providerReserve) : undefined;
 		if (standings) writeLog({ event: "quota_standings", standings: Object.fromEntries(standings) });
 
 		// Members are picked one spawn after another, so a batch spreads over them by quota weight.
 		const spawnerModel = ctx.model ? modelId(ctx.model.id) : undefined;
 		const reviewedPools = new Set(Object.values(config.pools).flatMap((pool) => pool.reviews ?? []));
+		const policy: QuotaPolicy = balance
+			? { surplusPace: balance.surplusPace, healthyPace: balance.healthyPace }
+			: DEFAULT_QUOTA_POLICY;
 		const placements: Placement[] = [
 			...staticMatches.map(({ item, route }) => ({ item, ...route })),
 			...decisions.map(({ item, decision }) => {
 				const pool = config.pools[decision.poolName]!;
 				const selectorOf = (member: string) => pool.models[member]![0]!;
-				const author = pool.reviews ? authorIn(pool) : undefined;
-				const order = author ? lastResort(decision.use, author) : decision.use;
-				const place = standings
-					? openPlace(order, (member) => standings.get(selectorOf(member)))
-					: { members: order[0]!, held: [] };
+				const standingForMember = (member: string) => standings?.get(selectorOf(member));
+				const authors = pool.reviews ? authorsIn(pool, spawnerModel) : [];
+				const { preferred, excluded, matched } = splitAuthors(decision.use, authors);
+				let place: { members: string[]; tier?: QuotaTier; held: string[]; tight: string[] };
+				if (!standings) {
+					place = { members: (preferred[0] ?? excluded[0] ?? decision.use[0])!, held: [], tight: [] };
+				} else if (preferred.length > 0) {
+					const first = openPlace(preferred, standingForMember, policy);
+					if (first.tier === "held" && excluded.length > 0) {
+						const fallback = openPlace(excluded, standingForMember, policy);
+						place = { ...fallback, held: [...first.held, ...fallback.held] };
+					} else {
+						place = first;
+					}
+				} else {
+					place = openPlace(decision.use, standingForMember, policy);
+				}
 				const weights = standings ? placeWeights(place.members.map(selectorOf), standings) : place.members.map(() => 1);
-				const assignment = assignMember(decision, pool, { ...place, weights, author }, ledger);
+				const assignment = assignMember(decision, pool, { ...place, weights, authors: matched }, ledger);
 				if (pool.reviews) wave.reviewed = true;
 				else if (reviewedPools.has(decision.poolName)) noteCodeSpawn(modelId(assignment.models[0]!));
 				return {
@@ -288,8 +322,10 @@ export default function jevSubagentRouter(pi: ExtensionAPI): void {
 					cost: decision.cost,
 					steps: decision.steps,
 					weights: Object.fromEntries(place.members.map((member, i) => [member, weights[i]!])),
+					tier: place.tier,
 					held: place.held,
-					author,
+					tight: place.tight,
+					authors: matched,
 				};
 			}),
 		];
@@ -336,8 +372,10 @@ export default function jevSubagentRouter(pi: ExtensionAPI): void {
 				spawner: spawnerModel,
 				steps: placement.steps,
 				weights: placement.weights,
+				tier: placement.tier,
 				held: placement.held?.length ? placement.held : undefined,
-				author: placement.author,
+				tight: placement.tight?.length ? placement.tight : undefined,
+				authors: placement.authors?.length ? placement.authors : undefined,
 			});
 		}
 
@@ -398,18 +436,35 @@ export default function jevSubagentRouter(pi: ExtensionAPI): void {
 			const selectors = poolSelectors(Object.values(config.pools));
 			let standings = new Map<string, Standing | undefined>();
 			let quotaLines: string[] = [];
+			const statusPolicy: QuotaPolicy = config.quotaBalance
+				? { surplusPace: config.quotaBalance.surplusPace, healthyPace: config.quotaBalance.healthyPace }
+				: DEFAULT_QUOTA_POLICY;
 			if (config.quotaBalance) {
 				await Promise.race([refreshQuota(selectors).done, Bun.sleep(QUOTA_WAIT_MS)]);
 				const now = Date.now();
-				standings = standingsFor(selectors, quotaStore.snapshots(QUOTA_MAX_AGE_MS, now), config.quotaBalance.reserve, now);
-				quotaLines = describeQuota(selectors, quotaStore.entries(), standings, config.quotaBalance.reserve, now);
+				standings = standingsFor(
+					selectors,
+					quotaStore.snapshots(QUOTA_MAX_AGE_MS, now),
+					config.quotaBalance.reserve,
+					now,
+					config.quotaBalance.providerReserve,
+				);
+				quotaLines = describeQuota(
+					selectors,
+					quotaStore.entries(),
+					standings,
+					config.quotaBalance.reserve,
+					now,
+					statusPolicy,
+					config.quotaBalance.providerReserve,
+				);
 			}
 			const turns = ledger.snapshot();
 			const poolLines = Object.entries(config.pools).map(([poolName, pool]) => {
 				const roles = Object.entries(config.roles)
 					.filter(([, target]) => target === poolName)
 					.map(([agent]) => agent);
-				return `  - ${poolName} [${roles.join(", ") || "no roles"}]: ${describePoolShares(poolName, pool, standings, turns)}`;
+				return `  - ${poolName} [${roles.join(", ") || "no roles"}]: ${describePoolShares(poolName, pool, standings, turns, statusPolicy)}`;
 			});
 			const last = recent.slice(-5).map((r) => `${r.agent}[${r.pool}] ${r.label} (${r.confidence?.toFixed(2) ?? "-"}) -> ${r.model} (${r.ms}ms)`);
 			const lines = [

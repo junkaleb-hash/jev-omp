@@ -1,6 +1,6 @@
 import type { MemberOrder, PoolConfig, QuestionConfig } from "./config.ts";
 import type { LabelTurns } from "./ledger.ts";
-import { openPlace, type Standing } from "./quota-balance.ts";
+import { DEFAULT_QUOTA_POLICY, openPlace, type QuotaPolicy, type Standing } from "./quota-balance.ts";
 import { parseSelector, placeWeights } from "./quota-sources.ts";
 import type { QuotaEntry } from "./quota-store.ts";
 
@@ -25,11 +25,18 @@ export function describeQuota(
 	standings: Map<string, Standing | undefined>,
 	reserve: number,
 	now: number,
+	policy: QuotaPolicy = DEFAULT_QUOTA_POLICY,
+	providerReserve?: Readonly<Record<string, number>>,
 ): string[] {
+	const overrides = providerReserve
+		? Object.entries(providerReserve)
+				.map(([provider, value]) => `${provider} ${percent(value)}`)
+				.join(", ")
+		: "";
+	const floorSummary = overrides ? `${percent(reserve)} default (${overrides})` : percent(reserve);
 	const lines = [
-		`quota: a member at or under a floor passes its spawns to the next place | members sharing a place split by pace = share left of the longest window / share of it still to run | floor = ${percent(reserve)} of a window, shrinking to 0 at its refill`,
+		`quota: surplus (pace >= ${policy.surplusPace}) > healthy (pace >= ${policy.healthyPace}, preference order) > tight (pace < ${policy.healthyPace}, split by pace) > held (floor = ${floorSummary}, shrinking to 0 at refill)`,
 	];
-	// Models counted by the same windows of one provider share a line.
 	const groups = new Map<string, string[]>();
 	for (const selector of selectors) {
 		const provider = parseSelector(selector)?.provider ?? selector;
@@ -50,8 +57,14 @@ export function describeQuota(
 			return `${window.id} ${percent(window.remaining)} left, ${refill}, floor ${percent(window.floor)}${window.held ? " (held)" : ""}`;
 		});
 		const read = entry?.snapshot ? ` | read ${span(now - entry.snapshot.fetchedAt)} ago` : "";
-		const held = standing.held ? " | held back" : "";
-		lines.push(`  - ${provider} (${names}): ${windows.join(" | ")} | pace ${standing.pace.toFixed(2)}${held}${read}`);
+		const status = standing.held
+			? " | held back"
+			: standing.pace >= policy.surplusPace
+				? " | surplus"
+				: standing.pace < policy.healthyPace
+					? " | tight"
+					: " | healthy";
+		lines.push(`  - ${provider} (${names}): ${windows.join(" | ")} | pace ${standing.pace.toFixed(2)}${status}${read}`);
 	}
 	return lines;
 }
@@ -80,11 +93,12 @@ export function describePoolShares(
 	pool: PoolConfig,
 	standings: Map<string, Standing | undefined>,
 	turns: Record<string, LabelTurns>,
+	policy: QuotaPolicy = DEFAULT_QUOTA_POLICY,
 ): string {
 	const selectorOf = (member: string) => pool.models[member]![0]!;
 	return labelUses(pool)
 		.map(([label, order]) => {
-			const { members, held } = openPlace(order, (member) => standings.get(selectorOf(member)));
+			const { members, tier, held, tight } = openPlace(order, (member) => standings.get(selectorOf(member)), policy);
 			const weights = placeWeights(members.map(selectorOf), standings);
 			const total = weights.reduce((sum, weight) => sum + weight, 0);
 			const picks = turns[`${poolName}/${label}`]?.picks ?? {};
@@ -92,11 +106,20 @@ export function describePoolShares(
 				const share = members.length > 1 ? ` ${total > 0 ? percent(weights[i]! / total) : percent(1 / members.length)}` : "";
 				return `${member}${share}${picks[member] ? ` (${picks[member]} taken)` : ""}`;
 			});
-			const allHeld = held.length === order.flat().length;
-			const at = order.findIndex((place) => place.some((member) => members.includes(member)));
-			const backups = allHeld ? [] : order.slice(at + 1).map((place) => place.join("/"));
-			const heldNote = held.length > 0 ? ` [${held.join(", ")} held]` : "";
-			return `${label}: ${now.join(" ")}${heldNote}${backups.length > 0 ? ` then ${backups.join(" then ")}` : ""}`;
+			const active = new Set(members);
+			const backups =
+				tier === "healthy"
+					? order
+							.slice(order.findIndex((place) => place.some((member) => active.has(member))) + 1)
+							.map((place) => place.join("/"))
+					: [];
+			const notes = [
+				...(tier === "surplus" ? ["surplus"] : tier === "tight" ? ["all tight"] : []),
+				...(held.length > 0 ? [`${held.join(", ")} held`] : []),
+				...(tight.length > 0 ? [`${tight.join(", ")} tight`] : []),
+			];
+			const noteText = notes.length > 0 ? ` [${notes.join("; ")}]` : "";
+			return `${label}: ${now.join(" ")}${noteText}${backups.length > 0 ? ` then ${backups.join(" then ")}` : ""}`;
 		})
 		.join(" · ");
 }

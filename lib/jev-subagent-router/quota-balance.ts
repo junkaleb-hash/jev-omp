@@ -42,6 +42,31 @@ export interface Standing {
 	windows: WindowStanding[];
 }
 
+/** Thresholds that classify a non-held subscription's pace into surplus, healthy, or tight tiers. */
+export interface QuotaPolicy {
+	/** Pace at or above which surplus quota is spent first so it does not expire unused. */
+	surplusPace: number;
+	/** Pace at or above which a subscription is healthy and preference order applies. */
+	healthyPace: number;
+}
+
+export const DEFAULT_QUOTA_POLICY: QuotaPolicy = {
+	surplusPace: 1.5,
+	healthyPace: 0.95,
+};
+
+export type QuotaTier = "surplus" | "healthy" | "tight" | "held";
+
+/** The active candidates chosen by quota-first selection, their tier, and the members skipped ahead of them. */
+export interface PlacePick {
+	members: string[];
+	tier: QuotaTier;
+	/** Members passed over because a usage window is at or under its floor. */
+	held: string[];
+	/** Members passed over because their pace fell below `healthyPace` while another candidate was healthy or surplus. */
+	tight: string[];
+}
+
 /**
  * Where the windows that count a model stand at `now`. Only the longest window sets the pace, since that is the
  * allowance that expires; shorter windows only hold the model back once they reach their floor. None without windows.
@@ -79,19 +104,42 @@ export function standingOf(windows: readonly QuotaWindow[], reserve: number, now
 }
 
 /**
- * The place in `order` that takes a spawn: the first with a member whose quota is above its floor, without its held
- * members, and every member passed over as held. When every member is held, all of them take part again, so pace
- * alone decides. A member without a reading is never held.
+ * Pick active candidates with quota first and preference order second:
+ * 1. Surplus (`pace >= surplusPace`): burn expiring allowance first across all surplus members.
+ * 2. Healthy (`pace >= healthyPace`): follow `order` and pick the first place with a healthy member.
+ * 3. Tight (`pace < healthyPace`, not held): share across all non-held tight members by pace.
+ * 4. Held (all members at or under their floor): fall back to all members by pace.
+ * A member without a reading counts as on pace (`1`) and is never held.
  */
 export function openPlace(
 	order: ReadonlyArray<readonly string[]>,
 	standingOf: (member: string) => Standing | undefined,
-): { members: string[]; held: string[] } {
-	const held: string[] = [];
-	for (const place of order) {
-		const open = place.filter((member) => !standingOf(member)?.held);
-		held.push(...place.filter((member) => standingOf(member)?.held));
-		if (open.length > 0) return { members: open, held };
+	policy: QuotaPolicy = DEFAULT_QUOTA_POLICY,
+): PlacePick {
+	const all = order.flat();
+	const isHeld = (member: string) => Boolean(standingOf(member)?.held);
+	const paceOf = (member: string) => standingOf(member)?.pace ?? 1;
+	const allHeld = all.filter(isHeld);
+	const nonHeld = all.filter((member) => !isHeld(member));
+
+	const surplus = nonHeld.filter((member) => paceOf(member) >= policy.surplusPace);
+	if (surplus.length > 0) {
+		const tight = nonHeld.filter((member) => paceOf(member) < policy.healthyPace);
+		return { members: surplus, tier: "surplus", held: allHeld, tight };
 	}
-	return { members: order.flat(), held };
+
+	const passedHeld: string[] = [];
+	const passedTight: string[] = [];
+	for (const place of order) {
+		const healthy = place.filter((member) => !isHeld(member) && paceOf(member) >= policy.healthyPace);
+		passedHeld.push(...place.filter(isHeld));
+		passedTight.push(...place.filter((member) => !isHeld(member) && paceOf(member) < policy.healthyPace));
+		if (healthy.length > 0) return { members: healthy, tier: "healthy", held: passedHeld, tight: passedTight };
+	}
+
+	if (nonHeld.length > 0) {
+		return { members: nonHeld, tier: "tight", held: allHeld, tight: [] };
+	}
+
+	return { members: all, tier: "held", held: allHeld, tight: [] };
 }

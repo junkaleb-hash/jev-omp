@@ -253,3 +253,33 @@ describe("quotaSourcesFor", () => {
 		expect(quotaSourcesFor(["zai", "xai-oauth"])).toEqual([]);
 	});
 });
+
+describe("standingsFor: per-provider reserve", () => {
+	test("applies providerReserve overrides while falling back to the default reserve", () => {
+		const snapshots = {
+			anthropic: {
+				fetchedAt: NOW,
+				windows: [{ id: "anthropic:7d", remaining: 0.12, durationMs: WEEK, resetsAt: NOW + WEEK }],
+			},
+			"openai-codex": {
+				fetchedAt: NOW,
+				windows: [{ id: "openai-codex:primary", remaining: 0.08, durationMs: WEEK, resetsAt: NOW + WEEK }],
+			},
+			"opencode-go": {
+				fetchedAt: NOW,
+				windows: [{ id: "weekly", remaining: 0.02, durationMs: WEEK, resetsAt: NOW + WEEK }],
+			},
+		};
+		const standings = standingsFor(
+			["anthropic/claude-opus-5-5:auto", "openai-codex/gpt-6.2-sol:auto", "opencode-go/deepseek-v4.1-flash:auto"],
+			snapshots,
+			0.1,
+			NOW,
+			{ anthropic: 0.15, "openai-codex": 0.05, "opencode-go": 0 },
+		);
+		// 12% <= 15% floor -> anthropic held; 8% > 5% -> codex open; 2% > 0% -> opencode-go open.
+		expect(standings.get("anthropic/claude-opus-5-5:auto")?.held).toBe(true);
+		expect(standings.get("openai-codex/gpt-6.2-sol:auto")?.held).toBe(false);
+		expect(standings.get("opencode-go/deepseek-v4.1-flash:auto")?.held).toBe(false);
+	});
+});

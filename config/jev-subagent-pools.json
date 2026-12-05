@@ -1,23 +1,29 @@
 {
   "mode": "prod",
-  "allowedOmpProfiles": ["default"],
+  "allowedOmpProfiles": ["default", "orca"],
   "timeoutMs": 6000,
   "minConfidence": 0.7,
   "quotaBalance": {
-    "reserve": 0.1
+    "reserve": 0.1,
+    "providerReserve": {
+      "anthropic": 0.15,
+      "antigravity-cli": 0.15,
+      "openai-codex": 0.05,
+      "opencode-go": 0
+    },
+    "healthyPace": 0.95,
+    "surplusPace": 1.5
   },
   "roles": {
     "poteto-feature": "work",
     "poteto-agent": "work",
+    "poteto-bug-fix": "bug_fix",
+    "poteto-independent-reviewer": "review",
     "poteto-swarm-worker": "light",
     "poteto-task": "light",
     "poteto-readonly": "readonly",
     "poteto-explorer": "readonly",
-    "scout": "readonly",
-    "poteto-bug-fix": "bug_fix",
-    "poteto-perf-issue": "perf",
-    "poteto-hillclimb": "perf",
-    "poteto-independent-reviewer": "review"
+    "scout": "readonly"
   },
   "staticEscalations": {
     "computer-use": {
@@ -36,11 +42,11 @@
       "labels": {
         "backend": {
           "criteria": "Almost all of it is server-side or non-UI code: services, APIs, databases or migrations, schedulers or workers, CLIs, scripts, build or test tooling, deploy or infra config, agent or LLM pipelines, or their tests. UI files are untouched or only trivially wired.",
-          "use": ["sol", ["opus", "neon"]]
+          "use": ["sol", "neon", "opus"]
         },
         "frontend": {
           "criteria": "Almost all of it is user-interface code: pages, components, styles, design tokens, layout, motion, UI copy, client-side state, or their tests. Server-side code is untouched or only trivially wired.",
-          "use": ["opus", "neon"]
+          "use": ["opus", "neon", "sol"]
         },
         "both": {
           "criteria": "Anything else: user-interface code and server-side code change together in this one assignment, or no code is written or changed at all, such as documentation, planning or agent configuration.",
@@ -49,77 +55,47 @@
       },
       "fallback": "both"
     },
-    "light": {
-      "models": {
-        "terra": ["openai-codex/gpt-6.1-terra:xhigh"],
-        "sonnet": ["anthropic/claude-sonnet-5-5:auto"],
-        "dsflash": ["opencode-go/deepseek-v4.1-flash:auto"]
-      },
-      "instructions": "Does this lightweight worker assignment require the worker to look at images?",
-      "labels": {
-        "text": {
-          "criteria": "No: everything it works from is text, such as code, documents, logs, command output, search results or web pages read as text. Running steps, collecting evidence as text, research, audits, bug hunts, reviews and small edits all count here.",
-          "use": [["terra", "sonnet", "dsflash"]]
-        },
-        "visual_review": {
-          "criteria": "Yes: it judges screenshots, recordings, rendered pages or other images, for example layout, spacing, clipping, dark and light parity or aesthetics, or it drives a UI by looking at the screen.",
-          "use": [["terra", "sonnet"]]
-        }
-      },
-      "fallback": "visual_review"
-    },
-    "readonly": {
-      "models": {
-        "terra": ["openai-codex/gpt-6.1-terra:xhigh"],
-        "haiku": ["anthropic/claude-haiku-5-5:xhigh"],
-        "dsflash": ["opencode-go/deepseek-v4.1-flash:auto"]
-      },
-      "instructions": "Does this read-only assignment require the worker to look at images?",
-      "labels": {
-        "text": {
-          "criteria": "No: everything it works from is text, such as code, documents, logs, command output, search results or web pages read as text. Web search, research, code search, reading given files or line ranges, audits and fact checks all count here.",
-          "use": [["terra", "haiku", "dsflash"]]
-        },
-        "visual_review": {
-          "criteria": "Yes: it judges screenshots, recordings, rendered pages or other images.",
-          "use": [["terra", "haiku"]]
-        }
-      },
-      "fallback": "visual_review"
-    },
     "bug_fix": {
       "models": {
-        "astra": ["openai-codex/gpt-6.2-astra:auto"],
-        "neon": ["antigravity-cli/gemini-4-neon:xhigh"]
-      },
-      "instructions": "Where does the code this delegated bug fix works on live?",
-      "labels": {
-        "backend": {
-          "criteria": "The fix stays in server-side or non-UI code within one service, module or tool: APIs, databases or migrations, schedulers or workers, CLIs, scripts, build or test tooling, deploy or infra config, agent or LLM pipelines, or their tests.",
-          "use": ["astra", "neon"]
-        },
-        "wide": {
-          "criteria": "Anything else: the fix spans several services or modules, touches both the user interface and the server, works on user-interface code, or the cause is not located yet.",
-          "use": ["neon", "astra"]
-        }
-      },
-      "fallback": "wide"
-    },
-    "perf": {
-      "models": {
-        "astra": ["openai-codex/gpt-6.2-astra:auto"],
         "neon": ["antigravity-cli/gemini-4-neon:xhigh"],
+        "sol": ["openai-codex/gpt-6.2-sol:auto"],
         "opus": ["anthropic/claude-opus-5-5:auto"]
       },
-      "use": ["astra", ["neon", "opus"]]
+      "instructions": "Where does the bug this delegated fix investigates live?",
+      "labels": {
+        "frontend": {
+          "criteria": "Almost all of it is user-interface code: pages, components, styles, layout, motion, browser rendering, or client-side UI state. Server-side code is untouched or only trivially wired.",
+          "use": ["opus", "neon", "sol"]
+        },
+        "other": {
+          "criteria": "Anything else: server-side or non-UI code (services, APIs, databases, CLIs, scripts, tooling, infra, agent pipelines), bugs spanning both UI and server, or bugs whose root cause is not located yet.",
+          "use": ["neon", "sol", "opus"]
+        }
+      },
+      "fallback": "other"
     },
     "review": {
       "models": {
-        "sol": ["openai-codex/gpt-6.2-sol:auto"],
-        "neon": ["antigravity-cli/gemini-4-neon:xhigh"]
+        "opus": ["anthropic/claude-opus-5-5:auto"],
+        "neon": ["antigravity-cli/gemini-4-neon:xhigh"],
+        "sol": ["openai-codex/gpt-6.2-sol:auto"]
       },
-      "use": [["sol", "neon"]],
-      "reviews": ["work", "bug_fix", "perf"]
+      "use": [["opus", "neon", "sol"]],
+      "reviews": ["work", "bug_fix"]
+    },
+    "light": {
+      "models": {
+        "dsflash": ["opencode-go/deepseek-v4.1-flash:auto"],
+        "sonnet": ["anthropic/claude-sonnet-5-5:auto"]
+      },
+      "use": [["dsflash", "sonnet"]]
+    },
+    "readonly": {
+      "models": {
+        "dsflash": ["opencode-go/deepseek-v4.1-flash:auto"],
+        "haiku": ["anthropic/claude-haiku-5-5:xhigh"]
+      },
+      "use": [["dsflash", "haiku"]]
     }
   }
 }

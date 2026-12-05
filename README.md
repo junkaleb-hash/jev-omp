@@ -58,28 +58,34 @@ OMP leaves `task.perCallModel` off by default, locking each agent to one static 
 
 1. **Pools & question trees:** [`config/jev-subagent-pools.json`](config/jev-subagent-pools.json) maps agents to **pools**. A pool pairs candidate models with a question tree (instructions, labels with criteria, fallback label)—or lists members directly under `use` to skip Jev and balance only.
 2. **Batch classification:** When an agent calls `task`, the router gathers every pooled item without an explicit model and resolves each question path via Jev (trees over 20 questions batch at 20 per HTTP request), sending the target agent, task brief, `solutionSpace`, shared context, and linked `local://` files.
-3. **Order, quota & shared ledger:** Answers meeting `minConfidence` (default `0.7`) follow that label; lower confidence takes the fallback. A label's `use` lists members in order of preference, and a nested list puts members in one shared place: `["sol", ["opus", "neon"]]` gives every spawn to sol, and to opus and neon only once sol's quota is at its floor. Members sharing a place split spawns by weight (`1` each, or quota pace with `quotaBalance`). A file-backed ledger coordinates across all open OMP tabs so a batch of six parallel spawns spreads cleanly instead of piling onto one model.
-4. **Reviews skip the author:** A pool with `reviews` (the reviewer pool lists the pools that write code) moves the model that wrote all of a session's code since its last review behind every other member, so another model reviews it unless none has quota left.
+3. **Confidence, quota-first tiers & shared ledger:** Answers meeting `minConfidence` (default `0.7`) follow that label; lower confidence takes the fallback. A label's `use` lists members in order of preference, and a nested list puts members in one shared place: `["sol", "neon", "opus"]` prefers `sol` when subscriptions are healthy, and `[["opus", "neon"], "sol"]` splits across `opus` and `neon` first. With `quotaBalance`, subscription health always comes first (`surplus` > `healthy` > `tight` > `held`), and preference order decides within the healthy tier. A file-backed ledger coordinates across all open OMP tabs so parallel spawns spread cleanly instead of piling onto one model.
+4. **Reviews skip all wave authors:** A pool with `reviews` (listing the code-writing pools) tracks every model that wrote code in the session since its last review (falling back to the main session's model when no code subagent ran) and excludes all of them unless no untouched model has quota above its floor.
 5. **Static escalations:** Bypass Jev completely. For example, a `computer-use` task carrying `[escalate]` jumps straight to a fixed stronger model even when Jev routing is `off` or the active profile is outside `allowedOmpProfiles`.
 6. **Native hook & audit log:** Chosen models apply inside `before_subagent_spawn`, and every decision logs to `~/.omp/agent/logs/jev-subagent-router/`.
 
 ### Quota Balance
 
-Enable `quotaBalance` so a member whose subscription runs low hands its spawns to the next one in its order, and members sharing a place split spawns by how much each subscription has left for the time left. Reads Anthropic, OpenAI Codex, and OpenCode Go via `omp usage --json`, and Antigravity via `agy -p "/usage"` on `PATH` (no model turn). Models sharing a subscription share one reading.
+Enable `quotaBalance` so subscription health always takes precedence over static preference order. Reads Anthropic, OpenAI Codex, and OpenCode Go via `omp usage --json`, and Antigravity via `agy -p "/usage"` on `PATH` (no model turn). Models sharing a subscription share one reading.
 
 | Mechanism | Behavior |
 | :--- | :--- |
-| **Pace** | Remaining share of the longest window (weekly) divided by time left in that window (`1` hits zero at reset; `3` leaves two-thirds unused; `0.5` runs out halfway). Members sharing a place split spawns by pace. |
-| **Floor** | Reserves `reserve` (default `10%`) of each window for your main session, scaled by time left so it reaches zero at reset. A member with any window (including the 5-hour window) at or below its floor passes its spawns to the next place in `use`; if every member is at a floor, pace decides among all of them. |
-| **Cache** | Stored in `~/.omp/agent/logs/jev-subagent-router/quota.json`, refreshed in the background after 2 minutes while Jev answers. Readings older than 15 minutes fall back to weight `1`; missing readings wait up to 15 seconds. |
+| **Pace** | Remaining share of the longest window (weekly) divided by time left in that window (`1` hits zero at reset; `1.5` leaves a third unused; `0.6` burns ahead of schedule). |
+| **Four tiers** | Checked strictly in order: **Surplus** (`pace >= surplusPace`, default `1.5`) burns expiring allowance first across all surplus candidates; **Healthy** (`pace >= healthyPace`, default `0.95`) follows the label's `use` preference order; **Tight** (`pace < healthyPace`) only runs when no candidate is surplus or healthy, splitting across all non-held tight candidates by pace; **Held** (any window including 5h at or below its floor) is skipped until every candidate is held. |
+| **Floor** | Reserves `reserve` (default `10%`, overridable per provider via `providerReserve`) of each window for your main session, scaled by time left so it reaches zero at reset. |
+| **Cache** | Stored in `~/.omp/agent/logs/jev-subagent-router/quota.json`, refreshed in the background after 2 minutes while Jev answers. Readings older than 15 minutes default to healthy (`pace = 1`); missing readings wait up to 15 seconds. |
 
-Because a spawn's exact token spend is unknown upfront, the weights in a shared place act as a feedback loop: whichever subscription drains faster automatically receives fewer of the next spawns.
+Because a spawn's exact token spend is unknown upfront, the pace tiers act as an automatic thermostat: whichever subscription drains faster drops below `healthyPace` and steps aside until its pace recovers, adapting naturally to different plan sizes.
 
 ```json
-"quotaBalance": { "reserve": 0.1 }
+"quotaBalance": {
+  "reserve": 0.1,
+  "providerReserve": { "anthropic": 0.15, "antigravity-cli": 0.15, "openai-codex": 0.05, "opencode-go": 0 },
+  "healthyPace": 0.95,
+  "surplusPace": 1.5
+}
 ```
 
-Example `"work"` pool from [`config/jev-subagent-pools.json`](config/jev-subagent-pools.json)—each kind of code goes to the model best at it, and the others step in only once its quota runs low:
+Example `"work"` pool from [`config/jev-subagent-pools.json`](config/jev-subagent-pools.json)—flat single-question routing by code area, with preference order deciding while subscriptions are healthy and quota tiers taking over whenever a subscription runs tight or has expiring surplus:
 
 ```json
 "work": {
@@ -90,8 +96,8 @@ Example `"work"` pool from [`config/jev-subagent-pools.json`](config/jev-subagen
   },
   "instructions": "Where does the code this delegated assignment works on live?",
   "labels": {
-    "backend":  { "criteria": "Almost all of it is server-side or non-UI code ...", "use": ["sol", ["opus", "neon"]] },
-    "frontend": { "criteria": "Almost all of it is user-interface code ...", "use": ["opus", "neon"] },
+    "backend":  { "criteria": "Almost all of it is server-side or non-UI code ...", "use": ["sol", "neon", "opus"] },
+    "frontend": { "criteria": "Almost all of it is user-interface code ...", "use": ["opus", "neon", "sol"] },
     "both":     { "criteria": "Anything else: UI and server code change together, or no code ...", "use": [["opus", "neon"], "sol"] }
   },
   "fallback": "both"

@@ -12,7 +12,7 @@ import {
 	claimPendingRoute,
 	enqueuePendingRoute,
 	extractTaskItems,
-	lastResort,
+	splitAuthors,
 	matchStaticEscalation,
 	modelId,
 	type ParsedTaskItem,
@@ -279,10 +279,13 @@ describe("assignMember", () => {
 		expect(assignMember(decision, pool, { ...only("neon"), held: ["astra"] }, freshLedger()).note).toBe(
 			"[jev:review] -> neon:xhigh (astra held)",
 		);
-		expect(assignMember(decision, pool, { ...only("neon"), author: "astra" }, freshLedger()).note).toBe(
+		expect(assignMember(decision, pool, { ...only("neon"), tight: ["astra"] }, freshLedger()).note).toBe(
+			"[jev:review] -> neon:xhigh (astra tight)",
+		);
+		expect(assignMember(decision, pool, { ...only("neon"), authors: ["astra"] }, freshLedger()).note).toBe(
 			"[jev:review] -> neon:xhigh (astra wrote the code)",
 		);
-		expect(assignMember(decision, pool, { ...only("astra"), held: ["neon"], author: "astra" }, freshLedger()).note).toBe(
+		expect(assignMember(decision, pool, { ...only("astra"), held: ["neon"], authors: ["astra"] }, freshLedger()).note).toBe(
 			"[jev:review] -> astra:auto (neon held)",
 		);
 	});
@@ -298,15 +301,23 @@ describe("assignMember", () => {
 	});
 });
 
-describe("lastResort", () => {
-	test("moves a member behind every other place, dropping a place it leaves empty", () => {
-		expect(lastResort([["sol", "neon"]], "sol")).toEqual([["neon"], ["sol"]]);
-		expect(lastResort([["opus"], ["neon"]], "opus")).toEqual([["neon"], ["opus"]]);
+describe("splitAuthors", () => {
+	test("separates every author from the preferred places, dropping emptied places", () => {
+		expect(splitAuthors([["opus", "neon", "sol"]], ["sol", "neon"])).toEqual({
+			preferred: [["opus"]],
+			excluded: [["neon", "sol"]],
+			matched: ["neon", "sol"],
+		});
+		expect(splitAuthors([["opus"], ["neon"]], ["opus"])).toEqual({
+			preferred: [["neon"]],
+			excluded: [["opus"]],
+			matched: ["opus"],
+		});
 	});
 
-	test("a member outside the order never joins it", () => {
+	test("authors outside the order leave it untouched", () => {
 		const order = [["sol", "neon"]];
-		expect(lastResort(order, "opus")).toBe(order);
+		expect(splitAuthors(order, ["opus"])).toEqual({ preferred: order, excluded: [], matched: [] });
 	});
 });
 

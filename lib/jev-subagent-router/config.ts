@@ -1,3 +1,4 @@
+import { DEFAULT_QUOTA_POLICY } from "./quota-balance.ts";
 import { readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -53,15 +54,21 @@ export interface StaticEscalationConfig {
 }
 
 /**
- * Pass a member's spawns to the next place once its subscription is at a floor, and split a shared place by how much
- * each subscription has left for the time left.
+ * Quota-first scheduling policy: burn surplus quota first, respect preference order while healthy,
+ * shift load away from tight subscriptions, and reserve a shrinking floor for the main session.
  */
 export interface QuotaBalanceConfig {
 	/**
-	 * Share of a usage window kept for the main session at the start of the window. It shrinks with the time left
-	 * in the window, reaching nothing at the refill, when whatever is left expires anyway.
+	 * Default share of a usage window kept for the main session at the start of the window. It shrinks with the time
+	 * left in the window, reaching nothing at the refill, when whatever is left expires anyway.
 	 */
 	reserve: number;
+	/** Optional per-provider reserve overrides (for example higher on main-session providers, lower or 0 on subagent-only ones). */
+	providerReserve?: Record<string, number>;
+	/** Pace at or above which surplus quota takes priority over preference order so it does not expire unused. */
+	surplusPace: number;
+	/** Pace at or above which a subscription is healthy and preference order applies. */
+	healthyPace: number;
 }
 
 export interface RouterConfig {
@@ -231,7 +238,21 @@ function parseQuestion(raw: Record<string, unknown>, models: Record<string, stri
 
 function parseQuotaBalance(raw: unknown): QuotaBalanceConfig | string {
 	if (!isRecord(raw)) return "must be an object";
-	return { reserve: clamp(raw.reserve, 0, 0.5, 0.1) };
+	const reserve = clamp(raw.reserve, 0, 0.5, 0.1);
+	const healthyPace = clamp(raw.healthyPace, 0, 5, DEFAULT_QUOTA_POLICY.healthyPace);
+	const surplusPace = clamp(raw.surplusPace, healthyPace, 10, Math.max(healthyPace, DEFAULT_QUOTA_POLICY.surplusPace));
+	let providerReserve: Record<string, number> | undefined;
+	if (isRecord(raw.providerReserve)) {
+		const entries: Record<string, number> = {};
+		for (const [provider, value] of Object.entries(raw.providerReserve)) {
+			const name = provider.trim();
+			if (name && typeof value === "number" && Number.isFinite(value)) {
+				entries[name] = clamp(value, 0, 0.5, reserve);
+			}
+		}
+		if (Object.keys(entries).length > 0) providerReserve = entries;
+	}
+	return providerReserve ? { reserve, providerReserve, healthyPace, surplusPace } : { reserve, healthyPace, surplusPace };
 }
 
 /** Load the config; `warnings` lists the pools, roles and quota balance that were dropped as unusable. */

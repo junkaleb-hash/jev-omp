@@ -58,28 +58,34 @@ OMP 默认关闭 `task.perCallModel`，每个代理在 `/agents` 里只绑死一
 
 1. **模型池与问题树：** [`config/jev-subagent-pools.json`](config/jev-subagent-pools.json) 把代理映射到不同**模型池**。池内可配一组候选模型与一棵问题树（判断说明、带标准的标签、兜底标签）；若直接用 `use` 列出候选模型、不配问题树，则跳过 Jev 直接分摊。
 2. **批量分类：** 代理调 `task` 时，路由器收集所有属于模型池且未指定模型的条目，发一次 Jev 请求走完整条问题路径（超过 20 题自动按每批最多 20 题拆包），输入涵盖目标代理、任务说明、`solutionSpace`、共享上下文与引用的 `local://` 文件。
-3. **置信门槛、先后顺序与跨窗账本：** 置信分达到 `minConfidence`（默认 `0.7`）即走命中标签，否则走兜底标签。标签的 `use` 按先后顺序列出模型，再套一层方括号表示这几个模型并列、一起分活：`["sol", ["opus", "neon"]]` 表示活都给 sol，只有 sol 的额度跌到底线以下，才交给 opus 和 neon。并列的模型按权重分活（默认各 `1`，开 `quotaBalance` 后按额度节奏算）。所有 OMP 窗口共用本地账本文件，一口气派 6 个并行子代理会自动摊开，不会全砸到单个模型。
-4. **评审避开作者：** 配了 `reviews` 的池子（评审池列出会写代码的池子）会看本窗口上次评审之后的代码是谁写的：全是同一个模型写的，就把它排到最后，换别的模型来审；别的模型额度都不够时，才让它自己审。
+3. **置信门槛、额度优先四档与跨窗账本：** 置信分达到 `minConfidence`（默认 `0.7`）即走命中标签，否则走兜底标签。标签的 `use` 按能力先后顺序列出模型，再套一层方括号表示这几个模型并列分活：例如 `["sol", "neon", "opus"]` 在额度健康时优先 `sol`，`[["opus", "neon"], "sol"]` 优先让 `opus` 和 `neon` 分担。开启 `quotaBalance` 后，严格按「额度优先、能力排序其次」的四档（抢用 > 健康 > 吃紧 > 保底）选人。所有 OMP 窗口共用本地账本文件，并行子代理自动摊开。
+4. **评审避开本轮所有作者：** 配了 `reviews` 的池子会追踪本会话上次评审以来所有写代码池用过的模型集合（若未派写代码子代理，则记录主会话自身模型），派评审时把它们全部排除，直到没有未参与写代码的健康/吃紧模型可用为止。
 5. **静态升级：** 完全绕过 Jev。例如 `computer-use` 任务带 `[escalate]` 标记时，无论 Jev 路由开关状态或当前配置档是否在 `allowedOmpProfiles` 内，都直接切到指定的强模型。
 6. **原生钩子与审计日志：** 选定模型在 `before_subagent_spawn` 写入，每次决策记录到 `~/.omp/agent/logs/jev-subagent-router/`。
 
 ### 额度均衡（Quota balance）
 
-开启 `quotaBalance` 后，额度决定两件事：排在前面的模型额度跌到底线以下时，把活交给后面的模型；并列的几个模型按各自订阅剩余额度的节奏分活。Anthropic、OpenAI Codex、OpenCode Go 通过一次 `omp usage --json` 读取，Antigravity 通过 `PATH` 里的 `agy -p "/usage"` 读取（不消耗模型轮次）；同一订阅下的模型共用读数。
+开启 `quotaBalance` 后，额度健康度永远优先于静态能力顺位。Anthropic、OpenAI Codex、OpenCode Go 通过一次 `omp usage --json` 读取，Antigravity 通过 `PATH` 里的 `agy -p "/usage"` 读取（不消耗模型轮次）；同一订阅下的模型共用读数。
 
 | 机制 | 规则说明 |
 | :--- | :--- |
-| **节奏（Pace）** | 订阅最长周期（周额度）的剩余比例 ÷ 剩余时间比例：`1` 表示刚好重置前用完，`3` 表示到期会剩三分之二，`0.5` 表示过半耗尽。并列的模型按节奏分活。 |
-| **底线（Floor）** | 每个窗口给主会话预留 `reserve`（默认 `10%`），按剩余时间等比缩减至重置清零。任一窗口（含 5 小时窗口）掉到底线以下的模型，把活交给 `use` 里排在后面的模型；全员触底时，所有候选一起按节奏分。 |
-| **缓存（Cache）** | 存于 `~/.omp/agent/logs/jev-subagent-router/quota.json`，超 2 分钟在 Jev 分类同时后台刷新；超 15 分钟作废（权重退回 `1`）；完全缺读数时最多等 15 秒。 |
+| **节奏（Pace）** | 订阅最长周期（周额度）的剩余比例 ÷ 剩余时间比例：`1` 表示刚好重置前用完，`1.5` 表示到期会剩三分之一，`0.6` 表示明显超速消耗。 |
+| **四档分层** | 严格从高到低选：**抢用档**（`pace >= surplusPace`，默认 `1.5`）优先消耗快作废的溢出额度；**健康档**（`pace >= healthyPace`，默认 `0.95`）按标签的 `use` 能力顺位选；**吃紧档**（`pace < healthyPace`）自动退后回血，仅在无抢用/健康候选时由全部非保底吃紧候选按节奏分担；**保底档**（任一窗口含 5 小时触及底线）停用，留给主会话，全员触底才重新参与。 |
+| **底线（Floor）** | 每个窗口默认预留 `reserve`（默认 `10%`，可用 `providerReserve` 按订阅分别设，例如主窗口用的订阅留 `15%`，纯子代理订阅留 `5%` 或 `0%`），按剩余时间等比缩减至重置清零。 |
+| **缓存（Cache）** | 存于 `~/.omp/agent/logs/jev-subagent-router/quota.json`，超 2 分钟在 Jev 分类同时后台刷新；超 15 分钟视作健康（`pace = 1`）；完全缺读数时最多等 15 秒。 |
 
-单次子代理实际开销无法提前精确预估，所以并列模型之间的权重天然是一个反馈环：哪家掉得比节奏快，接下来的派活自动少分给它。
+这套四档分层像一只自适应温控器：哪家订阅降档或超速消耗，节奏一跌破 `healthyPace` 就自动让位休息，等节奏恢复再接活，无需人工硬编码各家订阅档位。
 
 ```json
-"quotaBalance": { "reserve": 0.1 }
+"quotaBalance": {
+  "reserve": 0.1,
+  "providerReserve": { "anthropic": 0.15, "antigravity-cli": 0.15, "openai-codex": 0.05, "opencode-go": 0 },
+  "healthyPace": 0.95,
+  "surplusPace": 1.5
+}
 ```
 
-[`config/jev-subagent-pools.json`](config/jev-subagent-pools.json) 中正在使用的 `"work"` 池示例——每类代码先交给最擅长的模型，它的额度跌到底线以下时才轮到后面的模型：
+[`config/jev-subagent-pools.json`](config/jev-subagent-pools.json) 中的扁平 `"work"` 池示例——Jev 只判一次代码区域（后端 / 前端 / 混合），额度健康时按能力顺位派发，额度吃紧或溢出时自动由四档规则接管：
 
 ```json
 "work": {
@@ -90,8 +96,8 @@ OMP 默认关闭 `task.perCallModel`，每个代理在 `/agents` 里只绑死一
   },
   "instructions": "Where does the code this delegated assignment works on live?",
   "labels": {
-    "backend":  { "criteria": "Almost all of it is server-side or non-UI code ...", "use": ["sol", ["opus", "neon"]] },
-    "frontend": { "criteria": "Almost all of it is user-interface code ...", "use": ["opus", "neon"] },
+    "backend":  { "criteria": "Almost all of it is server-side or non-UI code ...", "use": ["sol", "neon", "opus"] },
+    "frontend": { "criteria": "Almost all of it is user-interface code ...", "use": ["opus", "neon", "sol"] },
     "both":     { "criteria": "Anything else: UI and server code change together, or no code ...", "use": [["opus", "neon"], "sol"] }
   },
   "fallback": "both"

@@ -76,27 +76,73 @@ function standing(pace: number, held = false): Standing {
 describe("openPlace", () => {
 	const of = (standings: Record<string, Standing | undefined>) => (member: string) => standings[member];
 
-	test("the first place takes the spawn while one of its members is above its floor, however far ahead the rest are", () => {
-		const standings = of({ sol: standing(0.3), opus: standing(2), neon: standing(2) });
-		expect(openPlace([["sol"], ["opus", "neon"]], standings)).toEqual({ members: ["sol"], held: [] });
+	test("surplus quota takes priority over preference order so expiring allowance gets used", () => {
+		const standings = of({ sol: standing(1.0), neon: standing(1.6), opus: standing(1.8) });
+		expect(openPlace([["sol"], ["neon"], ["opus"]], standings)).toEqual({
+			members: ["neon", "opus"],
+			tier: "surplus",
+			held: [],
+			tight: [],
+		});
 	});
 
-	test("a held member leaves its place to the others in it", () => {
+	test("when healthy and none is surplus, preference order decides", () => {
+		const standings = of({ sol: standing(1.0), neon: standing(1.4), opus: standing(1.1) });
+		expect(openPlace([["sol"], ["neon"], ["opus"]], standings)).toEqual({
+			members: ["sol"],
+			tier: "healthy",
+			held: [],
+			tight: [],
+		});
+	});
+
+	test("a tight preferred member steps aside for the next healthy candidate", () => {
+		// Real-world downgraded Codex case: sol pace 0.61 < 0.95, while neon (1.42) and opus (1.03) are healthy.
+		const standings = of({ sol: standing(0.61), neon: standing(1.42), opus: standing(1.03) });
+		expect(openPlace([["sol"], ["neon"], ["opus"]], standings)).toEqual({
+			members: ["neon"],
+			tier: "healthy",
+			held: [],
+			tight: ["sol"],
+		});
+	});
+
+	test("a held member leaves its place to the healthy others in it", () => {
 		const standings = of({ opus: standing(1), neon: standing(0.7, true), sol: standing(1) });
-		expect(openPlace([["opus", "neon"], ["sol"]], standings)).toEqual({ members: ["opus"], held: ["neon"] });
+		expect(openPlace([["opus", "neon"], ["sol"]], standings)).toEqual({
+			members: ["opus"],
+			tier: "healthy",
+			held: ["neon"],
+			tight: [],
+		});
 	});
 
-	test("a place whose members are all held passes the spawn to the next place", () => {
-		const standings = of({ sol: standing(0.9, true), opus: standing(1), neon: standing(0.5) });
-		expect(openPlace([["sol"], ["opus", "neon"]], standings)).toEqual({ members: ["opus", "neon"], held: ["sol"] });
+	test("when every non-held candidate is tight, all non-held members share by pace", () => {
+		const standings = of({ sol: standing(0.4), neon: standing(0.8), opus: standing(0.7, true) });
+		expect(openPlace([["sol"], ["neon"], ["opus"]], standings)).toEqual({
+			members: ["sol", "neon"],
+			tier: "tight",
+			held: ["opus"],
+			tight: [],
+		});
 	});
 
 	test("once every member is held, all of them take part again and pace decides", () => {
 		const standings = of({ sol: standing(0.4, true), opus: standing(0.2, true) });
-		expect(openPlace([["sol"], ["opus"]], standings)).toEqual({ members: ["sol", "opus"], held: ["sol", "opus"] });
+		expect(openPlace([["sol"], ["opus"]], standings)).toEqual({
+			members: ["sol", "opus"],
+			tier: "held",
+			held: ["sol", "opus"],
+			tight: [],
+		});
 	});
 
-	test("a member without a reading is never held", () => {
-		expect(openPlace([["sol"], ["opus"]], of({ sol: undefined, opus: standing(1) }))).toEqual({ members: ["sol"], held: [] });
+	test("a member without a reading counts as healthy (pace 1) and is never held", () => {
+		expect(openPlace([["sol"], ["opus"]], of({ sol: undefined, opus: standing(1) }))).toEqual({
+			members: ["sol"],
+			tier: "healthy",
+			held: [],
+			tight: [],
+		});
 	});
 });
