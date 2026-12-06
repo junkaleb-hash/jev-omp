@@ -58,21 +58,9 @@
     "bug_fix": {
       "models": {
         "neon": ["antigravity-cli/gemini-4-neon:xhigh"],
-        "sol": ["openai-codex/gpt-6.2-sol:auto"],
-        "opus": ["anthropic/claude-opus-5-5:auto"]
+        "sol": ["openai-codex/gpt-6.2-sol:auto"]
       },
-      "instructions": "Where does the bug this delegated fix investigates live?",
-      "labels": {
-        "frontend": {
-          "criteria": "Almost all of it is user-interface code: pages, components, styles, layout, motion, browser rendering, or client-side UI state. Server-side code is untouched or only trivially wired.",
-          "use": ["opus", "neon", "sol"]
-        },
-        "other": {
-          "criteria": "Anything else: server-side or non-UI code (services, APIs, databases, CLIs, scripts, tooling, infra, agent pipelines), bugs spanning both UI and server, or bugs whose root cause is not located yet.",
-          "use": ["neon", "sol", "opus"]
-        }
-      },
-      "fallback": "other"
+      "use": [["neon", "sol"]]
     },
     "review": {
       "models": {

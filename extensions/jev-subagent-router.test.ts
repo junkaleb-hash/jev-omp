@@ -1,13 +1,15 @@
 import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import type { QuotaWindow } from "../lib/jev-subagent-router/quota-balance.ts";
 import jevSubagentRouter from "./jev-subagent-router.ts";
 
 // Drives the extension end to end with a fake `pi`, a fake model registry and a stubbed `fetch`.
 // os.homedir() points at a throwaway directory (see test/setup.ts), so no real OMP state is touched.
 
 const AGENT_DIR = join(homedir(), ".omp/agent");
+const LOG_DIR = join(AGENT_DIR, "logs/jev-subagent-router");
 const realFetch = globalThis.fetch;
 const JUDGE_ORIGIN = "https://judge.invalid";
 
@@ -44,6 +46,30 @@ const POOLS = {
 		},
 	},
 };
+
+const HOUR = 3_600_000;
+const WEEK = 168 * HOUR;
+
+/** A weekly usage window read at `readAt` with `left` of it remaining and `timeLeft` of the week to go. */
+function weekly(id: string, left: number, timeLeft: number, readAt: number, scope?: string): QuotaWindow {
+	return { id, remaining: left, durationMs: WEEK, resetsAt: readAt + timeLeft * WEEK, scope };
+}
+
+/**
+ * Seed the shared usage cache with each provider's windows, as just checked, so the extension reads it instead of
+ * running `omp` and `agy`, and start from an empty turn ledger.
+ */
+function writeQuota(windowsByProvider: Record<string, QuotaWindow[]>, readAt = Date.now()): void {
+	mkdirSync(LOG_DIR, { recursive: true });
+	rmSync(join(LOG_DIR, "turns.json"), { force: true });
+	const entries = Object.fromEntries(
+		Object.entries(windowsByProvider).map(([provider, windows]) => [
+			provider,
+			{ checkedAt: Date.now(), snapshot: { fetchedAt: readAt, windows } },
+		]),
+	);
+	writeFileSync(join(LOG_DIR, "quota.json"), JSON.stringify(entries));
+}
 
 function writeConfig(config: unknown): void {
 	mkdirSync(AGENT_DIR, { recursive: true });
@@ -295,9 +321,6 @@ describe("jev-subagent-router extension: quota balance", () => {
 			},
 		},
 	};
-	const HOUR = 3_600_000;
-	const WEEK = 168 * HOUR;
-
 	/**
 	 * Seed the shared usage cache as just checked, so the extension reads it instead of running `omp` and `agy`.
 	 * Each subscription gets a weekly window with `left` of it remaining and `timeLeft` of the week to go.
@@ -307,27 +330,11 @@ describe("jev-subagent-router extension: quota balance", () => {
 		neon: { left: number; timeLeft: number; fiveHourLeft?: number },
 		readAt = Date.now(),
 	): void {
-		const weekly = (id: string, left: number, timeLeft: number, scope?: string) => ({
-			id,
-			remaining: left,
-			durationMs: WEEK,
-			resetsAt: readAt + timeLeft * WEEK,
-			scope,
-		});
-		const neonWindows = [weekly("gemini-weekly", neon.left, neon.timeLeft, "gemini")];
+		const neonWindows = [weekly("gemini-weekly", neon.left, neon.timeLeft, readAt, "gemini")];
 		if (neon.fiveHourLeft !== undefined) {
 			neonWindows.push({ id: "gemini-5h", remaining: neon.fiveHourLeft, durationMs: 5 * HOUR, resetsAt: readAt + 2.5 * HOUR, scope: "gemini" });
 		}
-		const logDir = join(AGENT_DIR, "logs/jev-subagent-router");
-		mkdirSync(logDir, { recursive: true });
-		rmSync(join(logDir, "turns.json"), { force: true });
-		writeFileSync(
-			join(logDir, "quota.json"),
-			JSON.stringify({
-				anthropic: { checkedAt: Date.now(), snapshot: { fetchedAt: readAt, windows: [weekly("anthropic:7d", opus.left, opus.timeLeft)] } },
-				"antigravity-cli": { checkedAt: Date.now(), snapshot: { fetchedAt: readAt, windows: neonWindows } },
-			}),
-		);
+		writeQuota({ anthropic: [weekly("anthropic:7d", opus.left, opus.timeLeft, readAt)], "antigravity-cli": neonWindows }, readAt);
 	}
 
 	/** Route a batch of `count` spawns Jev puts under `label` and return the model each one was given. */
@@ -510,5 +517,79 @@ describe("jev-subagent-router extension: quota balance", () => {
 		const spawn = await ext.spawn(result.input.name, "worker");
 		expect(spawn.model).toEqual(NEON);
 		expect(spawn.note).toBe("[jev:work] easy (0.95) -> gemini-neon:high (opus held)");
+	});
+});
+
+describe("jev-subagent-router extension: the shipped bug_fix pool", () => {
+	const SHIPPED = JSON.parse(readFileSync(join(import.meta.dir, "../config/jev-subagent-pools.json"), "utf8"));
+	const NEON = "antigravity-cli/gemini-4-neon:xhigh";
+	const SOL = "openai-codex/gpt-6.2-sol:auto";
+
+	/**
+	 * Install the shipped config, clear earlier tests' logs, and seed every provider its pools read, so no reading is
+	 * due and session_start runs neither `omp usage` nor `agy`. anthropic and opencode-go sit on pace.
+	 */
+	function seedShipped(neon: { left: number; timeLeft: number }, sol: { left: number; timeLeft: number }): void {
+		writeConfig(SHIPPED);
+		rmSync(LOG_DIR, { recursive: true, force: true });
+		const now = Date.now();
+		writeQuota({
+			anthropic: [weekly("anthropic:7d", 0.5, 0.5, now)],
+			"antigravity-cli": [weekly("gemini-weekly", neon.left, neon.timeLeft, now, "gemini")],
+			"openai-codex": [weekly("codex:7d", sol.left, sol.timeLeft, now)],
+			"opencode-go": [weekly("go:7d", 0.5, 0.5, now)],
+		});
+	}
+
+	/** The `route_decision` records the router logged since the last seed. */
+	function routeDecisions(): Array<Record<string, unknown>> {
+		return readdirSync(LOG_DIR)
+			.filter((file) => file.endsWith(".jsonl"))
+			.flatMap((file) => readFileSync(join(LOG_DIR, file), "utf8").split("\n").filter(Boolean))
+			.map((line) => JSON.parse(line) as Record<string, unknown>)
+			.filter((record) => record.event === "route_decision");
+	}
+
+	/** Route one `poteto-bug-fix` task in its own tool call and return what its spawn is given. */
+	async function spawnBugFix(ext: Awaited<ReturnType<typeof startExtension>>, task: string) {
+		const result = await ext.toolCall({ agent: "poteto-bug-fix", task });
+		return ext.spawn(result.input.name, "poteto-bug-fix");
+	}
+
+	test("healthy neon and sol on the same pace take turns without asking Jev", async () => {
+		seedShipped({ left: 0.5, timeLeft: 0.5 }, { left: 0.5, timeLeft: 0.5 });
+		const stub = stubJudge(() => "other");
+		const ext = await startExtension();
+		const models: string[] = [];
+		for (let i = 0; i < 4; i++) models.push((await spawnBugFix(ext, `fix bug ${i}`)).model[0]);
+		expect(models).toEqual([NEON, SOL, NEON, SOL]);
+		expect(stub.posts).toBe(0);
+		const decisions = routeDecisions();
+		expect(decisions.map((record) => [record.pool, record.reason, record.label, record.model])).toEqual(
+			models.map((model) => ["bug_fix", "direct", "*", model]),
+		);
+	});
+
+	test("a tight sol steps aside for a healthy neon", async () => {
+		// sol: pace 0.6, under 0.95 but above its 2.5% floor; neon: pace 1.0.
+		seedShipped({ left: 0.5, timeLeft: 0.5 }, { left: 0.3, timeLeft: 0.5 });
+		const stub = stubJudge(() => "other");
+		const ext = await startExtension();
+		const spawn = await spawnBugFix(ext, "fix the button");
+		expect(spawn.model).toEqual([NEON]);
+		expect(spawn.note).toBe("[jev:bug_fix] -> gemini-4-neon:xhigh (sol tight)");
+		expect(stub.posts).toBe(0);
+	});
+
+	test("a held neon passes the fix to sol", async () => {
+		// neon: 10% left with 90% of the week to go, under the 13.5% floor its 0.15 providerReserve sets
+		// (the global 0.1 reserve alone would not hold it).
+		seedShipped({ left: 0.1, timeLeft: 0.9 }, { left: 0.5, timeLeft: 0.5 });
+		const stub = stubJudge(() => "other");
+		const ext = await startExtension();
+		const spawn = await spawnBugFix(ext, "fix the button");
+		expect(spawn.model).toEqual([SOL]);
+		expect(spawn.note).toBe("[jev:bug_fix] -> gpt-6.2-sol:auto (neon held)");
+		expect(stub.posts).toBe(0);
 	});
 });

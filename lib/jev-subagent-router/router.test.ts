@@ -230,11 +230,11 @@ describe("routeTaskItem", () => {
 	});
 
 	test("a pool that asks no question allows all its members without calling Jev", async () => {
-		const pool: DirectPool = { models: { astra: ["openai/astra:auto"], neon: ["acme/neon:xhigh"] }, use: [["astra"], ["neon"]] };
+		const pool: DirectPool = { models: { neon: ["acme/neon:xhigh"], sol: ["openai/sol:auto"] }, use: [["neon", "sol"]] };
 		const judge = judgeAnswering({});
 		const decision = await routeTaskItem(judge, "bug_fix", pool, item(), ROUTING);
 		expect(judge.calls).toHaveLength(0);
-		expect(decision).toEqual({ reason: "direct", poolName: "bug_fix", label: "*", use: [["astra"], ["neon"]], ms: 0 });
+		expect(decision).toEqual({ reason: "direct", poolName: "bug_fix", label: "*", use: [["neon", "sol"]], ms: 0 });
 	});
 });
 
@@ -291,12 +291,12 @@ describe("assignMember", () => {
 	});
 
 	test("a pool that asks no question keys its turns by pool and shows no label", () => {
-		const pool: DirectPool = { models: { astra: ["openai/astra:auto"], neon: ["acme/neon:xhigh"] }, use: [["astra", "neon"]] };
+		const pool: DirectPool = { models: { neon: ["acme/neon:xhigh"], sol: ["openai/sol:auto"] }, use: [["neon", "sol"]] };
 		const ledger = freshLedger();
 		const decision = { reason: "direct", poolName: "bug_fix", label: "*", use: pool.use, ms: 0 };
-		const assignment = assignMember(decision, pool, { members: ["astra", "neon"], weights: [0, 1], held: [] }, ledger);
-		expect(assignment.member).toBe("neon");
-		expect(assignment.note).toBe("[jev:bug_fix] -> neon:xhigh [astra 0% neon 100%]");
+		const assignment = assignMember(decision, pool, { members: ["neon", "sol"], weights: [0, 1], held: [] }, ledger);
+		expect(assignment.member).toBe("sol");
+		expect(assignment.note).toBe("[jev:bug_fix] -> sol:auto [neon 0% sol 100%]");
 		expect(Object.keys(ledger.snapshot())).toEqual(["bug_fix/*"]);
 	});
 });
