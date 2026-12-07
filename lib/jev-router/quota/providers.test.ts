@@ -1,0 +1,226 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { test } from "node:test";
+import type { execFile, spawn } from "node:child_process";
+import { fixtureDir, mockFetch } from "../test-fixtures.ts";
+import {
+  createAgyQuotaAdapter, createClaudeQuotaAdapter, createCodexQuotaAdapter, createCommandQuotaAdapter,
+  createDefaultQuotaAdapters, createFallbackQuotaAdapter, createOpenCodeGoQuotaAdapter, createStaticQuotaAdapter, isQuotaSnapshot,
+} from "./index.ts";
+import type { QuotaFetchResult, QuotaSnapshot } from "./index.ts";
+
+const now = 1_814_000_000_000;
+function from(result: QuotaFetchResult, provider: string): QuotaSnapshot {
+  const value = result[provider];
+  assert.ok(isQuotaSnapshot(value), JSON.stringify(value));
+  return value;
+}
+const exec = (fn: (file: string, args: string[], options: any) => string) =>
+  ((file: string, args: string[], options: any, callback: (error: Error | null, out: string) => void) => {
+    try { callback(null, fn(file, args, options)); } catch (error) { callback(error as Error, ""); }
+  }) as typeof execFile;
+
+test("Claude reads selected-profile Keychain credentials and parses scoped windows", async (t) => {
+  const home = fixtureDir(t);
+  const root = join(home, "Library", "Application Support", "orca", "claude-profiles");
+  const configDir = join(root, "team");
+  mkdirSync(root, { recursive: true });
+  writeFileSync(join(root, "selected-host"), configDir);
+  const expected = createHash("sha256").update(configDir.normalize("NFC")).digest("hex").slice(0, 8);
+  const calls: string[][] = [];
+  const adapter = createClaudeQuotaAdapter({
+    homedir: () => home, env: {}, platform: "darwin",
+    execFileImpl: exec((file, args) => {
+      calls.push([file, ...args]);
+      return JSON.stringify({ claudeAiOauth: { accessToken: "fixture-claude" } });
+    }),
+    fetchImpl: mockFetch((url, init) => {
+      assert.equal(url, "https://api.anthropic.com/api/oauth/usage");
+      const headers = new Headers(init?.headers);
+      assert.equal(headers.get("authorization"), "Bearer fixture-claude");
+      assert.equal(headers.get("anthropic-beta"), "oauth-2025-04-20");
+      return Response.json({
+        five_hour: { utilization: 25, resets_at: new Date(now + 1000).toISOString() },
+        seven_day: { utilization: 50 },
+        limits: [{ kind: "weekly_scoped", percent: 80, scope: { model: { display_name: "Opus" } } }],
+      });
+    }),
+  });
+  const result = from(await adapter.fetch({ providers: ["anthropic"], now }), "anthropic");
+  assert.deepEqual(calls, [["security", "find-generic-password", "-s", `Claude Code-credentials-${expected}`, "-w"]]);
+  assert.deepEqual(result.windows.map(({ id, remaining }) => [id, Math.round(remaining * 100)]), [["five_hour", 75], ["seven_day", 50], ["weekly:opus", 20]]);
+  assert.equal(result.windows[2].scope, "opus");
+});
+
+test("Claude falls back to file credentials and does not send expired tokens", async (t) => {
+  const dir = fixtureDir(t);
+  const path = join(dir, ".credentials.json");
+  writeFileSync(path, JSON.stringify({ claudeAiOauth: { accessToken: "fixture-claude", expiresAt: 1 } }));
+  let calls = 0;
+  const adapter = createClaudeQuotaAdapter({
+    configDir: dir, platform: "darwin", execFileImpl: exec(() => { throw new Error("No Keychain item."); }),
+    fetchImpl: mockFetch((_url, init) => {
+      calls++;
+      assert.equal(new Headers(init?.headers).get("authorization"), "Bearer fixture-claude");
+      return Response.json({ five_hour: { utilization: 50 } });
+    }),
+  });
+  assert.equal(isQuotaSnapshot((await adapter.fetch()).anthropic), false);
+  assert.equal(calls, 0);
+  writeFileSync(path, JSON.stringify({ claudeAiOauth: { accessToken: "fixture-claude" } }));
+  assert.equal(from(await adapter.fetch(), "anthropic").windows[0].remaining, 0.5);
+  assert.equal(calls, 1);
+});
+
+function rpcMock(messages: any[], fail = false) {
+  let exited = false;
+  const spawnImpl = ((file: string, args: string[]) => {
+    assert.equal(file, "/fixture/codex");
+    assert.deepEqual(args, ["-c", "approval_policy=never", "-c", "features.plugins=false", "app-server"]);
+    let read: (data: string) => void;
+    return {
+      on() {},
+      kill() { exited = true; },
+      stdout: { setEncoding() {}, on(_event: string, handler: typeof read) { read = handler; } },
+      stdin: { on() {}, write(data: string) {
+        const input = JSON.parse(data);
+        messages.push(input);
+        if (!input.id) return;
+        const result = input.id === 1 ? {} : { rateLimits: {
+          primary: { usedPercent: 12, windowDurationMins: 300, resetsAt: now / 1000 },
+          secondary: { usedPercent: 35, windowDurationMins: 10_080, resetsAt: now / 1000 + 1800 },
+        } };
+        const output = JSON.stringify(input.id === 2 && fail ? { id: input.id, error: {} } : { id: input.id, result }) + "\n";
+        queueMicrotask(() => {
+          read(output.slice(0, 7));
+          read(output.slice(7));
+        });
+      } },
+    };
+  }) as unknown as typeof spawn;
+  return { spawnImpl, isExited: () => exited };
+}
+
+test("Codex uses the documented JSON-RPC handshake and cleans up its child", async () => {
+  const messages: any[] = [];
+  const mock = rpcMock(messages);
+  const rpc = createCodexQuotaAdapter({ mode: "rpc", bin: "/fixture/codex", spawnImpl: mock.spawnImpl });
+  const result = from(await rpc.fetch({ providers: ["openai-codex"], now }), "openai-codex");
+  assert.deepEqual(messages.map((value) => value.method), ["initialize", "initialized", "account/rateLimits/read"]);
+  assert.ok(messages.every((value) => value.jsonrpc === "2.0"));
+  assert.equal(result.windows[0].durationMs, 5 * 3_600_000);
+  assert.equal(result.windows[0].resetsAt, now);
+  assert.equal(result.windows[1].remaining, 0.65);
+  assert.equal(mock.isExited(), true);
+});
+
+test("Codex auto tries account HTTP after RPC failure and parses its window units", async (t) => {
+  const codexHome = fixtureDir(t);
+  writeFileSync(join(codexHome, "auth.json"), JSON.stringify({ tokens: { access_token: "fixture-codex", account_id: "fixture-account" } }));
+  const adapter = createCodexQuotaAdapter({
+    codexHome, bin: "/fixture/codex", spawnImpl: rpcMock([], true).spawnImpl,
+    fetchImpl: mockFetch((url, init) => {
+      const headers = new Headers(init?.headers);
+      assert.equal(url, "https://chatgpt.com/backend-api/wham/usage");
+      assert.equal(headers.get("Authorization"), "Bearer fixture-codex");
+      assert.equal(headers.get("ChatGPT-Account-Id"), "fixture-account");
+      return Response.json({ rate_limit: { primary_window: { used_percent: 75, limit_window_seconds: 18_000, reset_at: now / 1000 } } });
+    }),
+  });
+  const result = from(await adapter.fetch(), "openai-codex");
+  assert.equal(result.windows[0].remaining, 0.25);
+  assert.equal(result.windows[0].durationMs, 18_000_000);
+  assert.equal(result.windows[0].resetsAt, now);
+});
+
+const agyUsage = (turns: number) => JSON.stringify({
+  status: "SUCCESS", stats: { num_turns: turns }, command: { name: "usage", data: { groups: [{ buckets: [
+    { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.7 },
+    { id: "3p-short", window: "5h", remaining_fraction: 0.2 },
+    { id: "3p-disabled", window: "weekly", remaining_fraction: 0, disabled: true },
+  ] }] } },
+});
+
+test("Antigravity version gate prevents potentially billable invocations", async () => {
+  const calls: string[][] = [];
+  const old = createAgyQuotaAdapter({
+    bin: "/fixture/agy", execFileImpl: exec((_file, args) => { calls.push(args); return "agy version 1.1.10"; }),
+  });
+  assert.equal(isQuotaSnapshot((await old.fetch())["antigravity-cli"]), false);
+  assert.deepEqual(calls, [["--version"]]);
+});
+
+test("Antigravity scans usage envelope, skips disabled buckets, and rejects billable turns", async () => {
+  for (const turns of [0, 1]) {
+    const commands: string[][] = [];
+    const adapter = createAgyQuotaAdapter({
+      bin: "/fixture/agy",
+      execFileImpl: exec((_file, args, options) => {
+        commands.push(args);
+        if (args[0] === "--version") return "agy version 1.1.11";
+        assert.equal(options.timeout, 30_000);
+        assert.equal(options.env.AGY_CLI_DISABLE_AUTO_UPDATE, "true");
+        return `plain logs\n{"message":"other json"}\n${agyUsage(turns)}\n`;
+      }),
+    });
+    const value = await adapter.fetch({ providers: ["antigravity-cli"], now });
+    assert.deepEqual(commands, [["--version"], ["-p", "/usage", "--output-format", "json", "--print-timeout", "20s"]]);
+    if (turns === 0) {
+      assert.deepEqual(from(value, "antigravity-cli").windows.map((w) => w.scope), ["gemini", "3p"]);
+    } else {
+      const error = value["antigravity-cli"];
+      assert.ok(error && "code" in error);
+      assert.match(error.message, /billable turns/);
+    }
+  }
+});
+
+test("OpenCode Go adapts rolling, weekly, and monthly windows", async () => {
+  const adapter = createOpenCodeGoQuotaAdapter({
+    env: { OPENCODE_API_KEY: "fixture-go" },
+    fetchImpl: mockFetch((url, init) => {
+      assert.equal(url, "https://opencode.ai/zen/go/v1/usage");
+      assert.equal(new Headers(init?.headers).get("authorization"), "Bearer fixture-go");
+      return Response.json({ usage: { rolling: { percent: 20 }, weekly: { percent: 25 }, monthly: { percent: 40 } } });
+    }),
+  });
+  const result = from(await adapter.fetch(), "opencode-go");
+  assert.deepEqual(result.windows.map(({ id, remaining }) => [id, remaining]), [["rolling", 0.8], ["weekly", 0.75], ["monthly", 0.6]]);
+});
+
+test("command and fallback adapters select the first valid result for each provider", async () => {
+  const snapshot = { fetchedAt: now, windows: [{ id: "quota", remaining: 0.8 }] };
+  const command = createCommandQuotaAdapter({
+    id: "external", providers: ["a", "b"], command: "quota-cli", args: ["--json"],
+    execFileImpl: exec((file, args) => {
+      assert.equal(file, "quota-cli");
+      assert.deepEqual(args, ["--json"]);
+      return JSON.stringify({ a: snapshot, b: { windows: [] } });
+    }),
+    parse: (value) => JSON.parse(value),
+  });
+  const fallback = createFallbackQuotaAdapter([command, createStaticQuotaAdapter({ a: { ...snapshot, fetchedAt: 10 }, b: snapshot })]);
+  const values = await fallback.fetch({ providers: ["a", "b"], now });
+  assert.equal(from(values, "a").fetchedAt, now);
+  assert.equal(from(values, "b").windows[0].remaining, 0.8);
+  assert.deepEqual(createDefaultQuotaAdapters().flatMap((adapter) => adapter.providers), ["anthropic", "openai-codex", "antigravity-cli", "opencode-go"]);
+});
+
+test("Claude ignores unknown limit kinds and matches dated or verbose model scopes", async () => {
+  const adapter = createClaudeQuotaAdapter({
+    accessToken: "fixture-token",
+    fetchImpl: mockFetch(() => Response.json({
+      seven_day: { utilization: 20, resets_at: "2026-12-12T00:00:00Z" },
+      limits: [
+        { kind: "monthly_spend", utilization: 99 },
+        { kind: "weekly_scoped", scope: { model: { display_name: "Claude Fable" } }, utilization: 40 },
+        { kind: "weekly_scoped", scope: { model: { id: "claude-opus-5-5-20260501" } }, utilization: 10 },
+      ],
+    })),
+  });
+  const snap = from(await adapter.fetch({ providers: ["anthropic"], now }), "anthropic");
+  assert.equal(snap.windows.some((w) => w.remaining < 0.05), false);
+  assert.deepEqual(snap.windows.map((w) => w.scope), [undefined, "fable", "opus-5-5"]);
+});

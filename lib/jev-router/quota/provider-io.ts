@@ -1,0 +1,96 @@
+import { execFile, spawn } from "node:child_process";
+import { accessSync, constants, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { delimiter, join } from "node:path";
+import type { Env } from "../config.ts";
+import type { QuotaFetchContext, QuotaFetchError, QuotaSnapshot, QuotaWindow } from "./types.ts";
+
+export interface ProviderIO {
+  fetchImpl?: typeof fetch;
+  execFileImpl?: typeof execFile;
+  spawnImpl?: typeof spawn;
+  env?: Env;
+  homedir?: () => string;
+}
+
+export const HOUR = 3_600_000;
+export const DAY = 24 * HOUR;
+export const providerHome = (options: ProviderIO) => options.homedir?.() ?? options.env?.HOME ?? homedir();
+
+// Provider wire data is decoded and normalized at the adapter boundary.
+export function readJson(path: string): any {
+  try {
+    return JSON.parse(readFileSync(path, "utf8"));
+  } catch {
+    return undefined;
+  }
+}
+
+export function timeMs(value: unknown): number | undefined {
+  const parsed = typeof value === "number" ? (value < 1e12 ? value * 1000 : value)
+    : typeof value === "string" && value.trim() ? (Number.isFinite(Number(value)) ? timeMs(Number(value)) : Date.parse(value)) : undefined;
+  return parsed !== undefined && Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+export function remainingAfterPercent(used: unknown): number | undefined {
+  return typeof used === "number" && Number.isFinite(used) ? Math.max(0, Math.min(1, 1 - used / 100)) : undefined;
+}
+
+export function quotaError(code: QuotaFetchError["code"], message: string): QuotaFetchError {
+  return { code, message };
+}
+
+export function reading(windows: QuotaWindow[], now: number): QuotaSnapshot | QuotaFetchError {
+  return windows.length ? { fetchedAt: now, windows } : quotaError("invalid_response", "No valid quota windows were reported.");
+}
+
+export function providerSignal(timeoutMs: number, context?: QuotaFetchContext): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return context?.signal ? AbortSignal.any([timeout, context.signal]) : timeout;
+}
+
+export function runFile(
+  options: ProviderIO, file: string, args: readonly string[], timeout: number, signal?: AbortSignal,
+): Promise<string> {
+  const run = options.execFileImpl ?? execFile;
+  return new Promise((resolve, reject) => {
+    run(file, [...args], { env: options.env, timeout, signal, maxBuffer: 1_048_576, encoding: "utf8" }, (error, stdout) => {
+      if (error) reject(error);
+      else resolve(stdout);
+    });
+  });
+}
+
+export function findBin(command: string, explicit: string | undefined, env: Env, fallback: readonly string[] = []): string | undefined {
+  if (explicit) return explicit;
+  const paths = (env.PATH ?? "").split(delimiter).filter(Boolean).map((dir) => join(dir, command));
+  return [...paths, ...fallback].find((path) => {
+    try {
+      accessSync(path, constants.X_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+}
+
+export async function getJson(
+  options: ProviderIO, url: string, headers: Record<string, string>, signal: AbortSignal,
+  parse: (value: any) => QuotaSnapshot | QuotaFetchError,
+): Promise<QuotaSnapshot | QuotaFetchError> {
+  let response: Response;
+  try {
+    response = await (options.fetchImpl ?? fetch)(url, { method: "GET", headers, signal, redirect: "error" });
+  } catch {
+    return signal.aborted ? quotaError("timeout", "Quota request timed out.") : quotaError("network_error", "Quota request failed.");
+  }
+  if (!response.ok) {
+    void response.body?.cancel().catch(() => {});
+    return quotaError("http_error", `Quota endpoint returned HTTP ${response.status}.`);
+  }
+  try {
+    return parse(await response.json());
+  } catch {
+    return signal.aborted ? quotaError("timeout", "Quota response timed out.") : quotaError("invalid_response", "Quota response could not be parsed.");
+  }
+}

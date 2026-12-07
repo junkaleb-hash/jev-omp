@@ -1,0 +1,356 @@
+import { createHash } from "node:crypto";
+import { delay, readState, tryFileLock, writeState } from "../file-state.ts";
+import type { FileLock } from "../file-state.ts";
+import { quotaError } from "./provider-io.ts";
+import { copyQuotaSnapshot, isQuotaSnapshot } from "./types.ts";
+import type { QuotaCacheEntry, QuotaCacheFile, QuotaFetchError, QuotaFetchResult, QuotaSnapshot, QuotaSourceAdapter } from "./types.ts";
+
+export interface QuotaStoreOptions {
+  adapters?: readonly QuotaSourceAdapter[];
+  cachePath?: string;
+  cacheTtlMs?: number | Readonly<Record<string, number>>;
+  maxAgeMs?: number | Readonly<Record<string, number>>;
+  errorBackoffMs?: number;
+  timeoutMs?: number;
+  lockWaitMs?: number;
+  now?: () => number;
+}
+
+const empty = (): Record<string, QuotaCacheEntry> => Object.create(null);
+const errorMessages: Record<QuotaFetchError["code"], string> = {
+  unavailable: "Quota source is unavailable.",
+  timeout: "Quota source timed out.",
+  invalid_response: "Quota source did not report valid windows.",
+  http_error: "Quota endpoint returned an HTTP error.",
+  network_error: "Quota request failed.",
+};
+
+function sanitizedError(value: unknown): QuotaFetchError {
+  const code = (value as Partial<QuotaFetchError> | undefined)?.code;
+  return code && Object.hasOwn(errorMessages, code) ? quotaError(code, errorMessages[code])
+    : quotaError("invalid_response", errorMessages.invalid_response);
+}
+
+function readCache(path: string): Record<string, QuotaCacheEntry> {
+  const result = empty();
+  const file = readState(path) as Partial<QuotaCacheFile> | undefined;
+  if (file?.version !== 1 || !file.byPool || typeof file.byPool !== "object") return result;
+  for (const [provider, entry] of Object.entries(file.byPool)) {
+    if (!entry || typeof entry !== "object") continue;
+    result[provider] = {
+      snapshot: isQuotaSnapshot(entry.snapshot) ? copyQuotaSnapshot(entry.snapshot) : undefined,
+      adapterId: typeof entry.adapterId === "string" ? entry.adapterId : undefined,
+      lastErrorAt: Number.isFinite(entry.lastErrorAt) ? entry.lastErrorAt : undefined,
+      lastError: entry.lastError ? sanitizedError(entry.lastError) : undefined,
+    };
+  }
+  return result;
+}
+
+function interval(value: number | Readonly<Record<string, number>> | undefined, provider: string, fallback: number): number {
+  return typeof value === "number" ? value : (value && Object.hasOwn(value, provider) ? value[provider] : fallback);
+}
+
+function providerLockPath(cachePath: string, provider: string): string {
+  const hash = createHash("sha256").update(provider).digest("hex").slice(0, 12);
+  return `${cachePath}.p-${hash}`;
+}
+
+function mergeSnapshots(existing: QuotaSnapshot | undefined, incoming: QuotaSnapshot, now: number): QuotaSnapshot {
+  const next = copyQuotaSnapshot(incoming);
+  if (!existing) return next;
+  const byId = new Map(existing.windows.map((window) => [window.id, { ...window }]));
+  for (const window of next.windows) byId.set(window.id, { ...window });
+  const retryCandidates = [existing.retryAfterAt, next.retryAfterAt].filter((value): value is number => typeof value === "number" && value > now);
+  return {
+    fetchedAt: Math.max(existing.fetchedAt, next.fetchedAt),
+    windows: [...byId.values()],
+    retryAfterAt: retryCandidates.length ? Math.max(...retryCandidates) : undefined,
+  };
+}
+
+function fetchWithin(adapter: QuotaSourceAdapter, providers: readonly string[], now: number, timeoutMs: number): Promise<QuotaFetchResult> {
+  const signal = AbortSignal.timeout(timeoutMs);
+  return new Promise((resolve) => {
+    const finish = (code: "timeout" | "unavailable") => resolve(Object.fromEntries(providers.map((provider) => [provider, quotaError(code, errorMessages[code])])));
+    const timeout = () => finish("timeout");
+    const timer = setTimeout(timeout, timeoutMs);
+    Promise.resolve().then(() => adapter.fetch({ providers, now, signal }))
+      .then(resolve, () => finish("unavailable"))
+      .finally(() => clearTimeout(timer));
+  });
+}
+
+async function acquireLock(lockTarget: string, waitMs: number): Promise<FileLock | undefined> {
+  const waitUntil = performance.now() + waitMs;
+  let lock: FileLock | undefined;
+  do {
+    lock = tryFileLock(lockTarget);
+    if (!lock) await delay(25);
+  } while (!lock && performance.now() < waitUntil);
+  return lock;
+}
+
+export class QuotaStore {
+  private readonly options: QuotaStoreOptions;
+  private readonly registry = new Map<string, QuotaSourceAdapter>();
+  private readonly replacements = new Map<string, string>();
+  private readonly replacementIds = new Set<string>();
+  private readonly invalidate = new Set<string>();
+  private readonly inFlight = new Map<string, { job: Promise<void>; revision: number; forced: boolean }>();
+  private data = empty();
+  private revision = 0;
+
+  constructor(options: QuotaStoreOptions = {}) {
+    this.options = options;
+    for (const adapter of options.adapters ?? []) this.register(adapter);
+  }
+
+  register(adapter: QuotaSourceAdapter): this {
+    if (this.registry.has(adapter.id)) throw new Error("Quota adapter ID is already registered. Use replace().");
+    this.registry.set(adapter.id, adapter);
+    this.revision++;
+    return this;
+  }
+
+  replace(providerOrAdapterId: string, adapter: QuotaSourceAdapter): this {
+    const original = this.registry.get(providerOrAdapterId);
+    const existing = this.registry.get(adapter.id);
+    if (existing && existing !== original && existing !== adapter && this.replacements.get(providerOrAdapterId) !== adapter.id) {
+      throw new Error("Replacement quota adapter ID is already registered.");
+    }
+    if (original) {
+      const slots = [...this.registry.entries()];
+      this.registry.clear();
+      for (const [id, entry] of slots) {
+        if (id === providerOrAdapterId) this.registry.set(adapter.id, adapter);
+        else if (id !== adapter.id) this.registry.set(id, entry);
+      }
+      for (const [provider, id] of this.replacements) {
+        if (id === providerOrAdapterId) {
+          if (adapter.providers.includes(provider)) this.replacements.set(provider, adapter.id);
+          else this.replacements.delete(provider);
+        }
+      }
+      if (this.replacementIds.delete(providerOrAdapterId)) this.replacementIds.add(adapter.id);
+      for (const provider of original.providers) this.invalidate.add(provider);
+    } else {
+      if (!adapter.providers.includes(providerOrAdapterId)) throw new Error("Replacement does not cover the provider.");
+      const previousId = this.replacements.get(providerOrAdapterId);
+      this.replacements.set(providerOrAdapterId, adapter.id);
+      if (!this.registry.has(adapter.id)) this.replacementIds.add(adapter.id);
+      this.registry.set(adapter.id, adapter);
+      if (previousId && previousId !== adapter.id && this.replacementIds.has(previousId)
+        && ![...this.replacements.values()].includes(previousId)) {
+        this.registry.delete(previousId);
+        this.replacementIds.delete(previousId);
+      }
+    }
+    for (const provider of adapter.providers) this.invalidate.add(provider);
+    this.revision++;
+    return this;
+  }
+
+  listAdapters(): QuotaSourceAdapter[] {
+    return [...this.registry.values()];
+  }
+
+  ingest(provider: string, snapshot: QuotaSnapshot, adapterId = "rate-limit-headers"): void {
+    if (!isQuotaSnapshot(snapshot)) return;
+    const now = (this.options.now ?? Date.now)();
+    this.load();
+    const existing = this.data[provider]?.snapshot;
+    const merged = mergeSnapshots(existing, snapshot, now);
+    this.data = Object.assign(empty(), this.data, { [provider]: { snapshot: merged, adapterId } });
+    if (this.options.cachePath) {
+      const lock = tryFileLock(this.options.cachePath);
+      if (lock) {
+        try {
+          const disk = readCache(this.options.cachePath);
+          const diskMerged = mergeSnapshots(disk[provider]?.snapshot, merged, now);
+          disk[provider] = { snapshot: diskMerged, adapterId };
+          if (lock.owns()) writeState(this.options.cachePath, { version: 1, byPool: disk } satisfies QuotaCacheFile);
+          this.data = disk;
+        } finally {
+          lock.release();
+        }
+      }
+    }
+  }
+
+  getEntries(providers?: readonly string[]): Record<string, QuotaCacheEntry> {
+    this.load();
+    return Object.fromEntries((providers ?? Object.keys(this.data)).flatMap((provider) =>
+      this.data[provider] ? [[provider, structuredClone(this.data[provider])]] : []));
+  }
+
+  getQuota(providers?: readonly string[]): Record<string, QuotaSnapshot> {
+    return Object.fromEntries(Object.entries(this.getEntries(providers)).flatMap(([provider, entry]) =>
+      entry.snapshot ? [[provider, entry.snapshot]] : []));
+  }
+
+  async refresh(providers?: readonly string[], options: { force?: boolean } = {}): Promise<Record<string, QuotaSnapshot>> {
+    const force = options.force === true;
+    const selected = [...new Set(providers ?? this.listAdapters().flatMap((adapter) => [...adapter.providers]))];
+    await this.syncHeaderAdapters(selected);
+    const relevant = selected.filter((provider) => this.adapterList(provider).length > 0);
+    const revision = this.revision;
+    if (force) {
+      const nonForced = new Set(relevant.flatMap((provider) => {
+        const entry = this.inFlight.get(provider);
+        return entry && entry.revision === revision && !entry.forced ? [entry.job] : [];
+      }));
+      if (nonForced.size) await Promise.all(nonForced);
+    }
+    const activeJob = (provider: string) => {
+      const entry = this.inFlight.get(provider);
+      if (!entry || entry.revision !== revision) return undefined;
+      if (force && !entry.forced) return undefined;
+      return entry.job;
+    };
+    const pending = new Set(relevant.flatMap((provider) => activeJob(provider) ?? []));
+    const next = relevant.filter((provider) => !activeJob(provider));
+    if (next.length) {
+      const job = this.update(next, force, revision).finally(() => {
+        for (const provider of next) if (this.inFlight.get(provider)?.job === job) this.inFlight.delete(provider);
+      });
+      for (const provider of next) this.inFlight.set(provider, { job, revision, forced: force });
+      pending.add(job);
+    }
+    await Promise.all(pending);
+    return this.getQuota(selected);
+  }
+
+  private async syncHeaderAdapters(selected: readonly string[]): Promise<void> {
+    const now = (this.options.now ?? Date.now)();
+    const headerAdapters = this.listAdapters().filter((adapter) => adapter.standard === "http-headers");
+    for (const adapter of headerAdapters) {
+      const covered = selected.filter((provider) => adapter.providers.includes(provider));
+      if (!covered.length) continue;
+      let readings: QuotaFetchResult;
+      try {
+        readings = await adapter.fetch({ providers: covered, now });
+      } catch {
+        continue;
+      }
+      for (const provider of covered) {
+        const value = readings?.[provider];
+        if (!isQuotaSnapshot(value)) continue;
+        const current = this.data[provider]?.snapshot;
+        const hasNewRetry = typeof value.retryAfterAt === "number" && value.retryAfterAt > (current?.retryAfterAt ?? now);
+        if (!current || value.fetchedAt > current.fetchedAt || hasNewRetry) {
+          this.ingest(provider, value, adapter.id);
+        }
+      }
+    }
+  }
+
+  private load(): void {
+    if (this.options.cachePath) this.data = readCache(this.options.cachePath);
+  }
+
+  private adapterList(provider: string): QuotaSourceAdapter[] {
+    const override = this.replacements.get(provider);
+    const adapters = this.listAdapters().filter((adapter) => adapter.providers.includes(provider));
+    return override ? adapters.filter((adapter) => adapter.id === override) : adapters;
+  }
+
+  private due(provider: string, force: boolean, now: number): boolean {
+    if (force || this.invalidate.has(provider)) return true;
+    const entry = this.data[provider];
+    if (entry?.lastErrorAt !== undefined && now - entry.lastErrorAt < (this.options.errorBackoffMs ?? 60_000)) return false;
+    if (entry?.lastErrorAt !== undefined) return true;
+    if (!entry?.snapshot) return true;
+    const age = now - entry.snapshot.fetchedAt;
+    return age >= interval(this.options.cacheTtlMs, provider, 120_000) || age > interval(this.options.maxAgeMs, provider, 900_000);
+  }
+
+  private async update(selected: readonly string[], force: boolean, revision: number): Promise<void> {
+    const { cachePath, timeoutMs = 40_000, lockWaitMs = 10_000, now = Date.now } = this.options;
+    const providerLocks: FileLock[] = [];
+    this.load();
+    const before = new Map(selected.map((provider) => [provider, this.data[provider]]));
+    if (!selected.some((provider) => this.due(provider, force, now()))) return;
+    try {
+      const lockedProviders: string[] = [];
+      if (cachePath) {
+        for (const provider of [...selected].sort()) {
+          const pLock = await acquireLock(providerLockPath(cachePath, provider), lockWaitMs);
+          if (pLock) {
+            providerLocks.push(pLock);
+            lockedProviders.push(provider);
+          }
+        }
+        if (!lockedProviders.length) return;
+        this.load();
+      } else {
+        lockedProviders.push(...selected);
+      }
+      const providers = lockedProviders.filter((provider) => {
+        const prior = before.get(provider);
+        const current = this.data[provider];
+        const refreshedByPeer = current?.snapshot?.fetchedAt !== prior?.snapshot?.fetchedAt
+          || current?.lastErrorAt !== prior?.lastErrorAt;
+        return (!refreshedByPeer || this.invalidate.has(provider) || force) && this.due(provider, force, now());
+      });
+      if (!providers.length || this.revision !== revision) return;
+      const priorities = new Map(providers.map((provider) => [provider, this.adapterList(provider)]));
+      const remaining = new Set(providers);
+      const changes = empty();
+      const deadline = performance.now() + timeoutMs;
+      for (let level = 0; remaining.size && performance.now() < deadline; level++) {
+        const byAdapter = new Map<QuotaSourceAdapter, string[]>();
+        for (const provider of remaining) {
+          const adapter = priorities.get(provider)?.[level];
+          if (adapter) {
+            const group = byAdapter.get(adapter) ?? [];
+            group.push(provider);
+            byAdapter.set(adapter, group);
+          }
+        }
+        if (!byAdapter.size) break;
+        await Promise.all([...byAdapter].map(async ([adapter, group]) => {
+          const readings = await fetchWithin(adapter, group, now(), Math.max(1, Math.floor(deadline - performance.now())));
+          for (const provider of group) {
+            const value = readings?.[provider];
+            if (isQuotaSnapshot(value)) {
+              const existing = this.invalidate.has(provider) ? undefined : this.data[provider]?.snapshot;
+              changes[provider] = { snapshot: existing && existing.fetchedAt > value.fetchedAt ? existing : copyQuotaSnapshot(value), adapterId: adapter.id };
+              remaining.delete(provider);
+            } else {
+              changes[provider] = { ...this.data[provider], lastError: sanitizedError(value), lastErrorAt: now() };
+            }
+          }
+        }));
+      }
+      if (this.revision !== revision) return;
+      for (const provider of providers) {
+        if (!changes[provider]) changes[provider] = { ...this.data[provider], lastError: quotaError("timeout", errorMessages.timeout), lastErrorAt: now() };
+      }
+      if (cachePath) {
+        const commitLock = await acquireLock(cachePath, Math.min(lockWaitMs, 3000));
+        if (!commitLock) return;
+        try {
+          const disk = readCache(cachePath);
+          for (const [provider, entry] of Object.entries(changes)) {
+            const existing = this.invalidate.has(provider) ? undefined : disk[provider]?.snapshot;
+            if (entry.snapshot && existing && existing.fetchedAt > entry.snapshot.fetchedAt) {
+              disk[provider] = { ...disk[provider], snapshot: existing };
+            } else {
+              disk[provider] = entry;
+            }
+          }
+          if (commitLock.owns()) writeState(cachePath, { version: 1, byPool: disk } satisfies QuotaCacheFile);
+          this.data = disk;
+        } finally {
+          commitLock.release();
+        }
+      } else {
+        this.data = Object.assign(empty(), this.data, changes);
+      }
+      for (const provider of providers) this.invalidate.delete(provider);
+    } finally {
+      for (const lock of providerLocks) lock.release();
+    }
+  }
+}
