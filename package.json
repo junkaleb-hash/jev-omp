@@ -3,10 +3,21 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "OMP extensions that call TypeSafe's Jev classifier: subagent model routing and write-time tool-output trimming.",
+  "description": "Standalone Jev routing module with pluggable quota adapters, plus optional OMP extensions.",
   "license": "MIT",
   "scripts": {
     "test": "bun test",
-    "link": "bin/link"
+    "link": "bin/link",
+    "test:node": "node --test lib/jev-router/*.node-test.mjs"
+  },
+  "exports": {
+    ".": "./lib/jev-router/index.ts",
+    "./router": "./lib/jev-router/router.ts",
+    "./quota": "./lib/jev-router/quota/index.ts",
+    "./client": "./lib/jev-router/client.ts",
+    "./cli": "./lib/jev-router/cli.ts"
+  },
+  "bin": {
+    "jev-route": "./bin/jev-route.mjs"
   }
 }
