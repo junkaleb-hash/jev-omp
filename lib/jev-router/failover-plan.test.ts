@@ -90,13 +90,34 @@ test("cloud hop two stably prefers new vendors and keeps remaining tried vendors
 
 test("known custom seat keys use their policy vendor", () => {
   const customPolicy = parseTierPolicy({
-    mainTier: { primary: [{ key: "custom:identifier", agent: "pi", model: "base", vendor: "anthropic" }] },
+    mainTier: { primary: [
+      { key: "custom:identifier", agent: "pi", model: "base", vendor: "anthropic" },
+      { key: sol, agent: "codex", model: "gpt-6.2-sol" },
+    ] },
     lightTier: [{ key: "formerly-light", agent: "pi", model: "base", vendor: "google" }],
   }, DEFAULT_CATALOG);
   assert.deepEqual(planFailoverHop({ ...refusal, policy: customPolicy, tried: ["custom:identifier", "formerly-light"] }), {
     action: "failover_cloud", hop: 2,
     route: { excludeSeat: ["custom:identifier", "formerly-light"], excludeVendor: ["anthropic", "google"], failover: true },
-    chain: [],
+    chain: [sol],
+  });
+});
+
+for (const verdict of ["transport_or_empty", "policy_refusal"] as const) {
+  test(`${verdict} stops when no cloud seat remains at either cloud hop`, () => {
+    assert.deepEqual(planFailoverHop({ verdict, policy, tried: [sol], unavailable: [neon, opus] }), {
+      action: "stop", hop: 1, reason: "no_cloud_seat",
+    });
+    assert.deepEqual(planFailoverHop({ verdict, policy, tried: [sol, neon], unavailable: [opus] }), {
+      action: "stop", hop: 2, reason: "no_cloud_seat",
+    });
+  });
+}
+
+test("a cloud hop with one available seat still offers that seat", () => {
+  assert.deepEqual(planFailoverHop({ ...refusal, tried: [sol], unavailable: [neon] }), {
+    action: "failover_cloud", hop: 1, route: { excludeSeat: [sol, neon], excludeVendor: [], failover: true },
+    chain: [opus],
   });
 });
 

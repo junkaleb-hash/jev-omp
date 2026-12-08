@@ -15,7 +15,7 @@ export type FailoverPlan =
   | { action: "accept" | "pass_through"; hop: 0 }
   | { action: "failover_cloud"; hop: 1 | 2; route: { excludeSeat: string[]; excludeVendor: string[]; failover: true }; chain: string[] }
   | { action: "failover_uncensored"; hop: 3; seat: NormalizedSeat; chain: string[] }
-  | { action: "stop"; hop: number; reason: "transport_exhausted" | "refusal_exhausted" | "no_uncensored_seat" };
+  | { action: "stop"; hop: number; reason: "transport_exhausted" | "refusal_exhausted" | "no_cloud_seat" | "no_uncensored_seat" };
 
 function triedVendor(seat: SeatSpec | string, key: string, vendors: ReadonlyMap<string, string>): string | undefined {
   const vendor = vendors.get(key);
@@ -61,5 +61,6 @@ export function planFailoverHop({ verdict, tried, policy, pureBackend, unavailab
     ...remaining.filter(({ vendor }) => !excludeVendor.has(vendor)),
     ...remaining.filter(({ vendor }) => excludeVendor.has(vendor)),
   ].map(({ key }) => key);
+  if (!chain.length) return { action: "stop", hop, reason: "no_cloud_seat" };
   return { action: "failover_cloud", hop, route: { excludeSeat: [...excluded], excludeVendor: [...excludeVendor], failover: true }, chain: [...new Set(chain)] };
 }
