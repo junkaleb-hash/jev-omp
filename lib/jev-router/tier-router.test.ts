@@ -79,6 +79,23 @@ test("mixed main-tier work rotates primary seats without pulling in Sol", async 
   }
 });
 
+for (const role of ["review", "arena-judge"]) {
+  test(`${role} without exclusions rotates across Opus and Neon`, async () => {
+    const router = mockRouter("substantial", choice("review"));
+    for (const expected of [opus, neon, opus, neon]) {
+      const decision = await router.route({ ...request, role });
+      assert.equal(decision.seat.key, expected);
+      assert.equal(decision.rule, "quota");
+    }
+  });
+}
+
+test("hard routes through the main tier with xhigh effort", async () => {
+  const decision = await mockRouter("hard").route(request);
+  assert.equal(decision.tierUsed, "main");
+  assert.equal(decision.effort, "xhigh");
+});
+
 test("review excludes both Anthropic seats and rotates Sol with Neon", async () => {
   const router = mockRouter("scoped");
   for (const expected of [sol, neon, sol, neon]) {
@@ -86,6 +103,16 @@ test("review excludes both Anthropic seats and rotates Sol with Neon", async () 
     assert.equal(decision.seat.key, expected);
     assert.equal(decision.rule, "quota");
     assert.deepEqual(decision.steps.find(({ name }) => name === "avoid-wave-authors")?.removed, [sonnet, opus]);
+  }
+});
+
+test("arena-judge excluding Google rotates Sol with Opus", async () => {
+  const router = mockRouter("substantial", choice("review"));
+  for (const expected of [sol, opus, sol, opus]) {
+    const decision = await router.route({ ...request, role: "arena-judge", excludeVendor: "google" });
+    assert.equal(decision.seat.key, expected);
+    assert.equal(decision.rule, "quota");
+    assert.deepEqual(decision.steps.find(({ name }) => name === "exclude-vendor")?.removed, [hydrogen, neon]);
   }
 });
 

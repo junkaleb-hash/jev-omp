@@ -7,11 +7,8 @@ export function tierHealth(
 ) {
   const quota = summarizeStanding(seat.quotaPool, seat.model, snapshot, quotaPolicy, now);
   const remaining = quota.stale || quota.tier === "unknown" ? 1 : Math.min(...quota.windows.map((window) => window.remaining));
-  return {
-    quota,
-    remaining,
-    hardUnavailable: (snapshot?.retryAfterAt ?? -Infinity) > now || remaining <= 0.05,
-    tight: !quota.stale && (quota.tier === "held" || quota.tier === "tight"
-      || quota.windows.some((window) => window.remaining <= reservationFloor)),
-  };
+  const hardUnavailable = (snapshot?.retryAfterAt ?? -Infinity) > now || remaining <= 0.05;
+  const tight = hardUnavailable || (!quota.stale && (quota.tier === "held" || quota.tier === "tight"
+    || quota.windows.some((window) => window.remaining <= reservationFloor)));
+  return { quota, remaining, hardUnavailable, tight };
 }

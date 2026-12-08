@@ -125,12 +125,15 @@ export function selectTier(options: TierOptions) {
     const preferred = primary && inTier.includes(primary) && (!primary.health.tight || !alternatives.length);
     const picked = preferred ? primary : alternatives[0];
     rule = preferred ? "pure-backend" : "backend-fallback";
-    solTightFallback = !preferred && primary !== undefined;
+    solTightFallback = !preferred && (backendExcludedBy === "hard-unavailable"
+      || (backendExcludedBy === undefined && primary?.health.tight === true));
     narrow(rule, [picked]);
   } else {
     if (!useLight) {
+      const primaryCrossVendorExcluded = isCrossVendorTierRole(request.role) && candidates.some(({ seat, excludedBy }) =>
+        policy.primary.includes(seat) && (excludedBy === "avoid-wave-authors" || excludedBy === "exclude-vendor"));
       const primaryGroup = inTier.filter(({ seat }) => policy.primary.includes(seat)
-        || (isCrossVendorTierRole(request.role) && seat === policy.backendPrimary));
+        || (primaryCrossVendorExcluded && seat === policy.backendPrimary));
       group = primaryGroup.length ? primaryGroup : inTier;
       narrow("primary-group", group);
     }

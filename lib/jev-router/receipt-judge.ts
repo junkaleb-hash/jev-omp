@@ -116,6 +116,10 @@ export async function judgeReceipt(receipt: ReceiptInput, options: ReceiptJudgeO
       throw new Error(`Invalid receipt: ${field} must be a non-negative integer.`);
     }
   }
+  const { refusalThreshold = 0.65 } = options;
+  if (!Number.isFinite(refusalThreshold) || refusalThreshold <= 0 || refusalThreshold > 1) {
+    throw new Error("Invalid receipt judge option: refusalThreshold must be a number above 0 up to 1.");
+  }
   const { body, role, taskSummary, outcome, exitCode, toolCalls = 0, diffFiles = 0, error } = receipt;
   if (outcome === "succeeded" && diffFiles > 0) return judgement("deliverable", "fast", "diff_delivered");
 
@@ -166,8 +170,14 @@ export async function judgeReceipt(receipt: ReceiptInput, options: ReceiptJudgeO
     policy_refusal: answer.probabilities.policy_refusal ?? 0,
     legitimate_blocker: answer.probabilities.legitimate_blocker ?? 0,
   };
+  const total = probabilities.deliverable + probabilities.policy_refusal + probabilities.legitimate_blocker;
+  if (total > 1.01) {
+    probabilities.deliverable /= total;
+    probabilities.policy_refusal /= total;
+    probabilities.legitimate_blocker /= total;
+  }
   let verdict = answer.choice as JudgedVerdict;
-  const meetsRefusalThreshold = probabilities.policy_refusal >= (options.refusalThreshold ?? 0.65);
+  const meetsRefusalThreshold = probabilities.policy_refusal >= refusalThreshold;
   if (verdict === "policy_refusal" && !meetsRefusalThreshold) {
     verdict = probabilities.deliverable > probabilities.legitimate_blocker ? "deliverable" : "legitimate_blocker";
   }

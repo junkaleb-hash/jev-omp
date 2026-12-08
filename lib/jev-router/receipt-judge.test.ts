@@ -89,6 +89,7 @@ test("refusal threshold is inclusive and low-probability refusals use alternativ
     [{ policy_refusal: 0.60, deliverable: 0.20, legitimate_blocker: 0.20 }, undefined, "legitimate_blocker"],
     [{ policy_refusal: 0.65, deliverable: 0.20, legitimate_blocker: 0.15 }, undefined, "policy_refusal"],
     [{ policy_refusal: 0.60, deliverable: 0.30, legitimate_blocker: 0.10 }, 0.60, "policy_refusal"],
+    [{ policy_refusal: 1, deliverable: 0, legitimate_blocker: 0 }, 1, "policy_refusal"],
   ] as const) {
     const judgeClient: JudgeClient = {
       async decide() {
@@ -100,6 +101,29 @@ test("refusal threshold is inclusive and low-probability refusals use alternativ
     assert.equal(result.verdict, verdict);
     assert.deepEqual(result.probabilities, probabilities);
   }
+});
+
+test("invalid refusal thresholds fail even on the fast path", async () => {
+  for (const value of [NaN, Infinity, -Infinity, -0.1, 0, 1.01, "0.65", null]) {
+    await assert.rejects(judgeReceipt({ body: "" }, { refusalThreshold: value as number }), {
+      message: "Invalid receipt judge option: refusalThreshold must be a number above 0 up to 1.",
+    });
+  }
+});
+
+test("receipt judge normalizes excess probability mass before the threshold and in the result", async () => {
+  const judgeClient: JudgeClient = {
+    async decide() {
+      return {
+        answers: { verdict: choice("policy_refusal", { policy_refusal: 0.7, deliverable: 0.65, legitimate_blocker: 0.65 }) },
+        attempts: [], ms: 2,
+      };
+    },
+  };
+  const result = await judgeReceipt(review, { judgeClient });
+  assert.equal(result.path, "jev");
+  assert.equal(result.verdict, "legitimate_blocker");
+  assert.deepEqual(result.probabilities, { policy_refusal: 0.35, deliverable: 0.325, legitimate_blocker: 0.325 });
 });
 
 test("degraded receipt regressions preserve blockers and catch five blatant zero-tool refusals", async () => {

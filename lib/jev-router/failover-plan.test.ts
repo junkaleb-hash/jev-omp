@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { DEFAULT_CATALOG } from "./catalog.ts";
 import { planFailoverHop } from "./failover-plan.ts";
+import { createJevRouter } from "./router.ts";
+import { choice } from "./test-fixtures.ts";
 import { DEFAULT_TIER_POLICY, parseTierPolicy } from "./tier-policy.ts";
 
 const policy = parseTierPolicy(DEFAULT_TIER_POLICY, DEFAULT_CATALOG);
@@ -50,16 +52,38 @@ test("non-backend refusal from Neon offers Opus and Sol in order", () => {
   });
 });
 
+for (const [label, role, kind, plan] of [
+  ["review hop one", "review", "review", planFailoverHop({ ...refusal, tried: [neon] })],
+  ["unavailable Neon", "feature", "backend", planFailoverHop({
+    ...refusal, tried: [sol], pureBackend: true, unavailable: [neon],
+  })],
+] as const) {
+  test(`routing the cloud plan for ${label} picks the first remaining seat`, async () => {
+    assert.equal(plan.action, "failover_cloud");
+    assert.equal(plan.chain[0], opus);
+    const router = createJevRouter({
+      judges: [], quotaAdapters: [],
+      judgeClient: { async decide() {
+        return { answers: { kind: choice(kind), difficulty: choice("substantial") }, ms: 1, attempts: [] };
+      } },
+    });
+    const decision = await router.route({
+      brief: "Continue the task", role, tierPolicy: DEFAULT_TIER_POLICY, quotaSnapshots: {}, ...plan.route,
+    });
+    assert.equal(decision.seat.key, opus);
+  });
+}
+
 test("cloud hop two stably prefers new vendors and keeps remaining tried vendors in the chain", () => {
   const alternateOpenAI = { key: "openai-backup", agent: "codex", model: "gpt-6.2-astra" };
   const customPolicy = parseTierPolicy({
     mainTier: { primary: [alternateOpenAI, ...DEFAULT_TIER_POLICY.mainTier.primary] },
   }, DEFAULT_CATALOG);
   assert.deepEqual(planFailoverHop({
-    ...refusal, policy: customPolicy, tried: ["codex:gpt-6.2-sol", { agent: "pi", model: "openai/gpt-6.2-sol" }], unavailable: [neon],
+    ...refusal, policy: customPolicy, tried: [sol, { agent: "pi", model: "openai/gpt-6.2-sol" }], unavailable: [sol, neon, neon],
   }), {
     action: "failover_cloud", hop: 2,
-    route: { excludeSeat: [sol, "pi:openai/gpt-6.2-sol"], excludeVendor: ["openai"], failover: true },
+    route: { excludeSeat: [sol, "pi:openai/gpt-6.2-sol", neon], excludeVendor: ["openai"], failover: true },
     chain: [opus, "openai-backup"],
   });
 });

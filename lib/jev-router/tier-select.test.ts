@@ -61,6 +61,22 @@ test("Sol falls back for tight pace, a future cooldown, or a remaining share at 
     const decision = await route({ quotaSnapshots: { "openai-codex": snapshot } });
     assert.deepEqual([decision.seat.key, decision.rule, decision.solTightFallback], [neon, "backend-fallback", true]);
     assert.equal(decision.candidates.find(({ seat }) => seat.key === sol)?.excludedBy, excludedBy);
+    assert.match(decision.reason!, excludedBy === "hard-unavailable" ? /Sol 额度不可用/ : /Sol 额度紧张/);
+  }
+});
+
+test("excluding a healthy Sol triggers a fallback without reporting quota pressure", async () => {
+  for (const [input, excludedBy] of [
+    [{ excludeSeat: sol }, "exclude-seat"],
+    [{ excludeVendor: "openai" }, "exclude-vendor"],
+    [{ role: "review", waveAuthors: [sol] }, "avoid-wave-authors"],
+  ] as const) {
+    const decision = await route({ quotaSnapshots: { "openai-codex": quota(1) }, ...input });
+    assert.equal(decision.seat.key, neon);
+    assert.equal(decision.rule, "backend-fallback");
+    assert.equal(decision.solTightFallback, false, excludedBy);
+    assert.equal(decision.candidates.find(({ seat }) => seat.key === sol)?.excludedBy, excludedBy);
+    assert.match(decision.reason!, /Sol 未通过筛选/);
   }
 });
 
@@ -72,8 +88,20 @@ test("stale windows are unknown while a future cooldown still applies", async ()
   assert.equal((await route({ quotaSnapshots: { "openai-codex": refilled } })).seat.key, sol);
 });
 
+test("when all seats are cooling down a stale snapshot does not make its seat healthy", async () => {
+  const cooling = { retryAfterAt: now + 100 };
+  const decision = await route({ quotaSnapshots: {
+    anthropic: quota(0.01, { ...cooling, fetchedAt: 0 }),
+    "antigravity-cli": quota(0.90, cooling),
+    "openai-codex": quota(0.90, cooling),
+  } }, frontend);
+  assert.equal(decision.steps.find(({ name }) => name === "hard-unavailable")?.status, "skipped");
+  assert.equal(decision.rule, "highest-remaining");
+});
+
 test("bugfix combines backend and debug only below the frontend ceiling", async () => {
-  const decision = await route({ role: "bugfix" }, choice("backend", { backend: 0.55, debug: 0.35, frontend: 0.05 }));
+  const decision = await route({ role: "bugfix" }, choice("debug", { backend: 0.35, debug: 0.45, frontend: 0.10 }));
+  assert.equal(decision.kind, "debug");
   assert.equal(decision.pureBackend, true);
   assert.equal(decision.seat.key, sol);
   for (const frontend of [0.15, 0.2]) {
@@ -81,6 +109,14 @@ test("bugfix combines backend and debug only below the frontend ceiling", async 
     assert.equal(mixed.pureBackend, false);
     assert.notEqual(mixed.seat.key, sol);
   }
+});
+
+test("a backend feature at the frontend ceiling uses the main balance group", async () => {
+  const decision = await route({}, choice("backend", { backend: 0.85, frontend: 0.15 }));
+  assert.equal(decision.kind, "backend");
+  assert.equal(decision.pureBackend, false);
+  assert.equal(decision.rule, "quota");
+  assert.notEqual(decision.seat.key, sol);
 });
 
 test("the primary group favors healthy quota, then highest remaining with stable ties", async () => {
@@ -103,6 +139,12 @@ test("main-tier skips a filter that clears main seats even if light seats surviv
   assert.equal(decision.seat.key, opus);
 });
 
+test("main-tier skips vendor exclusion if it would clear all main seats", async () => {
+  const decision = await route({ role: "arena-judge", excludeVendor: ["anthropic", "google", "openai"] }, frontend);
+  assert.equal(decision.steps.find(({ name }) => name === "exclude-vendor")?.status, "skipped");
+  assert.equal(decision.seat.key, opus);
+});
+
 test("light selection requires a strict survivor and records step zero before tier choice", async () => {
   for (const input of [
     { excludeSeat: [sonnet, hydrogen] },
@@ -114,6 +156,22 @@ test("light selection requires a strict survivor and records step zero before ti
       ["exclude-seat", "exclude-vendor", "avoid-wave-authors", "hard-unavailable", "tier"]);
     assert.deepEqual(decision.candidates.map(({ seat }) => seat.key), [sonnet, hydrogen, sol, opus, neon]);
     assert.deepEqual(decision.candidates.filter(({ eligible }) => eligible).map(({ seat }) => seat.key), [decision.seat.key]);
+  }
+});
+
+test("light tier respects the reservation floor and chooses higher remaining when both seats are tight", async () => {
+  for (const [sonnetRemaining, hydrogenRemaining, seat, rule] of [
+    [0.15, 1, hydrogen, "quota-tier"],
+    [0.13, 0.15, hydrogen, "highest-remaining"],
+    [0.15, 0.13, sonnet, "highest-remaining"],
+  ] as const) {
+    const decision = await route({ quotaSnapshots: {
+      anthropic: quota(sonnetRemaining),
+      "antigravity-cli": quota(hydrogenRemaining),
+    } }, frontend, "scoped");
+    assert.equal(decision.tierUsed, "light");
+    assert.equal(decision.seat.key, seat);
+    assert.equal(decision.rule, rule);
   }
 });
 

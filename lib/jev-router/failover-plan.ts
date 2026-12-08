@@ -61,5 +61,5 @@ export function planFailoverHop({ verdict, tried, policy, pureBackend, unavailab
     ...remaining.filter(({ vendor }) => !excludeVendor.has(vendor)),
     ...remaining.filter(({ vendor }) => excludeVendor.has(vendor)),
   ].map(({ key }) => key);
-  return { action: "failover_cloud", hop, route: { excludeSeat, excludeVendor: [...excludeVendor], failover: true }, chain: [...new Set(chain)] };
+  return { action: "failover_cloud", hop, route: { excludeSeat: [...excluded], excludeVendor: [...excludeVendor], failover: true }, chain: [...new Set(chain)] };
 }

@@ -27,7 +27,7 @@ test("stdin envelope returns JSON with the receipt judgement and planner output"
   assert.equal(result.judgement.verdict, "transport_or_empty");
   assert.deepEqual(result.nextHop, {
     action: "failover_cloud", hop: 1,
-    route: { excludeSeat: [sol], excludeVendor: [], failover: true }, chain: ["claude:claude-opus-5-5"],
+    route: { excludeSeat: [sol, neon], excludeVendor: [], failover: true }, chain: ["claude:claude-opus-5-5"],
   });
   assert.ok(!output[0].includes(privateBody));
 });
