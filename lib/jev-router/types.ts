@@ -96,32 +96,33 @@ export interface RankingPolicy {
 
 export type JevMode = "on" | "off" | "shadow";
 
-// Two-tier routing. A tier policy is the caller-facing block a Profile writes once; roles listed in
-// `tierRoles` inherit it instead of carrying their own seats.
 export type TierName = "light" | "main" | "uncensored-fallback" | "fixed";
 
 export interface TierPolicy {
   mainTier: {
-    // Seats balanced for all work that is not pure backend (Neon and Opus 5.5 by default).
+    /** Seats in the main tier's default quota-balancing group. */
     primary: readonly SeatSpec[];
-    // First choice for pure backend work while its quota stays above the reservation floor (Sol by default).
+    /** Preferred main-tier seat for pure backend work. Tight quota defers to an eligible replacement. */
     backendPrimary?: SeatSpec;
-    // First replacement when backendPrimary is tight, unavailable, or excluded (Neon by default).
+    /** Tried before the primary list when the preferred pure backend seat is bypassed. */
     backendFallback?: SeatSpec;
   };
-  // Seats for trivial and scoped work by roles allowed to step down (Sonnet 5.5 and Hydrogen by default).
+  /** Seats available to eligible roles for trivial or scoped work. */
   lightTier?: readonly SeatSpec[];
-  // Local uncensored seats for the third refusal hop, tried in order.
+  /** Seats considered in order on the third retry after a refusal. */
   uncensoredFallback?: readonly SeatSpec[];
-  // Remaining share at or below which a pool counts as tight. Default 0.15.
+  /** A fresh quota window at or below this remaining share makes the pool tight. Defaults to 0.15. */
   reservationFloor?: number;
-  // Minimum backend probability (or backend plus debug for bugfix) for pure backend work. Default 0.80.
+  /**
+   * Minimum share for pure backend routing. Defaults to 0.80.
+   * Requires backend as the accepted kind, except that bugfixes may use the combined backend and debug share.
+   * A frontend share of 0.15 or more disqualifies either path.
+   */
   pureBackendThreshold?: number;
   // Roles that inherit the tier logic. Default DEFAULT_TIER_ROLES.
   tierRoles?: readonly string[];
 }
 
-// Parsed form of TierPolicy: seats normalized against the catalog, defaults applied, shared seats deduplicated.
 export interface ResolvedTierPolicy {
   primary: readonly NormalizedSeat[];
   backendPrimary: NormalizedSeat | null;
@@ -144,10 +145,10 @@ export interface TierAudit {
 
 export interface RouteRequest {
   brief: string;
-  // Required unless tierPolicy is set and role is one of its tier roles.
+  /** At least one seat is required unless the role is listed in the supplied tier policy. */
   seats?: readonly SeatSpec[];
   role?: string;
-  // Present only when the Profile enables tiered routing. Omitting it keeps the classic seat ranking.
+  /** Enables tiered routing for the roles listed in the policy. Other requests use the caller's seats. */
   tierPolicy?: TierPolicy;
   jevMode?: JevMode;
   excludeSeat?: string | readonly string[];

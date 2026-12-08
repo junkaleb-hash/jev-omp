@@ -4,14 +4,11 @@ import type { Catalog, NormalizedSeat, ResolvedTierPolicy, SeatSpec, TierPolicy 
 export const DEFAULT_RESERVATION_FLOOR = 0.15;
 export const DEFAULT_PURE_BACKEND_THRESHOLD = 0.8;
 
-// Roles that may step down to the light tier for trivial and scoped work.
 export const LIGHT_TIER_ROLES: readonly string[] = [
   "main", "feature", "bugfix", "readonly", "research-1", "research-2", "research-3", "research-4", "swarm",
 ];
-// Roles that inherit the tier logic but always stay on the main tier.
 export const MAIN_TIER_ROLES: readonly string[] = ["review", "perf", "hillclimb", "judgment", "arena-judge"];
 export const DEFAULT_TIER_ROLES: readonly string[] = [...LIGHT_TIER_ROLES, ...MAIN_TIER_ROLES];
-// Cross-vendor roles: backendPrimary joins the main balance as a third vendor after author exclusion.
 export const CROSS_VENDOR_TIER_ROLES: readonly string[] = ["review", "arena-judge"];
 
 const efforts = ["low", "medium", "high", "xhigh"];
@@ -53,8 +50,7 @@ function share(value: unknown, field: string, fallback: number, allowZero: boole
   return value;
 }
 
-// Parses a caller-supplied tier policy once at the boundary. Seats that appear in several places
-// (backendFallback is usually also a primary seat) must be identical, so each key names one seat.
+/** A seat key may appear in multiple fields if its normalized definitions match. */
 export function parseTierPolicy(value: unknown, catalog: Catalog): ResolvedTierPolicy {
   if (!isObject(value) || !isObject(value.mainTier)) throw invalid("mainTier is required");
   const registry = new Map<string, NormalizedSeat>();
@@ -92,7 +88,7 @@ export function parseTierPolicy(value: unknown, catalog: Catalog): ResolvedTierP
   };
 }
 
-// Main-tier seats in their static order: backendPrimary, then primary, with backendFallback folded in.
+/** Returns one seat per key in policy order: backend primary, primary seats, then backend fallback. */
 export function mainTierSeats(policy: ResolvedTierPolicy): NormalizedSeat[] {
   const seats = [policy.backendPrimary, ...policy.primary, policy.backendFallback].filter((item): item is NormalizedSeat => item !== null);
   return [...new Map(seats.map((item) => [item.key, item])).values()];
