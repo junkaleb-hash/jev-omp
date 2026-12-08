@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "stack": "node-ts",
+  "docAllowlist": ["README.md", "README.ja.md", "README.zh-CN.md", "THIRD_PARTY_NOTICES.md", "AGENTS.md"],
+  "maxAgentsLines": 30,
+  "checks": [
+    {
+      "id": "bun-test",
+      "label": "Bun tests",
+      "command": ["bun", "test"],
+      "timeoutMs": 120000,
+      "probe": {
+        "kind": "inject-file",
+        "path": "lib/__bot_setup_probe__.test.ts",
+        "content": "import { expect, test } from \"bun:test\";\n\ntest(\"bot-setup probe fails\", () => {\n  expect(1).toBe(2);\n});\n",
+        "expectNonZero": true
+      }
+    },
+    {
+      "id": "node-test",
+      "label": "Node tests",
+      "command": ["npm", "run", "test:node"],
+      "timeoutMs": 120000,
+      "probe": {
+        "kind": "inject-file",
+        "path": "lib/jev-router/__bot_setup_probe__.node-test.mjs",
+        "content": "import assert from \"node:assert/strict\";\nimport test from \"node:test\";\n\ntest(\"bot-setup probe fails\", () => {\n  assert.equal(1, 2);\n});\n",
+        "expectNonZero": true
+      }
+    }
+  ]
+}
