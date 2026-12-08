@@ -4,14 +4,18 @@ import { ChainJudgeClient } from "./client.ts";
 import type { ClientOptions, JudgeCall, JudgeClient } from "./client.ts";
 import { publicJudgeUrl, redactSecrets, resolveJudgeConfig } from "./config.ts";
 import type { JudgeConfigOptions, ResolvedJudgeConfig } from "./config.ts";
+import { fixedTierAudit } from "./copy-zh.ts";
 import { MemoryLedger } from "./ledger.ts";
 import type { TurnLedger } from "./ledger.ts";
 import { DEFAULT_QUOTA_POLICY, QuotaStore, copyQuotaSnapshot, createDefaultQuotaAdapters, isQuotaSnapshot } from "./quota/index.ts";
 import type { DefaultQuotaAdapterOptions, QuotaPolicy, QuotaSourceAdapter, QuotaStoreOptions, RateLimitHeaderAdapter } from "./quota/index.ts";
 import { DEFAULT_RANKING_POLICY, filterCandidates, rankCandidates } from "./ranker.ts";
 import type { RankOptions } from "./ranker.ts";
+import { parseTierPolicy } from "./tier-policy.ts";
+import { finishTierSelection, selectTier, tierUniverse } from "./tier-select.ts";
+import type { TierAssessment } from "./tier-select.ts";
 import type {
-  Catalog, ClassificationPolicy, DecisionDetails, DecisionState, NormalizedSeat, RankingPolicy, RouteClassification,
+  Catalog, ClassificationPolicy, DecisionDetails, DecisionState, JevMode, NormalizedSeat, RankingPolicy, ResolvedTierPolicy,
   RouteDecision, RouteRequest, RouteRule, RouterHealth, SeatSpec, ShadowChoice,
 } from "./types.ts";
 
@@ -27,6 +31,12 @@ export interface JevRouterOptions extends JudgeConfigOptions, ClientOptions {
   headerQuotaAdapter?: RateLimitHeaderAdapter;
   ledger?: TurnLedger;
   judgeClient?: JudgeClient;
+}
+
+function routeMode(request: RouteRequest): JevMode {
+  const mode = request.jevMode ?? "on";
+  if (!["off", "shadow", "on"].includes(mode)) throw new Error("Unsupported Jev mode.");
+  return mode;
 }
 
 export class JevRouter {
@@ -86,6 +96,44 @@ export class JevRouter {
 
   async route(request: RouteRequest): Promise<RouteDecision> {
     if (typeof request.brief !== "string") throw new Error("The task brief must be a string.");
+    const policy = request.tierPolicy === undefined ? undefined : parseTierPolicy(request.tierPolicy, this.catalog);
+    if (policy && request.role !== undefined && policy.tierRoles.has(request.role)) return this.routeTier(request, policy);
+    if (!policy) return this.routeClassic(request);
+    const decision = await this.routeClassic(request);
+    const { seat, effort, shadowChoice } = decision;
+    return {
+      ...decision, ...fixedTierAudit(seat, effort),
+      shadowChoice: shadowChoice && { ...shadowChoice, ...fixedTierAudit(shadowChoice.seat, shadowChoice.effort) },
+    };
+  }
+
+  private async routeTier(request: RouteRequest, policy: ResolvedTierPolicy): Promise<RouteDecision> {
+    const seats = tierUniverse(policy);
+    const { effort } = request;
+    if (effort !== undefined && !seats.some((seat) => seat.efforts.includes(effort))) throw new Error("Requested effort is not allowed by any seat.");
+    const jevMode = routeMode(request);
+    const quota = await this.routeQuota(request, seats, jevMode !== "off");
+    const now = request.now ?? Date.now();
+    const choose = (assessment: TierAssessment) => {
+      const selection = selectTier({ policy, request, quota, now, assessment, catalog: this.catalog, quotaPolicy: this.quotaPolicy });
+      const picked = selection.rule === "quota" ? this.ledger.pick(
+        `${request.ledgerKey ?? "tier"}:${selection.tierUsed}`, selection.finalists.map(({ seat }) => seat.key),
+        selection.finalists.map(({ quota }) => quota.pace), { persist: jevMode === "on" && request.persist !== false },
+      ) : undefined;
+      return finishTierSelection(selection, picked);
+    };
+    const staticChoice = jevMode === "on" ? null : choose({
+      source: jevMode === "shadow" ? "shadow" : "static", degraded: false, degradedReasons: [],
+      kind: null, kindDistribution: null, difficulty: null,
+      classification: { judgeUsed: null, judgeModel: null, latencyMs: 0, attempts: [] },
+    });
+    if (staticChoice && jevMode === "off") return { ...staticChoice, jevMode, shadowChoice: null };
+    const questions = buildClassificationQuestions({ needKind: true, needDifficulty: true, catalog: this.catalog });
+    const live = choose(await this.assess(request, questions));
+    return staticChoice ? { ...staticChoice, jevMode, shadowChoice: live } : { ...live, jevMode, shadowChoice: null };
+  }
+
+  private async routeClassic(request: RouteRequest): Promise<RouteDecision> {
     if (!Array.isArray(request.seats) || !request.seats.length) throw new Error("At least one seat is required.");
     const seats = request.seats.map((seat): NormalizedSeat => {
       validateSeat(seat);
@@ -93,22 +141,11 @@ export class JevRouter {
     });
     if (new Set(seats.map((seat) => seat.key)).size !== seats.length) throw new Error("Seat keys must be unique.");
     if (request.effort && !seats.some((seat) => seat.efforts.includes(request.effort!))) throw new Error("Requested effort is not allowed by any seat.");
-    const jevMode = request.jevMode ?? "on";
-    if (!["off", "shadow", "on"].includes(jevMode)) throw new Error("Unsupported Jev mode.");
+    const jevMode = routeMode(request);
     const base = { ...request, seats, catalog: this.catalog, quotaPolicy: this.quotaPolicy };
     const early = filterCandidates({ ...base, waveAuthors: undefined, quotaSnapshots: undefined });
-    const providers = [...new Set(early.eligible.map(({ seat }) => seat.quotaPool))];
-    const useLive = jevMode !== "off" && request.liveQuota !== false && early.eligible.length > 1;
-    const provided = request.quotaSnapshots && Object.fromEntries(Object.entries(request.quotaSnapshots)
-      .filter(([, snapshot]) => isQuotaSnapshot(snapshot)).map(([pool, snapshot]) => [pool, copyQuotaSnapshot(snapshot)]));
-    const snapshots = provided ?? (useLive
-      ? await this.quotaStore.refresh(providers)
-      : request.liveQuota === false ? undefined : this.quotaStore.getQuota(providers));
-    const rank: RankOptions = { ...base, quotaSnapshots: snapshots, now: request.now ?? Date.now() };
-    const quota: DecisionDetails["quota"] = {
-      source: request.quotaSnapshots ? "provided" : request.liveQuota === false ? "disabled" : "store",
-      byPool: snapshots ?? {},
-    };
+    const quota = await this.routeQuota(request, early.eligible.map(({ seat }) => seat), jevMode !== "off" && early.eligible.length > 1);
+    const rank: RankOptions = { ...base, quotaSnapshots: quota.byPool, now: request.now ?? Date.now() };
     const eligible = filterCandidates(rank);
     if (request.effort && !eligible.eligible.some((candidate) => candidate.seat.efforts.includes(request.effort!))) {
       throw new Error("Requested effort is not allowed by any eligible seat.");
@@ -116,7 +153,7 @@ export class JevRouter {
     const first = eligible.eligible[0].seat;
     const needKind = eligible.eligible.length > 1;
     const needDifficulty = !request.effort && eligible.eligible.some((candidate) => candidate.seat.efforts.length > 1);
-    const baseClassification: RouteClassification = { judgeUsed: null, judgeModel: null, latencyMs: 0, attempts: [] };
+    const baseClassification = { judgeUsed: null, judgeModel: null, latencyMs: 0, attempts: [] };
     const staticChoice = (source: "static" | "shadow" | "single"): RouteDecision => {
       const filterRule = [...eligible.steps].reverse().find((step) => step.status === "applied")?.name as RouteRule | undefined;
       const rule: RouteRule = source === "single" ? (seats.length > 1 && filterRule ? filterRule : "single") : "static";
@@ -138,6 +175,33 @@ export class JevRouter {
     }
 
     const questions = buildClassificationQuestions({ needKind, needDifficulty, catalog: this.catalog });
+    const { kind, kindDistribution, difficulty, classification, ...state } = await this.assess(request, questions);
+    const result = rankCandidates({
+      ...rank, degraded: state.degraded, kind, probabilities: kindDistribution, policy: this.rankingPolicy,
+      ledger: this.ledger, persist: jevMode === "on" && request.persist !== false,
+    });
+    const effort = request.effort ?? pickEffortFromOutcome(result.picked.efforts, classification.difficulty, this.catalog);
+    const primary = state.degradedReasons[0];
+    const choice: ShadowChoice = {
+      ...state, seat: result.picked, effort, allowedEfforts: result.picked.efforts, rule: result.rule,
+      kind, kindDistribution, difficulty, classification, quota, candidates: result.candidates, steps: result.steps,
+      summary: `Selected ${result.picked.key} (${state.source}${primary ? `: ${primary.code}` : ""}).`,
+    };
+    return jevMode === "shadow"
+      ? { ...staticChoice("shadow"), shadowChoice: choice }
+      : { ...choice, jevMode, shadowChoice: null };
+  }
+
+  private async routeQuota(request: RouteRequest, seats: readonly NormalizedSeat[], useLive: boolean): Promise<DecisionDetails["quota"]> {
+    if (request.quotaSnapshots) return { source: "provided", byPool: Object.fromEntries(Object.entries(request.quotaSnapshots)
+      .filter(([, snapshot]) => isQuotaSnapshot(snapshot)).map(([pool, snapshot]) => [pool, copyQuotaSnapshot(snapshot)])) };
+    if (request.liveQuota === false) return { source: "disabled", byPool: {} };
+    const pools = [...new Set(seats.map((seat) => seat.quotaPool))];
+    const snapshots = useLive ? await this.quotaStore.refresh(pools) : this.quotaStore.getQuota(pools);
+    return { source: "store", byPool: snapshots };
+  }
+
+  private async assess(request: RouteRequest, questions: ReturnType<typeof buildClassificationQuestions>): Promise<TierAssessment> {
     const call = await this.classify(request, questions);
     const outcome = (name: string) => {
       const answer = Object.hasOwn(call.answers, name) ? call.answers[name] : undefined;
@@ -157,23 +221,12 @@ export class JevRouter {
       degraded: true,
       degradedReasons: kind.degradedReason && difficulty.degradedReason ? [kind.degradedReason, difficulty.degradedReason] : [primary],
     } : { source: "jev", degraded: false, degradedReasons: [] };
-    const probabilities = kind.acceptedChoice ? kind.probabilities : null;
-    const result = rankCandidates({
-      ...rank, degraded: state.degraded, kind: kind.acceptedChoice, probabilities, policy: this.rankingPolicy,
-      ledger: this.ledger, persist: jevMode === "on" && request.persist !== false,
-    });
-    const effort = request.effort ?? pickEffortFromOutcome(result.picked.efforts, difficulty, this.catalog);
-    const choice: ShadowChoice = {
-      ...state, seat: result.picked, effort, allowedEfforts: result.picked.efforts, rule: result.rule,
-      kind: kind.acceptedChoice, kindDistribution: probabilities, difficulty: difficulty.acceptedChoice,
+    return {
+      ...state, kind: kind.acceptedChoice, kindDistribution: kind.acceptedChoice ? kind.probabilities : null,
+      difficulty: difficulty.acceptedChoice,
       classification: { kind, difficulty, judgeUsed: call.judgeUsed ?? null, judgeModel: call.model ?? null,
         latencyMs: call.ms, attempts: call.attempts, cost: call.cost },
-      quota, candidates: result.candidates, steps: result.steps,
-      summary: `Selected ${result.picked.key} (${state.source}${primary ? `: ${primary.code}` : ""}).`,
     };
-    return jevMode === "shadow"
-      ? { ...staticChoice("shadow"), shadowChoice: choice }
-      : { ...choice, jevMode, shadowChoice: null };
   }
 
   private async classify(request: RouteRequest, questions: ReturnType<typeof buildClassificationQuestions>): Promise<JudgeCall> {
