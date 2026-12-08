@@ -1,4 +1,4 @@
-import { DEFAULT_CATALOG, mergeCatalog, normalizeSeat } from "./catalog.ts";
+import { DEFAULT_CATALOG, mergeCatalog, normalizeSeat, validateSeat } from "./catalog.ts";
 import { DEFAULT_CLASSIFICATION_POLICY, buildClassificationQuestions, evaluateChoiceAnswer, pickEffortFromOutcome } from "./classifier.ts";
 import { ChainJudgeClient } from "./client.ts";
 import type { ClientOptions, JudgeCall, JudgeClient } from "./client.ts";
@@ -27,22 +27,6 @@ export interface JevRouterOptions extends JudgeConfigOptions, ClientOptions {
   headerQuotaAdapter?: RateLimitHeaderAdapter;
   ledger?: TurnLedger;
   judgeClient?: JudgeClient;
-}
-
-function validateSeat(value: SeatSpec): void {
-  if (!value || typeof value.agent !== "string" || !value.agent.trim() || typeof value.model !== "string" || !value.model.trim()) {
-    throw new Error("Each seat needs an agent and a model.");
-  }
-  for (const field of ["key", "vendor", "quotaPool", "label", "short", "channel"] as const) {
-    if (value[field] !== undefined && (typeof value[field] !== "string" || !value[field].trim())) {
-      throw new Error("Optional seat labels and identifiers must be non-empty strings.");
-    }
-  }
-  if (value.mode !== undefined && value.mode !== "native" && value.mode !== "headless") throw new Error("Unsupported seat mode.");
-  if (value.billingModel !== undefined && !["subscription", "payg", "free"].includes(value.billingModel)) throw new Error("Unsupported seat billing model.");
-  if (value.efforts !== undefined && (!Array.isArray(value.efforts) || value.efforts.some((effort) => typeof effort !== "string" || !effort.trim()))) {
-    throw new Error("Seat efforts must be an array of non-empty strings.");
-  }
 }
 
 export class JevRouter {

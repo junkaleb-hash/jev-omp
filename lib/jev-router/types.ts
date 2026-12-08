@@ -95,10 +95,60 @@ export interface RankingPolicy {
 }
 
 export type JevMode = "on" | "off" | "shadow";
+
+// Two-tier routing. A tier policy is the caller-facing block a Profile writes once; roles listed in
+// `tierRoles` inherit it instead of carrying their own seats.
+export type TierName = "light" | "main" | "uncensored-fallback" | "fixed";
+
+export interface TierPolicy {
+  mainTier: {
+    // Seats balanced for all work that is not pure backend (Neon and Opus 5.5 by default).
+    primary: readonly SeatSpec[];
+    // First choice for pure backend work while its quota stays above the reservation floor (Sol by default).
+    backendPrimary?: SeatSpec;
+    // First replacement when backendPrimary is tight, unavailable, or excluded (Neon by default).
+    backendFallback?: SeatSpec;
+  };
+  // Seats for trivial and scoped work by roles allowed to step down (Sonnet 5.5 and Hydrogen by default).
+  lightTier?: readonly SeatSpec[];
+  // Local uncensored seats for the third refusal hop, tried in order.
+  uncensoredFallback?: readonly SeatSpec[];
+  // Remaining share at or below which a pool counts as tight. Default 0.15.
+  reservationFloor?: number;
+  // Minimum backend probability (or backend plus debug for bugfix) for pure backend work. Default 0.80.
+  pureBackendThreshold?: number;
+  // Roles that inherit the tier logic. Default DEFAULT_TIER_ROLES.
+  tierRoles?: readonly string[];
+}
+
+// Parsed form of TierPolicy: seats normalized against the catalog, defaults applied, shared seats deduplicated.
+export interface ResolvedTierPolicy {
+  primary: readonly NormalizedSeat[];
+  backendPrimary: NormalizedSeat | null;
+  backendFallback: NormalizedSeat | null;
+  light: readonly NormalizedSeat[];
+  uncensored: readonly NormalizedSeat[];
+  reservationFloor: number;
+  pureBackendThreshold: number;
+  tierRoles: ReadonlySet<string>;
+}
+
+// Audit fields a tier-aware decision carries. Absent when the request had no tier policy.
+export interface TierAudit {
+  tierUsed: TierName;
+  pureBackend: boolean;
+  solTightFallback: boolean;
+  // One plain Chinese line that explains the pick.
+  reason: string;
+}
+
 export interface RouteRequest {
   brief: string;
-  seats: readonly SeatSpec[];
+  // Required unless tierPolicy is set and role is one of its tier roles.
+  seats?: readonly SeatSpec[];
   role?: string;
+  // Present only when the Profile enables tiered routing. Omitting it keeps the classic seat ranking.
+  tierPolicy?: TierPolicy;
   jevMode?: JevMode;
   excludeSeat?: string | readonly string[];
   excludeVendor?: string | readonly string[];
@@ -155,7 +205,11 @@ export type RouteRule =
   | "capability"
   | "price"
   | "quota"
-  | "order";
+  | "order"
+  | "hard-unavailable"
+  | "pure-backend"
+  | "backend-fallback"
+  | "highest-remaining";
 export interface RouteClassification {
   kind?: QuestionOutcome;
   difficulty?: QuestionOutcome;
@@ -166,7 +220,7 @@ export interface RouteClassification {
   cost?: number;
 }
 
-export interface DecisionDetails {
+export interface DecisionDetails extends Partial<TierAudit> {
   seat: NormalizedSeat;
   effort: string | null;
   allowedEfforts: readonly string[];
