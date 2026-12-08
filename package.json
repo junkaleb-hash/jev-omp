@@ -15,7 +15,11 @@
     "./router": "./lib/jev-router/router.ts",
     "./quota": "./lib/jev-router/quota/index.ts",
     "./client": "./lib/jev-router/client.ts",
-    "./cli": "./lib/jev-router/cli.ts"
+    "./cli": "./lib/jev-router/cli.ts",
+    "./tier": "./lib/jev-router/tier-policy.ts",
+    "./receipt": "./lib/jev-router/receipt-judge.ts",
+    "./failover": "./lib/jev-router/failover-plan.ts",
+    "./receipt-samples": "./lib/jev-router/receipt-samples.ts"
   },
   "bin": {
     "jev-route": "./bin/jev-route.mjs"
