@@ -56,6 +56,15 @@ const SECRET_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
   [/\bAIza[0-9A-Za-z_-]{20,}/g, "[REDACTED]"],
 ];
 
+/** Replaces only exact configured secrets (and URL-encoded forms) without rewriting ordinary prose or code. */
+export function redactExactSecrets(text: string, secrets: readonly string[]): string {
+  let safe = String(text ?? "");
+  for (const secret of [...new Set(secrets.filter(Boolean))].sort((a, b) => b.length - a.length)) {
+    safe = safe.replaceAll(secret, "[REDACTED]").replaceAll(encodeURIComponent(secret), "[REDACTED]");
+  }
+  return safe;
+}
+
 /** Redacts before truncating so a cut can never leave half a secret behind. */
 export function sanitizeText(text: string, secrets: readonly string[], maxLen?: number): string {
   let safe = redactSecrets(String(text ?? ""), secrets);

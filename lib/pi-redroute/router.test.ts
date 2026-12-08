@@ -294,11 +294,14 @@ test("an abort while judging L2 merge output returns aborted instead of deliveri
 });
 
 test("exact known secrets in result.answer are redacted while ordinary code examples stay intact", async () => {
+  const encodedSecret = encodeURIComponent(JUDGE_SECRET);
+  const reply = [
+    "[answer] Use Bearer tokens via `curl -H \"Authorization: Bearer $TOKEN\"` or `Authorization: Bearer ${token}`.",
+    `Pass token=example in the config, never hardcode ${JUDGE_SECRET} or ${encodedSecret}.`,
+  ].join(" ");
   const mock = createMockRegistry({
     available: AVAILABLE,
-    replies: {
-      [NEON]: `[answer] Pass token=example in the config, never hardcode ${JUDGE_SECRET}.`,
-    },
+    replies: { [NEON]: reply },
   });
   const direct = await routeQuestion(ctxFor(mock.registry), QUESTION, {
     config: testConfig(),
@@ -307,6 +310,10 @@ test("exact known secrets in result.answer are redacted while ordinary code exam
   });
   assert.equal(direct.route, "cloud-hop-1");
   assert.equal(direct.answer.includes(JUDGE_SECRET), false);
+  assert.equal(direct.answer.includes(encodedSecret), false);
+  assert.ok(direct.answer.includes("Use Bearer tokens"));
+  assert.ok(direct.answer.includes('curl -H "Authorization: Bearer $TOKEN"'));
+  assert.ok(direct.answer.includes("`Authorization: Bearer ${token}`."));
   assert.match(direct.answer, /token=example/);
   assert.match(direct.answer, /\[REDACTED\]/);
 

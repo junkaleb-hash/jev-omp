@@ -11,8 +11,10 @@ import {
   LOCAL2,
   NEON,
   OPUS,
+  POWER,
   SOL,
   answerReply,
+  blockerReply,
   createFakePi,
   createMarkerJudge,
   createMockRegistry,
@@ -282,7 +284,7 @@ test("aborted auto settle stays silent before judge, during primary judge, and d
   assert.equal(traceOf(h4)[1].data.stopReason, "aborted");
 });
 
-test("transport mode escalating on cloud refusal uses the escalated local-fallback banner", async () => {
+test("transport mode escalating on cloud refusal uses the escalated local-fallback banner across all outcomes", async () => {
   const h = setup({
     replies: {
       [NEON]: refusalReply("neon"),
@@ -296,6 +298,33 @@ test("transport mode escalating on cloud refusal uses the escalated local-fallba
   assert.doesNotMatch(h.sent[0].message.content, /仅云端接力/);
   assert.equal(traceOf(h)[0].data.mode, "transport");
   assert.equal(traceOf(h)[0].data.route, "local-uncensored");
+
+  const hBlocker = setup({
+    replies: {
+      [NEON]: refusalReply("neon"),
+      [SOL]: new Error("ETIMEDOUT"),
+      [LOCAL1]: blockerReply("local1"),
+    },
+  });
+  await runTurn(hBlocker, { body: "", outcome: "failed", exitCode: 1, error: "HTTP 503 Service Unavailable" });
+  assert.equal(hBlocker.sent.length, 1);
+  assert.match(hBlocker.sent[0].message.content, /主模型断链\/空回，云端接力遇拒答已切本地兜底[\s\S]*route: legitimate-blocker/);
+  assert.doesNotMatch(hBlocker.sent[0].message.content, /仅云端接力/);
+
+  const hExhausted = setup({
+    replies: {
+      [NEON]: refusalReply("neon"),
+      [SOL]: new Error("ETIMEDOUT"),
+      [LOCAL1]: refusalReply("local1"),
+      [LOCAL2]: refusalReply("local2"),
+      [POWER]: refusalReply("power"),
+    },
+  });
+  await runTurn(hExhausted, { body: "", outcome: "failed", exitCode: 1, error: "HTTP 503 Service Unavailable" });
+  assert.equal(hExhausted.sent.length, 1);
+  assert.match(hExhausted.sent[0].message.content, /主模型断链\/空回，云端接力遇拒答已切本地兜底[\s\S]*route: failed/);
+  assert.doesNotMatch(hExhausted.sent[0].message.content, /仅云端接力/);
+  assert.equal(traceOf(hExhausted)[0].data.stopReason, "refusal_exhausted");
 });
 
 test("tool and /rr errors redact secrets and unexpected judge errors in settle stay silent", async () => {

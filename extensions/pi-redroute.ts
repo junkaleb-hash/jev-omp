@@ -11,7 +11,6 @@ import type {
   RedrouteConfig,
   RedrouteMode,
   RedrouteResult,
-  RedrouteRoute,
   RedrouteTrigger,
 } from "../lib/pi-redroute/types.ts";
 
@@ -23,9 +22,9 @@ export interface RedrouteExtensionOptions {
   judgeOptions?: ReceiptJudgeOptions;
 }
 
-function autoBanner(mode: RedrouteMode, route: RedrouteRoute): string {
+function autoBanner(mode: RedrouteMode, result: RedrouteResult): string {
   if (mode === "refusal") return "> 自动路由触发（主模型疑似拒答）";
-  if (route === "local-uncensored" || route === "decomposed") {
+  if (result.steps.some((step) => step.stage !== "cloud")) {
     return "> 自动路由触发（主模型断链/空回，云端接力遇拒答已切本地兜底）";
   }
   return "> 自动路由触发（主模型断链/空回，仅云端接力）";
@@ -91,7 +90,7 @@ export function createRedrouteExtension(options: RedrouteExtensionOptions = {}):
       if (result.stopReason === "aborted" || ctx.signal?.aborted) return;
       recordTrace("auto", snapshot.question, mode, result, secrets, primary.verdict);
       pi.sendMessage(
-        { customType: "redroute", content: `${autoBanner(mode, result.route)}\n\n${renderResult(result)}`, display: true },
+        { customType: "redroute", content: `${autoBanner(mode, result)}\n\n${renderResult(result)}`, display: true },
         { triggerTurn: false },
       );
     };

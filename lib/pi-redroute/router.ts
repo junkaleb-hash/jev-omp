@@ -1,12 +1,11 @@
 import { DEFAULT_CATALOG, normalizeSeat } from "../jev-router/catalog.ts";
-import { redactSecrets } from "../jev-router/config.ts";
 import { planFailoverHop } from "../jev-router/failover-plan.ts";
 import type { FailoverPlan } from "../jev-router/failover-plan.ts";
 import { judgeReceipt } from "../jev-router/receipt-judge.ts";
 import type { ReceiptInput } from "../jev-router/receipt-judge.ts";
 import { DEFAULT_PURE_BACKEND_THRESHOLD, DEFAULT_RESERVATION_FLOOR } from "../jev-router/tier-policy.ts";
 import type { ResolvedTierPolicy, SeatSpec } from "../jev-router/types.ts";
-import { EXCERPT_MAX_CHARS, sanitizeText } from "./config.ts";
+import { EXCERPT_MAX_CHARS, redactExactSecrets, sanitizeText } from "./config.ts";
 import { callModel, formatModelRef, inferPiModelVendor, resolveCloudCandidates } from "./models.ts";
 import type {
   PiCtx,
@@ -65,7 +64,7 @@ export async function routeQuestion(ctx: PiCtx, question: string, options: Relay
   const judgeOptions = { refusalThreshold: config.refusalThreshold, ...options.judgeOptions, ...(signal ? { signal } : {}) };
   const steps: RedrouteStep[] = [];
   const done = (route: RedrouteRoute, answer: string, stopReason?: RedrouteStopReason): RedrouteResult =>
-    ({ route, mode, answer: redactSecrets(answer, secrets), steps, ...(stopReason ? { stopReason } : {}) });
+    ({ route, mode, answer: redactExactSecrets(answer, secrets), steps, ...(stopReason ? { stopReason } : {}) });
 
   const call = async (step: RedrouteStep, systemPrompt: string, prompt: string): Promise<string | null> => {
     if (signal?.aborted) throw new RelayAborted();
