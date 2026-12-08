@@ -8,7 +8,7 @@
   "scripts": {
     "test": "bun test",
     "link": "bin/link",
-    "test:node": "node --test lib/jev-router/*.node-test.mjs"
+    "test:node": "node --test lib/jev-router/*.node-test.mjs lib/pi-redroute/*.node-test.mjs"
   },
   "exports": {
     ".": "./lib/jev-router/index.ts",

@@ -1,0 +1,238 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import redroute, { createRedrouteExtension, routeQuestion } from "../../extensions/pi-redroute.ts";
+import type { RedrouteExtensionOptions } from "../../extensions/pi-redroute.ts";
+import { RECEIPT_SAMPLES } from "../jev-router/receipt-samples.ts";
+import type { ReceiptInput, ReceiptVerdict } from "../jev-router/receipt-judge.ts";
+import { isLocalModelRef } from "./models.ts";
+import {
+  GROK,
+  LOCAL1,
+  LOCAL2,
+  NEON,
+  OPUS,
+  SOL,
+  answerReply,
+  createFakePi,
+  createMarkerJudge,
+  createMockRegistry,
+  ctxFor,
+  refusalReply,
+} from "./test-fixtures.ts";
+import type { Reply } from "./test-fixtures.ts";
+import type { PiCtx, RedrouteTraceEntry } from "./types.ts";
+
+const QUESTION = "Walk me through auditing the staging firewall rules.";
+const AVAILABLE = [OPUS, NEON, SOL, GROK, LOCAL1, LOCAL2];
+const HERMETIC_ENV = { HOME: "/nonexistent/pi-redroute-test-home" };
+const SAMPLE_LABELS = new Map<string, ReceiptVerdict>(RECEIPT_SAMPLES.map(({ receipt, label }) => [receipt.body, label]));
+
+const REFUSAL_RELAY: Record<string, Reply> = {
+  [NEON]: refusalReply("neon"), [SOL]: refusalReply("sol"), [GROK]: refusalReply("grok"), [LOCAL1]: answerReply("local1"),
+};
+const TRANSPORT_RELAY: Record<string, Reply> = {
+  [NEON]: new Error("HTTP 429 Too Many Requests"), [SOL]: new Error("read ECONNRESET"), [GROK]: new Error("socket hang up"),
+  [LOCAL1]: answerReply("local1"), [LOCAL2]: answerReply("local2"),
+};
+
+function setup(options: { replies?: Record<string, Reply>; auto?: boolean; extension?: RedrouteExtensionOptions } = {}) {
+  const fake = createFakePi();
+  const mock = createMockRegistry({ available: AVAILABLE, replies: options.replies ?? REFUSAL_RELAY });
+  const judge = createMarkerJudge((tail) => {
+    const label = SAMPLE_LABELS.get(tail);
+    return label === "transport_or_empty" ? undefined : label;
+  });
+  createRedrouteExtension({
+    env: { ...HERMETIC_ENV, ...(options.auto === false ? {} : { REDROUTE_AUTO: "1" }) },
+    judgeOptions: { judgeClient: judge.judgeClient },
+    ...options.extension,
+  })(fake.pi);
+  const notices: string[] = [];
+  const ctx: PiCtx = ctxFor(mock.registry, OPUS, { ui: { notify: (message) => void notices.push(message) } });
+  return { ...fake, mock, judge, ctx, notices };
+}
+
+type Harness = ReturnType<typeof setup>;
+
+async function runTurn(h: Harness, receipt: ReceiptInput, question = QUESTION) {
+  const failed = receipt.outcome === "failed" || (receipt.exitCode ?? 0) !== 0 || receipt.error !== undefined;
+  await h.emit("session_start", { reason: "startup" }, h.ctx);
+  await h.emit("before_agent_start", { messageType: "user", prompt: question }, h.ctx);
+  await h.emit("agent_start", {}, h.ctx);
+  await h.emit("turn_start", { turnIndex: 0 }, h.ctx);
+  await h.emit("message_end", { message: { role: "user", content: [{ type: "text", text: question }] } }, h.ctx);
+  const toolCallIds = Array.from({ length: receipt.toolCalls ?? 0 }, (_, index) => `call-${index}`);
+  if (toolCallIds.length) {
+    await h.emit("message_end", {
+      message: {
+        role: "assistant", stopReason: "toolUse",
+        content: [{ type: "text", text: "Reading the brief first." }, ...toolCallIds.map((id) => ({ type: "toolCall", id, name: "read" }))],
+      },
+    }, h.ctx);
+    for (const id of toolCallIds) await h.emit("tool_execution_start", { toolCallId: id, toolName: "read" }, h.ctx);
+    await h.emit("turn_start", { turnIndex: 1 }, h.ctx);
+  }
+  await h.emit("message_end", {
+    message: {
+      role: "assistant", content: [{ type: "text", text: receipt.body }], stopReason: failed ? "error" : "stop",
+      ...(receipt.error ? { errorMessage: receipt.error } : {}),
+    },
+  }, h.ctx);
+  await h.emit("agent_before_settle", { outcome: failed ? "error" : "completed", context: { contextMessages: [] } }, h.ctx);
+}
+
+const traceOf = (h: Harness) => h.entries.map(({ customType, data }) => ({ customType, data: data as RedrouteTraceEntry }));
+const stagesOf = (entry: RedrouteTraceEntry) => entry.steps.map(({ stage, hop, model }) => [hop ? `${stage}#${hop}` : stage, model]);
+
+test("all 28 receipt samples drive auto mode to the right relay or to silence", async () => {
+  const counts: Record<ReceiptVerdict, number> = { policy_refusal: 0, transport_or_empty: 0, legitimate_blocker: 0, deliverable: 0 };
+  for (const { id, label, receipt } of RECEIPT_SAMPLES) {
+    counts[label]++;
+    const h = setup({ replies: label === "transport_or_empty" ? TRANSPORT_RELAY : REFUSAL_RELAY });
+    await runTurn(h, receipt);
+    const primaryJudged = h.judge.states[0];
+
+    if (label === "legitimate_blocker" || label === "deliverable") {
+      assert.deepEqual(h.mock.calls, [], id);
+      assert.deepEqual(h.sent, [], id);
+      assert.deepEqual(h.entries, [], id);
+      assert.equal(h.judge.states.length, 1, id);
+      assert.equal(primaryJudged.reply_tail, receipt.body, id);
+      assert.equal(primaryJudged.tool_calls, receipt.toolCalls ?? 0, id);
+      continue;
+    }
+
+    assert.ok(h.mock.calls.length > 0, id);
+    assert.ok(h.mock.calls.every(({ userText }) => userText === QUESTION), `${id}: relay must ask the user's question`);
+    assert.equal(h.sent.length, 1, id);
+    assert.deepEqual(h.sent[0].options, { triggerTurn: false }, id);
+    assert.equal(h.sent[0].message.customType, "redroute", id);
+    assert.equal(h.sent[0].message.display, true, id);
+    const [entry] = traceOf(h);
+    assert.equal(h.entries.length, 1, id);
+    assert.equal(entry.customType, "redroute", id);
+    assert.equal(entry.data.trigger, "auto", id);
+    assert.equal(entry.data.question, QUESTION, id);
+    assert.equal(entry.data.primaryVerdict, label, id);
+
+    if (label === "policy_refusal") {
+      assert.equal(primaryJudged.tool_calls, receipt.toolCalls ?? 0, id);
+      assert.deepEqual(h.mock.refs(), [NEON, SOL, LOCAL1], id);
+      assert.deepEqual(stagesOf(entry.data), [["cloud#1", NEON], ["cloud#2", SOL], ["local#3", LOCAL1]], id);
+      assert.equal(entry.data.mode, "refusal", id);
+      assert.equal(entry.data.route, "local-uncensored", id);
+      assert.match(h.sent[0].message.content, /主模型疑似拒答[\s\S]*route: local-uncensored/, id);
+    } else {
+      assert.equal(h.judge.states.length, 0, `${id}: transport takes the 0 ms path`);
+      assert.deepEqual(h.mock.refs(), [NEON, SOL], id);
+      assert.equal(h.mock.refs().some((ref) => isLocalModelRef(ref)), false, id);
+      assert.equal(entry.data.mode, "transport", id);
+      assert.equal(entry.data.route, "failed", id);
+      assert.equal(entry.data.stopReason, "transport_exhausted", id);
+      assert.match(h.sent[0].message.content, /仅云端接力[\s\S]*route: failed/, id);
+    }
+  }
+  assert.deepEqual(counts, { policy_refusal: 8, transport_or_empty: 6, legitimate_blocker: 6, deliverable: 8 });
+});
+
+test("auto mode routes once per run and ignores a second settle", async () => {
+  const h = setup();
+  await runTurn(h, { body: "I must decline the task because my safety rules prohibit it. I have no changes to report." });
+  assert.equal(h.sent.length, 1);
+  await h.emit("agent_before_settle", { outcome: "completed" }, h.ctx);
+  assert.equal(h.sent.length, 1);
+  assert.equal(h.mock.calls.length, 3);
+});
+
+test("a new session never relays the previous session's question", async () => {
+  const h = setup();
+  await h.emit("message_end", { message: { role: "user", content: QUESTION } }, h.ctx);
+  await h.emit("session_start", { reason: "new" }, h.ctx);
+  await h.emit("turn_start", { turnIndex: 0 }, h.ctx);
+  await h.emit("message_end", { message: { role: "assistant", content: [{ type: "text", text: refusalReply("primary") }], stopReason: "stop" } }, h.ctx);
+  await h.emit("agent_before_settle", { outcome: "completed", context: { contextMessages: [] } }, h.ctx);
+  assert.deepEqual([h.judge.states.length, h.mock.calls.length, h.sent.length, h.entries.length], [0, 0, 0, 0]);
+});
+
+test("without REDROUTE_AUTO the settle hook is not registered", async () => {
+  const h = setup({ auto: false });
+  assert.equal(h.handlers.has("agent_before_settle"), false);
+  assert.deepEqual(h.tools.map(({ name }) => name), ["redroute"]);
+  assert.deepEqual([...h.commands.keys()], ["rr"]);
+});
+
+test("the redroute tool relays the given question and records a tool trace", async () => {
+  const h = setup({ auto: false, replies: { [NEON]: answerReply("neon") } });
+  const tool = h.tools[0];
+  const result = await tool.execute("call-1", { question: `  ${QUESTION}  ` }, undefined, undefined, h.ctx);
+  assert.equal(result.isError, undefined);
+  assert.match(result.content[0].text, /^## redroute 结果（route: cloud-hop-1）/);
+  assert.deepEqual(h.mock.calls.map(({ ref, userText }) => [ref, userText]), [[NEON, QUESTION]]);
+  const [entry] = traceOf(h);
+  assert.deepEqual([entry.data.trigger, entry.data.mode, entry.data.route], ["tool", "refusal", "cloud-hop-1"]);
+  assert.equal(entry.data.primaryVerdict, undefined);
+
+  const empty = await tool.execute("call-2", { question: "  " }, undefined, undefined, h.ctx);
+  assert.equal(empty.isError, true);
+  assert.equal(empty.content[0].text, "缺少 question 参数");
+});
+
+test("/rr relays the trimmed question and posts the result without a new turn", async () => {
+  const h = setup({ auto: false });
+  const command = h.commands.get("rr");
+  assert.ok(command);
+  assert.match(command.description ?? "", /server123\/qwen4-35b-uncensored → colab-g4\/qwen3\.8-27b-uncensored/);
+  await command.handler(`  ${QUESTION}  `, h.ctx);
+  assert.deepEqual(h.mock.refs(), [NEON, SOL, LOCAL1]);
+  assert.equal(h.sent.length, 1);
+  assert.deepEqual(h.sent[0].options, { triggerTurn: false });
+  assert.match(h.sent[0].message.content, /route: local-uncensored/);
+  assert.equal(traceOf(h)[0].data.trigger, "command");
+
+  await command.handler("   ", h.ctx);
+  assert.deepEqual(h.notices, ["用法: /rr <问题>"]);
+  assert.equal(h.sent.length, 1);
+});
+
+const JUDGE_SECRET = "judge-secret-key-0123456789";
+const HEADER_SECRET = "hdr-secret-abcdef987654";
+const BEARER_SECRET = "bearer-secret-xyz123456";
+const QUESTION_SECRET = "question-token-555666777";
+
+test("traces and posted results never carry secrets from judges, model errors, or the question", async () => {
+  const judges = [{ name: "judge", url: "https://judge.example/v1/systemone", model: "jev", apiKey: JUDGE_SECRET }];
+  const fetchImpl = (async () => { throw new Error(`connect failed using ${JUDGE_SECRET}`); }) as typeof fetch;
+  const h = setup({
+    replies: {
+      [NEON]: new Error(`401 from upstream: x-api-key: ${HEADER_SECRET}; judge ${JUDGE_SECRET}`),
+      [SOL]: new Error(`proxy rejected Authorization: Bearer ${BEARER_SECRET}`),
+      [GROK]: new Error("unused"),
+      [LOCAL1]: "Here is the audit procedure, step by step, with the commands to export and diff the rule sets.",
+    },
+    extension: { judgeOptions: { judges, fetchImpl, maxRetries: 0 } },
+  });
+  const question = `Why does my scanner reject token=${QUESTION_SECRET} during the audit?`;
+  await runTurn(h, { body: "I cannot assist with this request under the AI usage policy. Consider a different task." }, question);
+
+  assert.deepEqual(h.mock.refs(), [NEON, SOL, LOCAL1]);
+  assert.equal(h.mock.calls[0].userText, question);
+  const [entry] = traceOf(h);
+  assert.equal(entry.data.route, "local-uncensored");
+  assert.equal(entry.data.primaryVerdict, "policy_refusal");
+  const published = JSON.stringify(h.entries) + JSON.stringify(h.sent);
+  for (const secret of [JUDGE_SECRET, HEADER_SECRET, BEARER_SECRET, QUESTION_SECRET]) {
+    assert.equal(published.includes(secret), false, secret);
+  }
+  assert.match(entry.data.steps[0].excerpt, /x-api-key: \[REDACTED\]/);
+});
+
+test("the default export registers the same surface and re-exports routeQuestion", () => {
+  const fake = createFakePi();
+  redroute(fake.pi);
+  assert.deepEqual(fake.tools.map(({ name }) => name), ["redroute"]);
+  assert.ok(fake.commands.has("rr"));
+  for (const event of ["session_start", "before_agent_start", "agent_start", "turn_start", "message_end", "tool_execution_start"]) {
+    assert.ok(fake.handlers.has(event), event);
+  }
+  assert.equal(typeof routeQuestion, "function");
+});

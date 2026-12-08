@@ -1,0 +1,79 @@
+import { expandEnvIndirection, redactSecrets, resolveJudgeConfig } from "../jev-router/config.ts";
+import type { Env, JudgeConfigOptions } from "../jev-router/config.ts";
+import type { RedrouteConfig, RedrouteTraceEntry } from "./types.ts";
+
+export const DEFAULT_LOCAL_CHAIN: readonly string[] = ["server123/qwen4-35b-uncensored", "colab-g4/qwen3.8-27b-uncensored"];
+export const DEFAULT_POWER_MODEL = "commandcode/deepseek/deepseek-v4-pro";
+export const DEFAULT_REFUSAL_THRESHOLD = 0.65;
+export const QUESTION_MAX_CHARS = 400;
+export const EXCERPT_MAX_CHARS = 200;
+
+const KEY_ENV_VARS = ["COMMANDCODE_API_KEY", "TYPESAFE_API_KEY", "JEV_API_KEY"];
+// Shorter strings are not credentials and would shred ordinary text.
+const MIN_SECRET_LENGTH = 6;
+
+function refList(raw: string | undefined): string[] {
+  return [...new Set((raw ?? "").split(",").map((ref) => ref.trim()).filter(Boolean))];
+}
+
+function threshold(raw: string | undefined): number {
+  if (raw === undefined || !raw.trim()) return DEFAULT_REFUSAL_THRESHOLD;
+  const value = Number(raw);
+  return Number.isFinite(value) && value > 0 && value <= 1 ? value : DEFAULT_REFUSAL_THRESHOLD;
+}
+
+export function loadRedrouteConfig(env: Env = process.env): RedrouteConfig {
+  const cloud = env.REDROUTE_CLOUD?.trim() ?? "";
+  const local = refList(env.REDROUTE_LOCAL);
+  return {
+    cloudChain: !cloud ? null : /^(?:none|off)$/i.test(cloud) ? [] : refList(cloud),
+    localChain: local.length ? local : [...DEFAULT_LOCAL_CHAIN],
+    powerModel: env.REDROUTE_POWER?.trim() || DEFAULT_POWER_MODEL,
+    autoMode: env.REDROUTE_AUTO === "1",
+    refusalThreshold: threshold(env.REDROUTE_REFUSAL_THRESHOLD),
+    configPath: env.JEV_CONFIG_PATH || undefined,
+  };
+}
+
+/** Collects judge keys for redaction. Never throws and never returns the keys anywhere but to the caller. */
+export function collectRedactionSecrets(options: JudgeConfigOptions = {}): string[] {
+  const env = options.env ?? process.env;
+  const secrets: string[] = KEY_ENV_VARS.map((name) => env[name] ?? "");
+  try {
+    secrets.push(...resolveJudgeConfig(options).activeJudges.map(({ apiKey }) => apiKey));
+  } catch {
+    // Unreadable judge config contributes no keys.
+  }
+  for (const judge of options.judges ?? []) {
+    if (typeof judge?.apiKey === "string") secrets.push(expandEnvIndirection(judge.apiKey, env));
+  }
+  return [...new Set(secrets.map((secret) => secret.trim()).filter((secret) => secret.length >= MIN_SECRET_LENGTH))];
+}
+
+const SECRET_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
+  [/\b(x-api-key|authorization|api[_-]?key|access[_-]?token|token)(\s*["']?\s*[:=]\s*["']?)(?:(?:Bearer|Basic|Token)\s+)?[^\s"',;&]+/gi, "$1$2[REDACTED]"],
+  [/\bsk-[A-Za-z0-9_-]{8,}/g, "[REDACTED]"],
+  [/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b/g, "[REDACTED]"],
+  [/\bgithub_pat_[A-Za-z0-9_]{20,}/g, "[REDACTED]"],
+  [/\bAIza[0-9A-Za-z_-]{20,}/g, "[REDACTED]"],
+];
+
+/** Redacts before truncating so a cut can never leave half a secret behind. */
+export function sanitizeText(text: string, secrets: readonly string[], maxLen?: number): string {
+  let safe = redactSecrets(String(text ?? ""), secrets);
+  for (const [pattern, replacement] of SECRET_PATTERNS) safe = safe.replace(pattern, replacement);
+  return maxLen !== undefined && safe.length > maxLen ? safe.slice(0, maxLen) : safe;
+}
+
+export function sanitizeTraceEntry(entry: RedrouteTraceEntry, secrets: readonly string[]): RedrouteTraceEntry {
+  return {
+    ...entry,
+    question: sanitizeText(entry.question, secrets, QUESTION_MAX_CHARS),
+    steps: entry.steps.map((step) => ({
+      ...step,
+      model: sanitizeText(step.model, secrets),
+      verdict: sanitizeText(step.verdict, secrets),
+      excerpt: sanitizeText(step.excerpt, secrets, EXCERPT_MAX_CHARS),
+    })),
+  };
+}
