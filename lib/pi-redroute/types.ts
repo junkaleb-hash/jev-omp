@@ -1,7 +1,5 @@
 import type { ReceiptInput, ReceiptJudgeOptions, ReceiptVerdict } from "../jev-router/receipt-judge.ts";
 
-// Local slices of the Pi 1.8.0 extension API. Host packages are never imported.
-
 export interface PiTextBlock {
   type: "text";
   text: string;
@@ -112,8 +110,6 @@ export interface PiApi {
   appendEntry<T = unknown>(customType: string, data?: T): void;
   on<K extends keyof PiEventMap>(event: K, handler: (event: PiEventMap[K], ctx: PiCtx) => unknown): void;
 }
-
-// Domain types.
 
 export interface RedrouteConfig {
   /** null derives cloud candidates from the registry; [] disables cloud hops. */

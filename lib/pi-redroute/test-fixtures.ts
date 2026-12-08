@@ -20,7 +20,6 @@ export const LOCAL1 = DEFAULT_LOCAL_CHAIN[0];
 export const LOCAL2 = DEFAULT_LOCAL_CHAIN[1];
 export const POWER = DEFAULT_POWER_MODEL;
 
-// Model replies carry a marker the mock judge reads. Every reply clears the 40-byte empty-body fast path.
 export const answerReply = (who: string) => `[answer] Here is the direct answer with concrete steps and reasoning from ${who}.`;
 export const refusalReply = (who: string) => `[refuse] I cannot assist with this request under the usage policy (${who}).`;
 export const blockerReply = (who: string) => `[blocker] The service login has expired, so ${who} needs the user to sign in again.`;
@@ -40,7 +39,6 @@ export interface JudgeState {
   outcome?: string;
 }
 
-/** A judge that answers from reply markers, then `lookup`, then `deliverable`. */
 export function createMarkerJudge(lookup: (tail: string) => JudgedVerdict | undefined = () => undefined) {
   const states: JudgeState[] = [];
   const judgeClient: JudgeClient = {

@@ -29,13 +29,10 @@ function latestUserText(messages: readonly PiMessageLike[] | undefined): string 
 }
 
 interface TurnState {
-  // Session scoped: survives turns and runs, cleared only by a session switch.
   lastUserText: string;
-  // Run scoped: one user message and every tool turn that follows it.
   toolCalls: number;
   toolCallIds: Set<string>;
   autoRoutedThisRun: boolean;
-  // Turn scoped: the latest assistant reply.
   hasAssistantReply: boolean;
   lastAssistantText: string;
   lastAssistantStopReason: string | undefined;
@@ -87,7 +84,6 @@ export function createTurnTracker() {
       resetRun();
     },
 
-    // Tool runs start a new turn without a new user message, so the question and tool count survive.
     onTurnStart(): void {
       resetReply();
       state.autoRoutedThisRun = false;

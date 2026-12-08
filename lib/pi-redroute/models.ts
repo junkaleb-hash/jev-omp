@@ -4,7 +4,6 @@ import type { PiCtx, PiModelLike, RedrouteConfig } from "./types.ts";
 
 export const LOCAL_PROVIDERS: ReadonlySet<string> = new Set(["server123", "colab-g4", "dgx-spark", "ollama", "lmstudio", "vllm", "local"]);
 
-// Best first. Dots and hyphens in version numbers are interchangeable, so one spelling per family is enough.
 export const FLAGSHIP_MODEL_PRIORITY: readonly string[] = [
   "gemini-4-neon",
   "claude-opus-5-5",
@@ -23,7 +22,6 @@ export const FLAGSHIP_MODEL_PRIORITY: readonly string[] = [
   "minimax-m4",
 ];
 
-// Direct providers win over aggregators serving the same model family.
 export const DIRECT_PROVIDER_PRIORITY: readonly string[] = [
   "anthropic", "openai", "openai-codex", "google", "antigravity-cli", "antigravity",
   "devin", "openrouter", "opencode-go", "commandcode",

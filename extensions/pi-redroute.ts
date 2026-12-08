@@ -1,13 +1,3 @@
-/**
- * Pi extension `redroute`: relays a question the current model refused.
- *
- * Chain: cloud hop 1 and 2 on other vendors' flagships, then local uncensored models,
- * then decompose and merge through the power model. Transport failures stay on cloud hops.
- * Entry points: the `redroute` tool, the `/rr` command, and auto mode (REDROUTE_AUTO=1) at agent settle.
- * The shared Jev receipt judge decides refusal, blocker, delivery, and transport.
- *
- * Pi API types are declared locally in lib/pi-redroute/types.ts; no host package is imported.
- */
 import type { Env } from "../lib/jev-router/config.ts";
 import { judgeReceipt } from "../lib/jev-router/receipt-judge.ts";
 import type { ReceiptJudgeOptions, ReceiptVerdict } from "../lib/jev-router/receipt-judge.ts";
@@ -122,7 +112,6 @@ export function createRedrouteExtension(options: RedrouteExtensionOptions = {}):
           { triggerTurn: false },
         );
       } catch {
-        // A failed relay must never break settlement.
       }
     });
   };

@@ -9,7 +9,6 @@ export const QUESTION_MAX_CHARS = 400;
 export const EXCERPT_MAX_CHARS = 200;
 
 const KEY_ENV_VARS = ["COMMANDCODE_API_KEY", "TYPESAFE_API_KEY", "JEV_API_KEY"];
-// Shorter strings are not credentials and would shred ordinary text.
 const MIN_SECRET_LENGTH = 6;
 
 function refList(raw: string | undefined): string[] {
@@ -42,7 +41,6 @@ export function collectRedactionSecrets(options: JudgeConfigOptions = {}): strin
   try {
     secrets.push(...resolveJudgeConfig(options).activeJudges.map(({ apiKey }) => apiKey));
   } catch {
-    // Unreadable judge config contributes no keys.
   }
   for (const judge of options.judges ?? []) {
     if (typeof judge?.apiKey === "string") secrets.push(expandEnvIndirection(judge.apiKey, env));

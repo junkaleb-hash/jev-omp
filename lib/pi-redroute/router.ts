@@ -59,10 +59,6 @@ function parseJsonArray(raw: string): string[] {
 
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 
-/**
- * Relays a question the primary model would not answer.
- * Cloud hops 1-2 skip the current model; local uncensored models and the L2 decompose fallback run only after a policy refusal.
- */
 export async function routeQuestion(ctx: PiCtx, question: string, options: RelayOptions): Promise<RedrouteResult> {
   const { config, mode = "refusal", secrets = [], signal } = options;
   const judgeOptions = { refusalThreshold: config.refusalThreshold, ...options.judgeOptions, ...(signal ? { signal } : {}) };
@@ -118,7 +114,6 @@ export async function routeQuestion(ctx: PiCtx, question: string, options: Relay
       if (verdict === "policy_refusal") sawPolicyRefusal = true;
       plan = next();
     }
-    // Transport failures never reach uncensored models.
     if (!sawPolicyRefusal) {
       return done("failed", "", plan.action === "stop" && plan.reason === "no_cloud_seat" ? "no_cloud_seat" : "transport_exhausted");
     }
