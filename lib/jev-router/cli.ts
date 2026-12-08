@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { runJudgeReceiptCommand } from "./cli-judge-receipt.ts";
 import { defaultConfigPath, writeSampleConfig } from "./config.ts";
 import type { Env } from "./config.ts";
 import { FileLedger } from "./ledger.ts";
@@ -9,6 +10,7 @@ import type { JevMode, SeatSpec } from "./types.ts";
 
 const usage = [
   "jev-route route --brief <text> [--brief-file <path>] --seats <json|file> [--role <name>] [--effort <level>] [--exclude-seat <key,...>] [--exclude-vendor <vendor,...>] [--timeout-ms <ms>] [--jev <on|off|shadow>] [--config <path>] [--no-live-quota] [--no-log] [--json]",
+  "jev-route judge-receipt [--input <path|->] [--config <path>] [--timeout-ms <ms>]",
   "jev-route quota [--providers <comma-separated>] [--refresh] [--json]",
   "jev-route health [--config <path>] [--json]",
   "jev-route init-config [--path <path>] [--force]",
@@ -16,6 +18,7 @@ const usage = [
 
 const flagSets: Record<string, { value: string[]; boolean: string[] }> = {
   route: { value: ["brief", "brief-file", "seats", "role", "effort", "exclude-seat", "exclude-vendor", "timeout-ms", "jev", "config"], boolean: ["no-live-quota", "no-log", "json"] },
+  "judge-receipt": { value: ["input", "config", "timeout-ms"], boolean: [] },
   quota: { value: ["providers"], boolean: ["refresh", "json"] },
   health: { value: ["config"], boolean: ["json"] },
   "init-config": { value: ["path"], boolean: ["force"] },
@@ -66,6 +69,7 @@ function readBrief(input: string | undefined, file: string | undefined): string 
 
 export interface CliIO {
   env?: Env;
+  stdin?: () => Promise<string>;
   stdout?: (text: string) => void;
   stderr?: (text: string) => void;
 }
@@ -85,6 +89,7 @@ export async function runCli(args: readonly string[], io: CliIO = {}): Promise<n
     return 1;
   }
   const { values, flags } = parsed;
+  if (command === "judge-receipt") return runJudgeReceiptCommand(values, io, out, err);
   if (command === "init-config") {
     try {
       writeSampleConfig(values.path ?? defaultConfigPath(env), { force: flags.has("force") });
