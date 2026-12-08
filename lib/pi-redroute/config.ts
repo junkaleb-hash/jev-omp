@@ -9,7 +9,7 @@ export const QUESTION_MAX_CHARS = 400;
 export const EXCERPT_MAX_CHARS = 200;
 
 const KEY_ENV_VARS = ["COMMANDCODE_API_KEY", "TYPESAFE_API_KEY", "JEV_API_KEY"];
-const MIN_SECRET_LENGTH = 6;
+const MIN_EXACT_REDACTION_SECRET_LENGTH = 6;
 
 function refList(raw: string | undefined): string[] {
   return [...new Set((raw ?? "").split(",").map((ref) => ref.trim()).filter(Boolean))];
@@ -45,7 +45,7 @@ export function collectRedactionSecrets(options: JudgeConfigOptions = {}): strin
   for (const judge of options.judges ?? []) {
     if (typeof judge?.apiKey === "string") secrets.push(expandEnvIndirection(judge.apiKey, env));
   }
-  return [...new Set(secrets.map((secret) => secret.trim()).filter((secret) => secret.length >= MIN_SECRET_LENGTH))];
+  return [...new Set(secrets.map((secret) => secret.trim()).filter((secret) => secret.length >= MIN_EXACT_REDACTION_SECRET_LENGTH))];
 }
 
 const SECRET_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [

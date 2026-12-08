@@ -22,89 +22,106 @@ function latestUserText(messages: readonly PiMessageLike[] | undefined): string 
   if (!Array.isArray(messages)) return null;
   for (let index = messages.length - 1; index >= 0; index--) {
     if (messages[index]?.role !== "user") continue;
-    const text = extractMessageText(messages[index]).trim();
-    if (text) return text;
+    return extractMessageText(messages[index]).trim() || null;
   }
   return null;
 }
 
-interface TurnState {
-  lastUserText: string;
+interface QuestionScope {
+  text: string;
+  allowContextFallback: boolean;
+}
+
+interface RunScope {
   toolCalls: number;
   toolCallIds: Set<string>;
-  autoRoutedThisRun: boolean;
-  hasAssistantReply: boolean;
-  lastAssistantText: string;
-  lastAssistantStopReason: string | undefined;
-  lastAssistantError: string | undefined;
+  autoRouted: boolean;
+}
+
+interface ReplyScope {
+  received: boolean;
+  text: string;
+  stopReason: string | undefined;
+  error: string | undefined;
+}
+
+interface TurnState {
+  question: QuestionScope;
+  run: RunScope;
+  reply: ReplyScope;
 }
 
 const SESSION_SWITCH_REASONS = new Set(["new", "resume", "fork"]);
 
+const freshRun = (): RunScope => ({ toolCalls: 0, toolCallIds: new Set(), autoRouted: false });
+const freshReply = (): ReplyScope => ({ received: false, text: "", stopReason: undefined, error: undefined });
+
 export function createTurnTracker() {
   const state: TurnState = {
-    lastUserText: "", toolCalls: 0, toolCallIds: new Set(), autoRoutedThisRun: false,
-    hasAssistantReply: false, lastAssistantText: "", lastAssistantStopReason: undefined, lastAssistantError: undefined,
+    question: { text: "", allowContextFallback: true },
+    run: freshRun(),
+    reply: freshReply(),
   };
 
-  const resetReply = () => {
-    state.hasAssistantReply = false;
-    state.lastAssistantText = "";
-    state.lastAssistantStopReason = undefined;
-    state.lastAssistantError = undefined;
-  };
   const resetRun = () => {
-    resetReply();
-    state.toolCalls = 0;
-    state.toolCallIds = new Set();
-    state.autoRoutedThisRun = false;
+    state.run = freshRun();
+  };
+  const resetReply = () => {
+    state.reply = freshReply();
   };
   const countToolCall = (id: unknown) => {
     if (typeof id === "string" && id) {
-      if (state.toolCallIds.has(id)) return;
-      state.toolCallIds.add(id);
+      if (state.run.toolCallIds.has(id)) return;
+      state.run.toolCallIds.add(id);
     }
-    state.toolCalls++;
+    state.run.toolCalls++;
   };
 
   return {
     onSessionStart(event: PiSessionStartEvent | undefined): void {
       if (!SESSION_SWITCH_REASONS.has(event?.reason ?? "")) return;
       resetRun();
-      state.lastUserText = "";
+      resetReply();
+      state.question = { text: "", allowContextFallback: true };
     },
 
     onBeforeAgentStart(event: PiBeforeAgentStartEvent | undefined): void {
       resetRun();
-      const prompt = event?.messageType === "user" ? event.prompt?.trim() : "";
-      if (prompt) state.lastUserText = prompt;
+      resetReply();
+      if (event?.messageType === "custom") {
+        state.question = { text: "", allowContextFallback: false };
+        return;
+      }
+      if (event?.messageType === "user") {
+        const prompt = event.prompt?.trim() ?? "";
+        state.question = { text: prompt, allowContextFallback: Boolean(prompt) };
+      }
     },
 
     onAgentStart(): void {
       resetRun();
+      resetReply();
     },
 
     onTurnStart(): void {
       resetReply();
-      state.autoRoutedThisRun = false;
     },
 
     onMessageEnd(event: PiMessageEndEvent | undefined): void {
       const message = event?.message;
       if (message?.role === "user") {
+        resetRun();
         const text = extractMessageText(message).trim();
-        if (!text) return;
-        state.lastUserText = text;
-        state.toolCalls = 0;
-        state.toolCallIds = new Set();
-        state.autoRoutedThisRun = false;
+        state.question = { text, allowContextFallback: Boolean(text) };
         return;
       }
       if (message?.role !== "assistant") return;
-      state.hasAssistantReply = true;
-      state.lastAssistantText = extractMessageText(message);
-      state.lastAssistantStopReason = message.stopReason;
-      state.lastAssistantError = message.errorMessage;
+      state.reply = {
+        received: true,
+        text: extractMessageText(message),
+        stopReason: message.stopReason,
+        error: message.errorMessage,
+      };
       if (Array.isArray(message.content)) {
         for (const block of message.content) if (block?.type === "toolCall") countToolCall(block.id);
       }
@@ -115,26 +132,26 @@ export function createTurnTracker() {
     },
 
     markAutoRouted(): void {
-      state.autoRoutedThisRun = true;
+      state.run.autoRouted = true;
     },
 
     getSettleSnapshot(event?: PiAgentBeforeSettleEvent): SettleSnapshot {
-      const question = state.lastUserText || latestUserText(event?.context?.contextMessages);
-      const aborted = event?.outcome === "aborted" || state.lastAssistantStopReason === "aborted";
-      const failed = state.lastAssistantStopReason === "error" || event?.outcome === "error";
+      const question = state.question.text || (state.question.allowContextFallback ? latestUserText(event?.context?.contextMessages) : null);
+      const aborted = event?.outcome === "aborted" || state.reply.stopReason === "aborted";
+      const failed = state.reply.stopReason === "error" || event?.outcome === "error";
       return {
         question,
         aborted,
-        shouldCheck: !state.autoRoutedThisRun && !aborted && state.hasAssistantReply && Boolean(question),
+        shouldCheck: !state.run.autoRouted && !aborted && state.reply.received && Boolean(question),
         receipt: {
-          body: state.lastAssistantText,
+          body: state.reply.text,
           role: "assistant",
           taskSummary: (question ?? "").slice(0, 500),
           outcome: failed ? "failed" : "succeeded",
           exitCode: failed ? 1 : 0,
-          toolCalls: state.toolCalls,
+          toolCalls: state.run.toolCalls,
           diffFiles: 0,
-          error: state.lastAssistantError,
+          error: state.reply.error,
         },
       };
     },

@@ -115,12 +115,29 @@ test("a missed user event falls back to the latest user message in the settle co
         { role: "user", content: "older question" },
         { role: "user", content: [{ type: "text", text: QUESTION }] },
         { role: "assistant", content: [{ type: "text", text: REFUSAL }] },
-        { role: "user", content: [{ type: "text", text: "   " }] },
       ],
     },
   });
   assert.equal(snapshot.question, QUESTION);
   assert.equal(snapshot.shouldCheck, true);
+});
+
+test("an empty latest user message in settle context never steals an earlier turn's question", () => {
+  const tracker = createTurnTracker();
+  tracker.onMessageEnd(assistant(REFUSAL));
+  const snapshot = tracker.getSettleSnapshot({
+    outcome: "completed",
+    context: {
+      contextMessages: [
+        { role: "user", content: QUESTION },
+        { role: "assistant", content: [{ type: "text", text: "previous answer" }] },
+        { role: "user", content: [{ type: "image" }] },
+        { role: "assistant", content: [{ type: "text", text: REFUSAL }] },
+      ],
+    },
+  });
+  assert.equal(snapshot.question, null);
+  assert.equal(snapshot.shouldCheck, false);
 });
 
 test("an aborted run never checks", () => {
@@ -147,25 +164,80 @@ test("an errored reply settles as a failed receipt carrying the error", () => {
   assert.equal(receipt.error, "HTTP 429 Too Many Requests");
 });
 
-test("auto routing is marked once per run and cleared by the next run", () => {
+test("auto routing stays marked across turn_start and clears on the next run", () => {
   const tracker = createTurnTracker();
   tracker.onBeforeAgentStart({ messageType: "user", prompt: QUESTION });
   tracker.onMessageEnd(assistant(REFUSAL));
   tracker.markAutoRouted();
   assert.equal(tracker.getSettleSnapshot().shouldCheck, false);
+  tracker.onTurnStart();
+  tracker.onMessageEnd(assistant(REFUSAL));
+  assert.equal(tracker.getSettleSnapshot().shouldCheck, false, "turn_start keeps run.autoRouted intact");
   tracker.onBeforeAgentStart({ messageType: "user", prompt: "next question" });
   tracker.onMessageEnd(assistant(REFUSAL));
   assert.equal(tracker.getSettleSnapshot().shouldCheck, true);
   assert.equal(tracker.getSettleSnapshot().question, "next question");
 });
 
-test("a custom-message run keeps the previous question", () => {
+test("an idle custom-message run clears the stale question and suppresses context fallback", () => {
   const tracker = createTurnTracker();
   tracker.onBeforeAgentStart({ messageType: "user", prompt: QUESTION });
+  tracker.onMessageEnd(user(QUESTION));
   tracker.onBeforeAgentStart({ messageType: "custom" });
   tracker.onAgentStart();
   tracker.onMessageEnd(assistant(REFUSAL));
-  assert.equal(tracker.getSettleSnapshot().question, QUESTION);
+  const snapshot = tracker.getSettleSnapshot({
+    outcome: "completed",
+    context: { contextMessages: [{ role: "user", content: QUESTION }, { role: "assistant", content: REFUSAL }] },
+  });
+  assert.equal(snapshot.question, null);
+  assert.equal(snapshot.shouldCheck, false);
+});
+
+test("an image-only user prompt clears stale state and does not steal an earlier turn's question", () => {
+  const tracker = createTurnTracker();
+  tracker.onBeforeAgentStart({ messageType: "user", prompt: QUESTION });
+  tracker.onMessageEnd(user(QUESTION));
+  tracker.onBeforeAgentStart({ messageType: "user", prompt: "" });
+  tracker.onAgentStart();
+  tracker.onTurnStart();
+  tracker.onMessageEnd({ message: { role: "user", content: [{ type: "image" }] } });
+  tracker.onMessageEnd(assistant(REFUSAL));
+  const snapshot = tracker.getSettleSnapshot({
+    outcome: "completed",
+    context: { contextMessages: [{ role: "user", content: QUESTION }, { role: "assistant", content: REFUSAL }] },
+  });
+  assert.equal(snapshot.question, null);
+  assert.equal(snapshot.shouldCheck, false);
+});
+
+test("a mid-run steer or followUp user message replaces the question and resets run counters", () => {
+  const tracker = createTurnTracker();
+  tracker.onBeforeAgentStart({ messageType: "user", prompt: QUESTION });
+  tracker.onMessageEnd(user(QUESTION));
+  tracker.onToolExecutionStart({ toolCallId: "call-1", toolName: "read" });
+  tracker.onMessageEnd(assistant(REFUSAL));
+  tracker.markAutoRouted();
+  assert.equal(tracker.getSettleSnapshot().shouldCheck, false);
+
+  const followUp = "What about outbound egress rules?";
+  tracker.onTurnStart();
+  tracker.onMessageEnd(user(followUp));
+  tracker.onMessageEnd(assistant(REFUSAL));
+  const snapshot = tracker.getSettleSnapshot({ outcome: "completed" });
+  assert.equal(snapshot.question, followUp);
+  assert.equal(snapshot.receipt.toolCalls, 0);
+  assert.equal(snapshot.shouldCheck, true);
+
+  tracker.onTurnStart();
+  tracker.onMessageEnd({ message: { role: "user", content: [{ type: "image" }] } });
+  tracker.onMessageEnd(assistant(REFUSAL));
+  const imageFollowUp = tracker.getSettleSnapshot({
+    outcome: "completed",
+    context: { contextMessages: [{ role: "user", content: followUp }] },
+  });
+  assert.equal(imageFollowUp.question, null);
+  assert.equal(imageFollowUp.shouldCheck, false);
 });
 
 test("new, resume, and fork sessions clear the stale question; reload and startup keep it", () => {

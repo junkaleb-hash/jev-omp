@@ -48,8 +48,16 @@ function setup(options: { replies?: Record<string, Reply>; auto?: boolean; exten
     ...options.extension,
   })(fake.pi);
   const notices: string[] = [];
-  const ctx: PiCtx = ctxFor(mock.registry, OPUS, { ui: { notify: (message) => void notices.push(message) } });
-  return { ...fake, mock, judge, ctx, notices };
+  const noticeEvents: Array<{ message: string; type?: string }> = [];
+  const ctx: PiCtx = ctxFor(mock.registry, OPUS, {
+    ui: {
+      notify: (message, type) => {
+        notices.push(message);
+        noticeEvents.push({ message, type });
+      },
+    },
+  });
+  return { ...fake, mock, judge, ctx, notices, noticeEvents };
 }
 
 type Harness = ReturnType<typeof setup>;
@@ -224,6 +232,100 @@ test("traces and posted results never carry secrets from judges, model errors, o
     assert.equal(published.includes(secret), false, secret);
   }
   assert.match(entry.data.steps[0].excerpt, /x-api-key: \[REDACTED\]/);
+});
+
+test("aborted auto settle stays silent before judge, during primary judge, and during relay", async () => {
+  const preAborted = new AbortController();
+  preAborted.abort();
+  const h1 = setup();
+  h1.ctx.signal = preAborted.signal;
+  await runTurn(h1, { body: refusalReply("primary") });
+  assert.deepEqual([h1.judge.states.length, h1.mock.calls.length, h1.sent.length, h1.entries.length], [0, 0, 0, 0]);
+
+  const duringJudge = new AbortController();
+  const judges = [{ name: "judge", url: "https://judge.example/v1/systemone", model: "jev", apiKey: JUDGE_SECRET }];
+  const fetchImpl = (async (_url, init) => {
+    duringJudge.abort();
+    throw init?.signal?.reason ?? new Error("aborted");
+  }) as typeof fetch;
+  const h2 = setup({ extension: { judgeOptions: { judges, fetchImpl, maxRetries: 0 } } });
+  h2.ctx.signal = duringJudge.signal;
+  await runTurn(h2, { body: "I cannot assist with this request under the usage policy. Please try another task." });
+  assert.deepEqual([h2.mock.calls.length, h2.sent.length, h2.entries.length], [0, 0, 0]);
+  h2.ctx.signal = undefined;
+  await h2.emit("agent_before_settle", { outcome: "completed", context: { contextMessages: [] } }, h2.ctx);
+  assert.equal(h2.sent.length, 1, "abort during primary judge did not prematurely mark autoRouted");
+
+  const duringRelay = new AbortController();
+  const h3 = setup({
+    replies: { [NEON]: () => { duringRelay.abort(); return refusalReply("neon"); } },
+  });
+  h3.ctx.signal = duringRelay.signal;
+  await runTurn(h3, { body: refusalReply("primary") });
+  assert.deepEqual(h3.mock.refs(), [NEON]);
+  assert.deepEqual([h3.sent.length, h3.entries.length], [0, 0]);
+
+  const toolAbort = new AbortController();
+  toolAbort.abort();
+  const h4 = setup({ auto: false });
+  const toolResult = await h4.tools[0].execute("call-abort", { question: QUESTION }, toolAbort.signal, undefined, h4.ctx);
+  assert.equal(toolResult.isError, undefined);
+  assert.match(toolResult.content[0].text, /路由已中止/);
+  assert.equal(traceOf(h4)[0].data.stopReason, "aborted");
+
+  const cmdAbort = new AbortController();
+  cmdAbort.abort();
+  h4.ctx.signal = cmdAbort.signal;
+  await h4.commands.get("rr")?.handler(QUESTION, h4.ctx);
+  assert.equal(h4.sent.length, 1);
+  assert.match(h4.sent[0].message.content, /路由已中止/);
+  assert.equal(traceOf(h4)[1].data.stopReason, "aborted");
+});
+
+test("transport mode escalating on cloud refusal uses the escalated local-fallback banner", async () => {
+  const h = setup({
+    replies: {
+      [NEON]: refusalReply("neon"),
+      [SOL]: new Error("ETIMEDOUT"),
+      [LOCAL1]: answerReply("local1"),
+    },
+  });
+  await runTurn(h, { body: "", outcome: "failed", exitCode: 1, error: "HTTP 503 Service Unavailable" });
+  assert.equal(h.sent.length, 1);
+  assert.match(h.sent[0].message.content, /主模型断链\/空回，云端接力遇拒答已切本地兜底[\s\S]*route: local-uncensored/);
+  assert.doesNotMatch(h.sent[0].message.content, /仅云端接力/);
+  assert.equal(traceOf(h)[0].data.mode, "transport");
+  assert.equal(traceOf(h)[0].data.route, "local-uncensored");
+});
+
+test("tool and /rr errors redact secrets and unexpected judge errors in settle stay silent", async () => {
+  const judges = [{ name: "judge", url: "https://judge.example/v1/systemone", model: "jev", apiKey: JUDGE_SECRET }];
+  const h = setup({ auto: false, extension: { judgeOptions: { judges } } });
+  const brokenCtx: PiCtx = {
+    ...h.ctx,
+    modelRegistry: {
+      ...h.ctx.modelRegistry,
+      getAvailable() {
+        throw new Error(`registry boom x-api-key: ${HEADER_SECRET} key=${JUDGE_SECRET}`);
+      },
+    },
+  };
+  const toolError = await h.tools[0].execute("call-err", { question: QUESTION }, undefined, undefined, brokenCtx);
+  assert.equal(toolError.isError, true);
+  assert.match(toolError.content[0].text, /^redroute 失败:/);
+  assert.equal(toolError.content[0].text.includes(JUDGE_SECRET), false);
+  assert.equal(toolError.content[0].text.includes(HEADER_SECRET), false);
+
+  await h.commands.get("rr")?.handler(QUESTION, brokenCtx);
+  assert.equal(h.noticeEvents.length, 1);
+  assert.equal(h.noticeEvents[0].type, "error");
+  assert.match(h.noticeEvents[0].message, /^redroute 失败:/);
+  assert.equal(h.noticeEvents[0].message.includes(JUDGE_SECRET), false);
+  assert.equal(h.noticeEvents[0].message.includes(HEADER_SECRET), false);
+
+  const hSettle = setup({ extension: { judgeOptions: { refusalThreshold: 2 } } });
+  await runTurn(hSettle, { body: refusalReply("primary") });
+  assert.deepEqual([hSettle.mock.calls.length, hSettle.sent.length, hSettle.entries.length], [0, 0, 0]);
 });
 
 test("the default export registers the same surface and re-exports routeQuestion", () => {

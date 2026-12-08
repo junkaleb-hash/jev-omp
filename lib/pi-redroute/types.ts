@@ -167,7 +167,7 @@ export interface RelayOptions {
   config: RedrouteConfig;
   mode?: RedrouteMode;
   judgeOptions?: ReceiptJudgeOptions;
-  /** Exact strings scrubbed from every step excerpt. */
+  /** Exact strings scrubbed from step excerpts and the returned answer. */
   secrets?: readonly string[];
   signal?: AbortSignal;
 }

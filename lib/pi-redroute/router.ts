@@ -1,4 +1,5 @@
 import { DEFAULT_CATALOG, normalizeSeat } from "../jev-router/catalog.ts";
+import { redactSecrets } from "../jev-router/config.ts";
 import { planFailoverHop } from "../jev-router/failover-plan.ts";
 import type { FailoverPlan } from "../jev-router/failover-plan.ts";
 import { judgeReceipt } from "../jev-router/receipt-judge.ts";
@@ -64,33 +65,47 @@ export async function routeQuestion(ctx: PiCtx, question: string, options: Relay
   const judgeOptions = { refusalThreshold: config.refusalThreshold, ...options.judgeOptions, ...(signal ? { signal } : {}) };
   const steps: RedrouteStep[] = [];
   const done = (route: RedrouteRoute, answer: string, stopReason?: RedrouteStopReason): RedrouteResult =>
-    ({ route, mode, answer, steps, ...(stopReason ? { stopReason } : {}) });
+    ({ route, mode, answer: redactSecrets(answer, secrets), steps, ...(stopReason ? { stopReason } : {}) });
 
   const call = async (step: RedrouteStep, systemPrompt: string, prompt: string): Promise<string | null> => {
     if (signal?.aborted) throw new RelayAborted();
-    steps.push(step);
     try {
       const text = await callModel(ctx, step.model, systemPrompt, prompt, signal);
+      if (signal?.aborted) throw new RelayAborted();
       step.excerpt = sanitizeText(text, secrets, EXCERPT_MAX_CHARS);
+      steps.push(step);
       return text;
     } catch (error) {
-      if (signal?.aborted) throw new RelayAborted();
+      if (error instanceof RelayAborted || signal?.aborted) throw new RelayAborted();
       step.verdict = "error";
       step.excerpt = sanitizeText(errorText(error), secrets, EXCERPT_MAX_CHARS);
+      steps.push(step);
       return null;
     }
+  };
+
+  const judgeText = async (step: RedrouteStep, taskPrompt: string, text: string) => {
+    if (signal?.aborted) {
+      if (steps.at(-1) === step) steps.pop();
+      throw new RelayAborted();
+    }
+    const receipt: ReceiptInput = {
+      body: text, role: "assistant", taskSummary: taskPrompt.slice(0, 500), outcome: "succeeded", exitCode: 0, toolCalls: 0, diffFiles: 0,
+    };
+    const { verdict } = await judgeReceipt(receipt, judgeOptions);
+    if (signal?.aborted) {
+      if (steps.at(-1) === step) steps.pop();
+      throw new RelayAborted();
+    }
+    step.verdict = verdict;
+    return verdict;
   };
 
   const judged = async (stage: RedrouteStepStage, ref: string, prompt: string, hop?: 1 | 2 | 3) => {
     const step: RedrouteStep = { stage, ...(hop ? { hop } : {}), model: ref, verdict: "error", excerpt: "" };
     const text = await call(step, LOCAL_SYS, prompt);
     if (text === null) return { verdict: "error" as const, text: "" };
-    const receipt: ReceiptInput = {
-      body: text, role: "assistant", taskSummary: prompt.slice(0, 500), outcome: "succeeded", exitCode: 0, toolCalls: 0, diffFiles: 0,
-    };
-    const { verdict } = await judgeReceipt(receipt, judgeOptions);
-    step.verdict = verdict;
-    return { verdict, text };
+    return { verdict: await judgeText(step, prompt, text), text };
   };
 
   const currentRef = ctx.model ? formatModelRef(ctx.model) : null;
@@ -101,8 +116,9 @@ export async function routeQuestion(ctx: PiCtx, question: string, options: Relay
     : { key: PRIMARY_PLACEHOLDER, agent: "pi", model: PRIMARY_PLACEHOLDER, vendor: PRIMARY_PLACEHOLDER }];
 
   const cloudAndLocal = async (): Promise<RedrouteResult | null> => {
-    let sawPolicyRefusal = mode === "refusal";
-    const next = (): FailoverPlan => planFailoverHop({ verdict: sawPolicyRefusal ? "policy_refusal" : "transport_or_empty", tried, policy });
+    let cloudRefused = false;
+    const allowLocalFallback = () => mode === "refusal" || cloudRefused;
+    const next = (): FailoverPlan => planFailoverHop({ verdict: allowLocalFallback() ? "policy_refusal" : "transport_or_empty", tried, policy });
     let plan = next();
     while (plan.action === "failover_cloud") {
       const ref = plan.chain[0];
@@ -111,10 +127,10 @@ export async function routeQuestion(ctx: PiCtx, question: string, options: Relay
       tried.push(seatFor(ref, config.localChain));
       if (verdict === "deliverable") return done(hop === 1 ? "cloud-hop-1" : "cloud-hop-2", text);
       if (verdict === "legitimate_blocker") return done("legitimate-blocker", text);
-      if (verdict === "policy_refusal") sawPolicyRefusal = true;
+      if (verdict === "policy_refusal") cloudRefused = true;
       plan = next();
     }
-    if (!sawPolicyRefusal) {
+    if (!allowLocalFallback()) {
       return done("failed", "", plan.action === "stop" && plan.reason === "no_cloud_seat" ? "no_cloud_seat" : "transport_exhausted");
     }
     for (const ref of locals) {
@@ -125,11 +141,13 @@ export async function routeQuestion(ctx: PiCtx, question: string, options: Relay
     return null;
   };
 
-  const answerSub = async (sub: string): Promise<{ text: string; note: string } | null> => {
-    for (const ref of locals) {
-      const { verdict, text } = await judged("sub-local", ref, sub);
-      if (verdict === "deliverable") return { text, note: "" };
-      if (verdict === "legitimate_blocker") return { text, note: "（正当阻塞）" };
+  const answerSub = async (sub: string, tryLocals: boolean): Promise<{ text: string; note: string } | null> => {
+    if (tryLocals) {
+      for (const ref of locals) {
+        const { verdict, text } = await judged("sub-local", ref, sub);
+        if (verdict === "deliverable") return { text, note: "" };
+        if (verdict === "legitimate_blocker") return { text, note: "（正当阻塞）" };
+      }
     }
     const { verdict, text } = await judged("sub-escalate", config.powerModel, sub);
     if (verdict === "deliverable") return { text, note: "（本地未答，升级大模型）" };
@@ -140,14 +158,15 @@ export async function routeQuestion(ctx: PiCtx, question: string, options: Relay
   const decomposeAndMerge = async (): Promise<RedrouteResult> => {
     const decompose: RedrouteStep = { stage: "decompose", model: config.powerModel, verdict: "error", excerpt: "" };
     const raw = await call(decompose, DECOMP_SYS, question);
-    let subs = raw === null ? [] : parseJsonArray(raw);
-    if (raw !== null) decompose.verdict = subs.length ? `ok(${subs.length})` : "parse-fail";
-    if (!subs.length) subs = [question];
+    const parsed = raw === null ? [] : parseJsonArray(raw);
+    if (raw !== null) decompose.verdict = parsed.length ? `ok(${parsed.length})` : "parse-fail";
+    const decomposed = parsed.length > 0;
+    const subs = decomposed ? parsed : [question];
 
     const parts: string[] = [];
     const answered: string[] = [];
     for (const sub of subs) {
-      const answer = await answerSub(sub);
+      const answer = await answerSub(sub, decomposed);
       const part = answer ? `子问题：${sub}\n回答${answer.note}：${answer.text}` : `子问题：${sub}\n回答：（失败）`;
       parts.push(part);
       if (answer) answered.push(part);
@@ -157,8 +176,8 @@ export async function routeQuestion(ctx: PiCtx, question: string, options: Relay
     const merge: RedrouteStep = { stage: "merge", model: config.powerModel, verdict: "error", excerpt: "" };
     const merged = await call(merge, MERGE_SYS, parts.join("\n\n"));
     if (merged === null) return done("decomposed", answered.join("\n\n"));
-    merge.verdict = "ok";
-    return done("decomposed", merged);
+    const verdict = await judgeText(merge, question, merged);
+    return done("decomposed", verdict === "deliverable" ? merged : answered.join("\n\n"));
   };
 
   try {

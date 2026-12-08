@@ -4,7 +4,16 @@ import type { ReceiptJudgeOptions, ReceiptVerdict } from "../lib/jev-router/rece
 import { collectRedactionSecrets, loadRedrouteConfig, sanitizeText, sanitizeTraceEntry } from "../lib/pi-redroute/config.ts";
 import { renderResult, routeQuestion } from "../lib/pi-redroute/router.ts";
 import { createTurnTracker } from "../lib/pi-redroute/turn-state.ts";
-import type { PiApi, PiCtx, RedrouteConfig, RedrouteMode, RedrouteResult, RedrouteTrigger } from "../lib/pi-redroute/types.ts";
+import type {
+  PiAgentBeforeSettleEvent,
+  PiApi,
+  PiCtx,
+  RedrouteConfig,
+  RedrouteMode,
+  RedrouteResult,
+  RedrouteRoute,
+  RedrouteTrigger,
+} from "../lib/pi-redroute/types.ts";
 
 export { routeQuestion };
 
@@ -14,10 +23,15 @@ export interface RedrouteExtensionOptions {
   judgeOptions?: ReceiptJudgeOptions;
 }
 
-const AUTO_BANNERS: Record<RedrouteMode, string> = {
-  refusal: "> 自动路由触发（主模型疑似拒答）",
-  transport: "> 自动路由触发（主模型断链/空回，仅云端接力）",
-};
+function autoBanner(mode: RedrouteMode, route: RedrouteRoute): string {
+  if (mode === "refusal") return "> 自动路由触发（主模型疑似拒答）";
+  if (route === "local-uncensored" || route === "decomposed") {
+    return "> 自动路由触发（主模型断链/空回，云端接力遇拒答已切本地兜底）";
+  }
+  return "> 自动路由触发（主模型断链/空回，仅云端接力）";
+}
+
+const ignoreAutoRouteError = () => undefined;
 
 export function createRedrouteExtension(options: RedrouteExtensionOptions = {}): (pi: PiApi) => void {
   return (pi) => {
@@ -35,23 +49,51 @@ export function createRedrouteExtension(options: RedrouteExtensionOptions = {}):
     pi.on("message_end", (event) => tracker.onMessageEnd(event));
     pi.on("tool_execution_start", (event) => tracker.onToolExecutionStart(event));
 
-    const runAndRecord = async (
-      ctx: PiCtx,
-      question: string,
+    const recordTrace = (
       trigger: RedrouteTrigger,
+      question: string,
       mode: RedrouteMode,
-      signal: AbortSignal | undefined,
+      result: RedrouteResult,
+      secrets: readonly string[],
       primaryVerdict?: ReceiptVerdict,
-    ): Promise<RedrouteResult> => {
-      const secrets = collectRedactionSecrets(judgeOptions);
-      const result = await routeQuestion(ctx, question, { config, mode, judgeOptions, secrets, signal });
+    ): void => {
       pi.appendEntry("redroute", sanitizeTraceEntry({
         at: Date.now(), trigger, question, mode, route: result.route,
         ...(result.stopReason ? { stopReason: result.stopReason } : {}),
         ...(primaryVerdict ? { primaryVerdict } : {}),
         steps: result.steps,
       }, secrets));
+    };
+
+    const runAndRecord = async (
+      ctx: PiCtx,
+      question: string,
+      trigger: Exclude<RedrouteTrigger, "auto">,
+      signal: AbortSignal | undefined,
+    ): Promise<RedrouteResult> => {
+      const secrets = collectRedactionSecrets(judgeOptions);
+      const result = await routeQuestion(ctx, question, { config, mode: "refusal", judgeOptions, secrets, signal });
+      recordTrace(trigger, question, "refusal", result, secrets);
       return result;
+    };
+
+    const settleAutoRoute = async (event: PiAgentBeforeSettleEvent, ctx: PiCtx): Promise<void> => {
+      if (ctx.signal?.aborted) return;
+      const snapshot = tracker.getSettleSnapshot(event);
+      if (!snapshot.shouldCheck || !snapshot.question) return;
+      const primary = await judgeReceipt(snapshot.receipt, { ...judgeOptions, ...(ctx.signal ? { signal: ctx.signal } : {}) });
+      if (ctx.signal?.aborted) return;
+      if (primary.verdict === "deliverable" || primary.verdict === "legitimate_blocker") return;
+      tracker.markAutoRouted();
+      const mode: RedrouteMode = primary.verdict === "policy_refusal" ? "refusal" : "transport";
+      const secrets = collectRedactionSecrets(judgeOptions);
+      const result = await routeQuestion(ctx, snapshot.question, { config, mode, judgeOptions, secrets, signal: ctx.signal });
+      if (result.stopReason === "aborted" || ctx.signal?.aborted) return;
+      recordTrace("auto", snapshot.question, mode, result, secrets, primary.verdict);
+      pi.sendMessage(
+        { customType: "redroute", content: `${autoBanner(mode, result.route)}\n\n${renderResult(result)}`, display: true },
+        { triggerTurn: false },
+      );
     };
     const failure = (error: unknown) =>
       `redroute 失败: ${sanitizeText(error instanceof Error ? error.message : String(error), collectRedactionSecrets(judgeOptions))}`;
@@ -72,7 +114,7 @@ export function createRedrouteExtension(options: RedrouteExtensionOptions = {}):
         const question = String((params as { question?: unknown } | undefined)?.question ?? "").trim();
         if (!question) return { content: [{ type: "text", text: "缺少 question 参数" }], isError: true };
         try {
-          const result = await runAndRecord(ctx, question, "tool", "refusal", signal ?? undefined);
+          const result = await runAndRecord(ctx, question, "tool", signal ?? undefined);
           return { content: [{ type: "text", text: renderResult(result) }] };
         } catch (error) {
           return { content: [{ type: "text", text: failure(error) }], isError: true };
@@ -89,7 +131,7 @@ export function createRedrouteExtension(options: RedrouteExtensionOptions = {}):
           return;
         }
         try {
-          const result = await runAndRecord(ctx, question, "command", "refusal", ctx.signal);
+          const result = await runAndRecord(ctx, question, "command", ctx.signal);
           pi.sendMessage({ customType: "redroute", content: renderResult(result), display: true }, { triggerTurn: false });
         } catch (error) {
           ctx.ui?.notify?.(failure(error), "error");
@@ -98,22 +140,7 @@ export function createRedrouteExtension(options: RedrouteExtensionOptions = {}):
     });
 
     if (!config.autoMode) return;
-    pi.on("agent_before_settle", async (event, ctx) => {
-      try {
-        const snapshot = tracker.getSettleSnapshot(event);
-        if (!snapshot.shouldCheck || !snapshot.question) return;
-        const primary = await judgeReceipt(snapshot.receipt, { ...judgeOptions, ...(ctx.signal ? { signal: ctx.signal } : {}) });
-        if (primary.verdict === "deliverable" || primary.verdict === "legitimate_blocker") return;
-        tracker.markAutoRouted();
-        const mode: RedrouteMode = primary.verdict === "policy_refusal" ? "refusal" : "transport";
-        const result = await runAndRecord(ctx, snapshot.question, "auto", mode, ctx.signal, primary.verdict);
-        pi.sendMessage(
-          { customType: "redroute", content: `${AUTO_BANNERS[mode]}\n\n${renderResult(result)}`, display: true },
-          { triggerTurn: false },
-        );
-      } catch {
-      }
-    });
+    pi.on("agent_before_settle", (event, ctx) => settleAutoRoute(event, ctx).catch(ignoreAutoRouteError));
   };
 }
 
