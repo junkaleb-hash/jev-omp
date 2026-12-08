@@ -116,6 +116,20 @@ test("arena-judge excluding Google rotates Sol with Opus", async () => {
   }
 });
 
+for (const input of [
+  { role: "review", waveAuthors: [opus] },
+  { role: "arena-judge", excludeVendor: "anthropic" },
+] as const) {
+  test(`${input.role} balances Sol with Neon when Opus also has an explicit seat exclusion`, async () => {
+    const router = mockRouter("substantial", choice("review"));
+    for (const expected of [sol, neon]) {
+      const decision = await router.route({ ...request, ...input, excludeSeat: opus });
+      assert.deepEqual([decision.seat.key, decision.rule], [expected, "quota"]);
+      assert.equal(decision.candidates.find(({ seat }) => seat.key === opus)?.excludedBy, "exclude-seat");
+    }
+  });
+}
+
 test("tier ledger receives seat keys, pace, per-tier namespace and mode-specific persistence", async () => {
   const picks: [string, readonly string[], readonly number[], boolean | undefined][] = [];
   const ledger: TurnLedger = {

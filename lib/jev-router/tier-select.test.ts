@@ -97,7 +97,23 @@ test("when all seats are cooling down a stale snapshot does not make its seat he
   } }, frontend);
   assert.equal(decision.steps.find(({ name }) => name === "hard-unavailable")?.status, "skipped");
   assert.equal(decision.rule, "highest-remaining");
+  assert.equal(decision.seat.key, neon);
 });
+
+for (const [label, neonQuota] of [
+  ["stale", quota(0.01, { fetchedAt: 0 })],
+  ["scope-mismatched", quota(0.90, { windows: [{ id: "week", remaining: 0.90, scope: "3p" }] })],
+] as const) {
+  test(`when all seats are cooling down fresh Opus ranks ahead of ${label} Neon`, async () => {
+    const retryAfterAt = now + 100;
+    const decision = await route({ quotaSnapshots: {
+      anthropic: quota(0.90, { retryAfterAt }),
+      "antigravity-cli": { ...neonQuota, retryAfterAt },
+      "openai-codex": quota(0.90, { retryAfterAt }),
+    } }, frontend);
+    assert.deepEqual([decision.seat.key, decision.rule], [opus, "highest-remaining"]);
+  });
+}
 
 test("bugfix combines backend and debug only below the frontend ceiling", async () => {
   const decision = await route({ role: "bugfix" }, choice("debug", { backend: 0.35, debug: 0.45, frontend: 0.10 }));
@@ -143,6 +159,12 @@ test("main-tier skips vendor exclusion if it would clear all main seats", async 
   const decision = await route({ role: "arena-judge", excludeVendor: ["anthropic", "google", "openai"] }, frontend);
   assert.equal(decision.steps.find(({ name }) => name === "exclude-vendor")?.status, "skipped");
   assert.equal(decision.seat.key, opus);
+  const afterSeatExclusion = await route({
+    role: "arena-judge", excludeVendor: ["anthropic", "google", "openai"], excludeSeat: opus,
+  }, frontend);
+  assert.equal(afterSeatExclusion.steps.find(({ name }) => name === "exclude-vendor")?.status, "skipped");
+  assert.deepEqual(afterSeatExclusion.steps.find(({ name }) => name === "primary-group")?.kept, [neon]);
+  assert.equal(afterSeatExclusion.seat.key, neon);
 });
 
 test("light selection requires a strict survivor and records step zero before tier choice", async () => {

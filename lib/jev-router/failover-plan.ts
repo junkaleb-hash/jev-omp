@@ -55,7 +55,7 @@ export function planFailoverHop({ verdict, tried, policy, pureBackend, unavailab
   }
   const order = pureBackend
     ? [policy.backendPrimary, policy.backendFallback, ...policy.primary]
-    : [...policy.primary, policy.backendPrimary];
+    : [...policy.primary, policy.backendPrimary, policy.backendFallback];
   const remaining = order.filter((seat): seat is NormalizedSeat => seat !== null && !excluded.has(seat.key));
   const chain = [
     ...remaining.filter(({ vendor }) => !excludeVendor.has(vendor)),

@@ -98,6 +98,8 @@ export function selectTier(options: TierOptions) {
   };
 
   let filterRule: FilterRule | undefined;
+  const crossVendorRole = isCrossVendorTierRole(request.role);
+  let primaryCrossVendorExcluded = false;
   for (const [name, keep] of stepZero) {
     const next = active.filter(keep);
     if (!next.some(({ seat }) => tierOrder.has(seat))) {
@@ -105,6 +107,10 @@ export function selectTier(options: TierOptions) {
       narrow(name, active, "The step would remove every candidate in the selected tier.");
     } else {
       if (active.some((candidate) => tierOrder.has(candidate.seat) && !next.includes(candidate))) filterRule = name;
+      if (crossVendorRole && (name === "exclude-vendor" || name === "avoid-wave-authors")
+        && candidates.some((candidate) => policy.primary.includes(candidate.seat) && !keep(candidate))) {
+        primaryCrossVendorExcluded = true;
+      }
       narrow(name, next);
     }
   }
@@ -130,8 +136,6 @@ export function selectTier(options: TierOptions) {
     narrow(rule, [picked]);
   } else {
     if (!useLight) {
-      const primaryCrossVendorExcluded = isCrossVendorTierRole(request.role) && candidates.some(({ seat, excludedBy }) =>
-        policy.primary.includes(seat) && (excludedBy === "avoid-wave-authors" || excludedBy === "exclude-vendor"));
       const primaryGroup = inTier.filter(({ seat }) => policy.primary.includes(seat)
         || (primaryCrossVendorExcluded && seat === policy.backendPrimary));
       group = primaryGroup.length ? primaryGroup : inTier;
@@ -139,7 +143,7 @@ export function selectTier(options: TierOptions) {
     }
     const healthy = group.filter(({ health }) => !health.tight);
     if (healthy.length === 0) {
-      const best = group.reduce((a, b) => b.health.remaining > a.health.remaining ? b : a);
+      const best = group.reduce((a, b) => (b.health.remaining ?? -Infinity) > (a.health.remaining ?? -Infinity) ? b : a);
       rule = "highest-remaining";
       narrow(rule, [best]);
     } else {

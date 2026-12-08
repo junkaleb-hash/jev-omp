@@ -52,6 +52,17 @@ test("non-backend refusal from Neon offers Opus and Sol in order", () => {
   });
 });
 
+test("a non-backend cloud hop includes a backend fallback outside primary", () => {
+  const customPolicy = parseTierPolicy({
+    mainTier: { ...DEFAULT_TIER_POLICY.mainTier, primary: [DEFAULT_TIER_POLICY.mainTier.primary[0]] },
+  }, DEFAULT_CATALOG);
+  assert.deepEqual(planFailoverHop({ ...refusal, policy: customPolicy, pureBackend: false, tried: [opus, sol] }), {
+    action: "failover_cloud", hop: 2,
+    route: { excludeSeat: [opus, sol], excludeVendor: ["anthropic", "openai"], failover: true },
+    chain: [neon],
+  });
+});
+
 for (const [label, role, kind, plan] of [
   ["review hop one", "review", "review", planFailoverHop({ ...refusal, tried: [neon] })],
   ["unavailable Neon", "feature", "backend", planFailoverHop({
