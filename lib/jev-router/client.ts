@@ -239,7 +239,10 @@ export class ChainJudgeClient implements JudgeClient {
       if (remaining <= 0 || signal?.aborted) break;
       const linksLeft = links.length - index;
       const fairCap = budget <= 3500 ? Math.floor(remaining * 0.65) : Math.max(2500, Math.floor(budget * 0.65));
-      const cap = linksLeft > 1 ? Math.min(fairCap, remaining - Math.min(250, remaining / linksLeft)) : remaining;
+      const share = links.length > 2
+        ? Math.floor(remaining * (linksLeft === 2 ? 0.65 : Math.max(0.4, 1 / linksLeft + 0.15)))
+        : Math.min(fairCap, remaining - Math.min(250, remaining / linksLeft));
+      const cap = linksLeft > 1 ? share : remaining;
       const signals = [totalSignal, AbortSignal.timeout(Math.max(1, Math.floor(cap)))];
       if (signal) signals.push(signal);
       const call = await link.decideWithin(state, questions, AbortSignal.any(signals), Math.min(deadline, performance.now() + cap));

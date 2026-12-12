@@ -66,6 +66,40 @@ test("a hung primary cannot take the backup judge's share of the total timeout",
   assert.ok(result.ms < 700, `total call took ${result.ms}ms`);
 });
 
+test("two hung judges leave the third a real share of the total timeout", async () => {
+  const budget = 3600;
+  const third = 652; // 3600 ms less 48.3% for the first judge, less 65% of the rest for the second.
+  let left = 0;
+  const started = performance.now();
+  const client = new ChainJudgeClient(["one", "two", "three"].map((name) => ({ ...endpoint, name, url: `https://${name}.example/` })), {
+    timeoutMs: budget,
+    fetchImpl: mockFetch(async (url) => {
+      if (!String(url).includes("three")) return new Promise(() => {});
+      left = budget - (performance.now() - started);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      return success();
+    }),
+  });
+  const { judgeUsed, attempts } = await client.decide(".", questions);
+  assert.equal(judgeUsed, "three");
+  assert.deepEqual(attempts.map(({ errorCode }) => errorCode), ["timeout", "timeout", undefined]);
+  assert.ok(Math.abs(left - third) < 150, `the third judge had ${left}ms left, expected about ${third}ms`);
+});
+
+test("the first of five judges gets at least forty percent and two judges keep their split", async () => {
+  const firstShare = async (count: number, timeoutMs: number) => {
+    const names = Array.from({ length: count }, (_, i) => `judge${i}`);
+    const client = new ChainJudgeClient(names.map((name) => ({ ...endpoint, name, url: `https://${name}.example/` })), {
+      timeoutMs, fetchImpl: mockFetch((url) => String(url).includes("judge0") ? new Promise(() => {}) : success()),
+    });
+    return (await client.decide(".", questions)).attempts[0].ms;
+  };
+  const five = await firstShare(5, 1000);
+  assert.ok(five >= 390 && five < 500, `the first of five judges had ${five}ms`);
+  const two = await firstShare(2, 500);
+  assert.ok(two >= 240 && two < 315, `the first of two judges had ${two}ms`);
+});
+
 test("network and malformed responses produce explicit redacted attempt errors", async () => {
   const network = new SystemOneClient(endpoint, { fetchImpl: mockFetch(() => { throw new Error(endpoint.apiKey); }) });
   const networkResult = await network.decide(".", questions);
