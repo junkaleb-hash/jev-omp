@@ -1,3 +1,4 @@
+import { measuredQuota } from "./types.ts";
 import type { QuotaFetchResult, QuotaSnapshot, QuotaSourceAdapter, QuotaWindow } from "./types.ts";
 
 const number = (value: string | null | undefined): number | undefined => {
@@ -110,6 +111,12 @@ export function createRateLimitHeaderAdapter(options: { id?: string; providers?:
         readings.set(provider, parsed);
       }
       return parsed;
+    },
+    clearCooldown(provider) {
+      const reading = readings.get(provider);
+      const measured = reading && measuredQuota(reading);
+      if (measured) readings.set(provider, measured);
+      else readings.delete(provider);
     },
     fetch(context) {
       const result: QuotaFetchResult = Object.create(null);

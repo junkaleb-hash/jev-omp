@@ -25,6 +25,7 @@ export function parseSeatFallbacks(
   const chains = new Map<string, readonly SeatSpec[]>();
   for (const [primary, value] of Object.entries(map ?? {})) {
     const chain: readonly SeatSpec[] = Array.isArray(value) ? value : [value];
+    if (!chain.length) continue;
     chains.set(primary, Array.from(chain, (seat) => {
       validateSeat(seat);
       return { ...seat, efforts: seat.efforts && [...seat.efforts] };
@@ -90,7 +91,7 @@ export function applySeatFallbacks(
   );
   const replaced = seats.map((seat) => {
     const chain = standIns.get(seat);
-    if (!chain?.length) return seat;
+    if (!chain) return seat;
     const status = exhaustion(seat);
     if (!status.exhausted) return seat;
     const standIn = chain.find((candidate) => !occupied.has(candidate.key)

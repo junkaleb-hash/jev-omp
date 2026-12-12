@@ -130,6 +130,20 @@ test("a quota retry can replace its excluded primary before ranking", async () =
   assert.ok(decision.candidates.every(({ seat }) => seat.key !== neonKey));
 });
 
+test("a primary whose short cooldown expired is measured again before it gets work", async () => {
+  for (const left of [0.02, 0.8]) {
+    let clock = now;
+    const store = new QuotaStore({ now: () => clock, adapters: [{
+      id: "meter", providers: [agyPool], standard: "provider-cli",
+      fetch: () => ({ [agyPool]: { fetchedAt: clock, windows: [{ id: "week", remaining: left }] } }),
+    }] });
+    store.recordCooldown(agyPool, now + 30_000);
+    clock += 31_000;
+    const decision = await createJevRouter({ ...options(), quotaStore: store }).route({ ...request, now: clock });
+    assert.equal(decision.seat.key, left === 0.02 ? ultraKey : neonKey);
+  }
+});
+
 test("a stale cooldown on a standby uses the next chain entry or returns to the ordinary pool", async () => {
   const live = liveStore(reading(0));
   live.store.recordCooldown(ultraPool, now + 100, 0);
@@ -268,7 +282,7 @@ test("default chains and threshold can be independently replaced per request", a
   assert.equal((await router.route(input)).seat.key, ultraKey);
   assert.equal((await router.route({ ...input, seatFallbacks: { [neonKey]: other } })).seat.key, otherKey);
   assert.equal((await router.route({ ...input, seatFallbackThreshold: 0.07 })).seat.key, neonKey);
-  const replacements: SeatFallbackMap[] = [{}, { unrelated: ultra }];
+  const replacements: SeatFallbackMap[] = [{}, { unrelated: ultra }, { [neonKey]: [] }];
   for (const seatFallbacks of replacements) {
     const off = await router.route({ ...input, seatFallbacks });
     assert.equal(off.seat.key, neonKey);

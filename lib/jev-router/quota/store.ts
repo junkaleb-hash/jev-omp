@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { delay, readState, tryFileLock, waitForFileLock, writeState } from "../file-state.ts";
 import type { FileLock } from "../file-state.ts";
 import { quotaError } from "./provider-io.ts";
-import { copyQuotaSnapshot, isQuotaSnapshot } from "./types.ts";
+import { copyQuotaSnapshot, isQuotaSnapshot, measuredQuota } from "./types.ts";
 import type { QuotaCacheEntry, QuotaCacheFile, QuotaFetchError, QuotaFetchResult, QuotaSnapshot, QuotaSourceAdapter } from "./types.ts";
 
 export interface QuotaStoreOptions {
@@ -68,8 +68,9 @@ function mergeSnapshots(existing: QuotaSnapshot | undefined, incoming: QuotaSnap
   if (!existing) return next;
   const byId = new Map(existing.windows.map((window) => [window.id, { ...window }]));
   for (const window of next.windows) byId.set(window.id, { ...window });
+  const measured = [existing, next].filter(measuredQuota);
   return {
-    fetchedAt: Math.max(existing.fetchedAt, next.fetchedAt),
+    fetchedAt: Math.max(...(measured.length ? measured : [existing, next]).map(({ fetchedAt }) => fetchedAt)),
     windows: [...byId.values()],
     retryAfterAt: laterRetry(existing, next, now),
   };
@@ -178,12 +179,11 @@ export class QuotaStore {
 
   clearCooldown(provider: string): void {
     this.commit(provider, (entry) => {
-      const snapshot = entry?.snapshot;
-      if (!snapshot) return entry;
-      const windows = snapshot.windows.filter(({ id }) => id !== "cooldown" && id !== "retry-after");
-      if (snapshot.retryAfterAt === undefined && windows.length === snapshot.windows.length) return entry;
-      return windows.length ? { ...entry, snapshot: { fetchedAt: snapshot.fetchedAt, windows } } : undefined;
+      if (!entry?.snapshot) return entry;
+      const snapshot = measuredQuota(entry.snapshot);
+      return snapshot && { ...entry, snapshot };
     }, true);
+    for (const adapter of this.registry.values()) adapter.clearCooldown?.(provider);
   }
 
   private commit(provider: string, update: (entry: QuotaCacheEntry | undefined) => QuotaCacheEntry | undefined, required: boolean) {
@@ -290,7 +290,7 @@ export class QuotaStore {
     const entry = this.data[provider];
     if (entry?.lastErrorAt !== undefined && now - entry.lastErrorAt < (this.options.errorBackoffMs ?? 60_000)) return false;
     if (entry?.lastErrorAt !== undefined) return true;
-    if (!entry?.snapshot) return true;
+    if (!entry?.snapshot || !measuredQuota(entry.snapshot)) return true;
     const age = now - entry.snapshot.fetchedAt;
     return age >= interval(this.options.cacheTtlMs, provider, 120_000) || age > interval(this.options.maxAgeMs, provider, 900_000);
   }
@@ -362,15 +362,15 @@ export class QuotaStore {
         this.load();
         const committedAt = now();
         for (const [provider, change] of Object.entries(changes)) {
+          const current = this.data[provider];
           const incoming = change.snapshot;
           if (!incoming) {
-            this.data[provider] = { ...this.data[provider], ...change };
+            this.data[provider] = { ...current, ...change };
             continue;
           }
-          const current = this.invalidate.has(provider) ? undefined : this.data[provider];
           const existing = current?.snapshot;
           const retryAfterAt = laterRetry(existing, incoming, committedAt);
-          this.data[provider] = existing && existing.fetchedAt > incoming.fetchedAt
+          this.data[provider] = existing && measuredQuota(existing) && !this.invalidate.has(provider) && existing.fetchedAt > incoming.fetchedAt
             ? { ...current, snapshot: { ...existing, retryAfterAt } }
             : { ...change, snapshot: { ...incoming, retryAfterAt } };
         }
