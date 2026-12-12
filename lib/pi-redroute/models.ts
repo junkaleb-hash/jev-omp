@@ -10,7 +10,7 @@ export const FLAGSHIP_MODEL_PRIORITY: readonly string[] = [
   "gpt-6.2-sol",
   "claude-opus-5",
   "claude-opus-4.8",
-  "gpt-6.2-astra",
+  "gpt-6.3-astra",
   "claude-fable-5-2",
   "claude-sonnet-5-5",
   "gemini-4-carbon",

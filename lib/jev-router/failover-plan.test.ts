@@ -86,7 +86,7 @@ for (const [label, role, kind, plan] of [
 }
 
 test("cloud hop two stably prefers new vendors and keeps remaining tried vendors in the chain", () => {
-  const alternateOpenAI = { key: "openai-backup", agent: "codex", model: "gpt-6.2-astra" };
+  const alternateOpenAI = { key: "openai-backup", agent: "codex", model: "gpt-6.3-astra" };
   const customPolicy = parseTierPolicy({
     mainTier: { primary: [alternateOpenAI, ...DEFAULT_TIER_POLICY.mainTier.primary] },
   }, DEFAULT_CATALOG);

@@ -30,7 +30,7 @@ export const DEFAULT_CATALOG: Catalog = {
     "claude-sonnet-5-5": model("sonnet", [4, 3, 3, 3, 3, 4], 10),
     "claude-haiku-5-5": model("haiku", [2, 2, 2, 2, 3, 2], 0.5),
     "gpt-6.2-sol": model("sol", [3, 5, 5, 5, 4, 4], null),
-    "gpt-6.2-astra": model("astra", [3, 4, 4, 4, 4, 4], null),
+    "gpt-6.3-astra": model("astra", [3, 4, 4, 4, 4, 4], null),
     "gpt-6.1-terra": model("terra", [3, 3, 3, 3, 3, 3], null),
     "gemini-4-neon": model("neon", [4, 4, 5, 5, 4, 4], 15),
     "gemini-4-carbon": model("carbon", [3, 3, 3, 3, 3, 3], 20),
