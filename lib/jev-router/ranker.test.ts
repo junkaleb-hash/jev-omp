@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DEFAULT_CATALOG, MemoryLedger, expectedCapability, normalizeSeat, rankCandidates } from "./index.ts";
+import { DEFAULT_CATALOG, MemoryLedger, expectedCapability, inferModelFamily, normalizeSeat, rankCandidates } from "./index.ts";
 import type { QuotaSnapshot, RankOptions, SeatSpec } from "./index.ts";
 import { seats } from "./test-fixtures.ts";
 
@@ -115,4 +115,104 @@ test("excludeVendor applies directly and same-pool tie favors higher capability"
   assert.equal(samePool.picked.key, "fable");
   assert.equal(samePool.candidates.find((c) => c.seat.key === "fable")?.weight, 1);
   assert.equal(samePool.candidates.find((c) => c.seat.key === "opus")?.weight, 0);
+});
+
+test("model families match across channels, vendors, letter case and effort suffixes", () => {
+  for (const [model, family] of [
+    ["deepseek-v4.1-flash", "deepseek"], ["opencode-go/deepseek-v4.1-flash", "deepseek"],
+    ["commandcode/deepseek/deepseek-v4.1-flash", "deepseek"], ["meta/muse-ember-1.1:free", "muse"],
+    ["GLM-5.3", "glm"], ["glm-5.3-high", "glm"], ["claude-opus-5-5", "claude"], ["gpt-6.2-sol", "gpt"],
+    ["gemini-4-neon", "gemini"], ["acme/novel-9-mini", "novel"], ["solo:free", "solo"], ["deepseek", "deepseek"],
+  ]) {
+    assert.equal(inferModelFamily(model), family, model);
+    assert.equal(inferModelFamily({ agent: "pi", model }), family, model);
+  }
+});
+
+const subscription = (key: string, quotaPool: string, model: string): SeatSpec => ({ key, agent: "pi", model, quotaPool, billingModel: "subscription" });
+const deepseekGo = subscription("deepseek-go", "opencode-go", "opencode-go/deepseek-v4.1-flash");
+const deepseekOne = subscription("deepseek-1", "commandcode", "commandcode/deepseek/deepseek-v4.1-flash");
+const deepseekTwo = subscription("deepseek-2", "commandcode-2", "commandcode-2/deepseek/deepseek-v4.1-flash");
+const muse = subscription("muse", "meta", "meta/muse-ember-1.1:free");
+const glm = subscription("glm", "zhipu", "zhipu/GLM-5.3");
+const light = [deepseekGo, deepseekOne, deepseekTwo, muse, glm];
+const research = (inputs: SeatSpec[], options: Parameters<typeof rank>[1]) => rank(inputs, { kind: "research", ...options });
+
+test("an avoided family yields to the others by name or by model id", () => {
+  for (const avoidModelFamily of ["deepseek", "DeepSeek", "opencode-go/deepseek-v4.1-flash", ["glm", "deepseek-v4.1-flash"]]) {
+    const result = research([deepseekGo, muse, glm], { avoidModelFamily });
+    assert.notEqual(result.picked.key, "deepseek-go");
+    assert.equal(result.candidates.find(({ seat }) => seat.key === "deepseek-go")?.excludedBy, "avoid-model-family");
+  }
+  assert.equal(research([deepseekGo, muse, glm], { avoidModelFamily: ["glm", "deepseek"] }).rule, "avoid-model-family");
+});
+
+test("avoiding the only family left never blocks the call", () => {
+  const only = research([deepseekGo], { avoidModelFamily: "deepseek" });
+  assert.equal(only.picked.key, "deepseek-go");
+  assert.equal(only.steps.find(({ name }) => name === "avoid-model-family")?.status, "skipped");
+  const othersHeld = research([deepseekGo, muse], { avoidModelFamily: "deepseek", quotaSnapshots: { meta: quota(0) } });
+  assert.equal(othersHeld.picked.key, "deepseek-go");
+});
+
+test("requests without a family preference keep their trace and turn order", () => {
+  const names = (options: Parameters<typeof rank>[1]) => research(light, options).steps.map(({ name }) => name);
+  for (const options of [{}, { avoidModelFamily: [] }, { diversifyFamily: false }]) {
+    assert.ok(!names(options).some((name) => name.includes("family")));
+  }
+  const ledger = new MemoryLedger();
+  assert.equal(research(light, { ledger, ledgerKey: "light" }).picked.key, "deepseek-go");
+  assert.equal(ledger.pick("light", light.map(({ quotaPool }) => quotaPool!), [1, 1, 1, 1, 1]), "commandcode");
+  assert.equal(research(light, { ledger, ledgerKey: "light" }).picked.key, "deepseek-2");
+});
+
+test("diversified calls cover every family and use the DeepSeek pool with the highest pace", () => {
+  const ledger = new MemoryLedger();
+  const quotaSnapshots = { "opencode-go": quota(0.97), commandcode: quota(1, 0.8), "commandcode-2": quota(1), meta: quota(1), zhipu: quota(1) };
+  const turns = Array.from({ length: 3 }, () => research(light, { ledger, ledgerKey: "light", diversifyFamily: true, quotaSnapshots }));
+  assert.deepEqual(turns.map(({ picked }) => picked.key), ["deepseek-1", "muse", "glm"]);
+  assert.equal(turns.find(({ picked }) => picked.key === "deepseek-1")?.rule, "quota");
+  assert.equal(turns.find(({ picked }) => picked.key === "muse")?.rule, "model-family");
+});
+
+test("a minor share of a family's weakest kind does not end its turns", () => {
+  const families = (options: Parameters<typeof rank>[1]) => {
+    const ledger = new MemoryLedger();
+    const inputs = [deepseekGo, muse, glm];
+    return Array.from({ length: 3 }, () => rank(inputs, { ledger, ...options }).picked.key).sort();
+  };
+  const mixed = { kind: "research", probabilities: { research: 0.8, backend: 0.08, review: 0.12 } };
+  const all = ["deepseek-go", "glm", "muse"];
+  assert.deepEqual(families({ ...mixed, diversifyFamily: true }), all);
+  assert.deepEqual(families({ degraded: true, diversifyFamily: true }), all);
+  assert.ok(!families(mixed).includes("deepseek-go"));
+  const reviewing = { kind: "review", probabilities: { review: 0.9, research: 0.1 } };
+  assert.ok(!families({ ...reviewing, diversifyFamily: true }).includes("deepseek-go"));
+});
+
+test("pools of one family share its turns even when another family has pools of its own", () => {
+  const ledger = new MemoryLedger();
+  const glmTwo = subscription("glm-2", "zhipu-2", "zhipu-2/glm-5.3");
+  const counts: Record<string, number> = {};
+  for (let turn = 0; turn < 24; turn++) {
+    const { key } = research([deepseekGo, deepseekOne, deepseekTwo, glm, glmTwo], { ledger, ledgerKey: "light", diversifyFamily: true }).picked;
+    counts[key] = (counts[key] ?? 0) + 1;
+  }
+  assert.deepEqual(counts, { "deepseek-go": 4, "deepseek-1": 4, "deepseek-2": 4, glm: 6, "glm-2": 6 });
+});
+
+test("a dry run of a diversified pick does not use up the family's turn", () => {
+  const ledger = new MemoryLedger();
+  const turn = (persist: boolean) => research([muse, glm], { ledger, diversifyFamily: true, persist }).picked.key;
+  assert.deepEqual([turn(false), turn(false), turn(true), turn(true)], ["muse", "muse", "muse", "glm"]);
+});
+
+test("an expiring pool is spent before families rotate", () => {
+  const ledger = new MemoryLedger();
+  const quotaSnapshots = { commandcode: quota(0.9, 0.5), "commandcode-2": quota(1), meta: quota(1), zhipu: quota(1) };
+  for (let turn = 0; turn < 3; turn++) {
+    const result = research(light, { ledger, diversifyFamily: true, quotaSnapshots });
+    assert.equal(result.picked.key, "deepseek-1");
+    assert.equal(result.rule, "quota-tier");
+  }
 });

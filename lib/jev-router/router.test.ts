@@ -150,6 +150,38 @@ test("review queries quota before excluding authors when the only non-author is 
   assert.equal(decision.candidates.find(({ seat }) => seat.key === "neon")?.quota.tier, "held");
 });
 
+test("an avoided family is refreshed and picked when the only other seat is held", async () => {
+  const now = Date.now();
+  const router = createJevRouter({
+    ...options, fetchImpl: responder({}),
+    quotaAdapters: [createStaticQuotaAdapter({
+      "openai-codex": { fetchedAt: now, windows: [{ id: "week", remaining: 0.9 }] },
+      "antigravity-cli": { fetchedAt: now, windows: [{ id: "week", remaining: 0 }] },
+    })],
+  });
+  const decision = await router.route({
+    brief: "Summarize the docs", seats: seats.map((seat) => ({ ...seat, efforts: ["high"] })), avoidModelFamily: "gpt", now,
+  });
+  expectState(decision, "single");
+  assert.equal(decision.seat.key, "sol");
+  assert.equal(decision.quota.byPool["openai-codex"]?.windows[0].remaining, 0.9);
+});
+
+test("routed calls rotate across families only when asked", async () => {
+  const router = createJevRouter({ ...options, fetchImpl: responder({ kind: choice("research") }) });
+  const light = ["opencode-go/deepseek-v4.1-flash", "commandcode/deepseek-v4.1-flash", "meta/muse-ember-1.1"].map((model) => (
+    { key: model, agent: "pi", model, efforts: ["high"], billingModel: "subscription" as const }));
+  const turns = async (diversifyFamily?: boolean) => {
+    const picked: string[] = [];
+    for (let turn = 0; turn < 2; turn++) {
+      picked.push((await router.route({ ...request, seats: light, ledgerKey: `turns-${diversifyFamily}`, diversifyFamily })).seat.vendor);
+    }
+    return picked;
+  };
+  assert.deepEqual(await turns(), ["deepseek", "deepseek"]);
+  assert.deepEqual(await turns(true), ["deepseek", "meta"]);
+});
+
 test("shadow surfaces degradation on the live choice while keeping the static selection", async () => {
   const decision = await routeTask({ ...request, jevMode: "shadow" }, { ...options, fetchImpl: responder({ kind: flat }) });
   expectState(decision, "shadow");

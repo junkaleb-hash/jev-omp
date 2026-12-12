@@ -2,6 +2,7 @@ export * from "./types.ts";
 export * from "./catalog.ts";
 export * from "./config.ts";
 export * from "./client.ts";
+export * from "./judge-cooldown.ts";
 export * from "./classifier.ts";
 export * from "./ledger.ts";
 export * from "./quota/index.ts";

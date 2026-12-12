@@ -97,7 +97,7 @@ export function createClaudeQuotaAdapter(options: ClaudeQuotaOptions = {}): Quot
       return { [provider]: token
         ? await getJson(options, "https://api.anthropic.com/api/oauth/usage", {
           Authorization: `Bearer ${token}`, "anthropic-beta": "oauth-2025-04-20", "User-Agent": "claude-code/2.1.0",
-        }, signal, (value) => parseUsage(value, context?.now ?? Date.now()))
+        }, signal, (value) => parseUsage(value, context?.now ?? Date.now()), context?.now)
         : quotaError(signal.aborted ? "timeout" : "unavailable", "Claude OAuth credential is unavailable.") };
     },
   };

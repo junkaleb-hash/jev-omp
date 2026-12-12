@@ -1,4 +1,4 @@
-import { catalogEntry, expectedCapability } from "./catalog.ts";
+import { catalogEntry, expectedCapability, inferModelFamily } from "./catalog.ts";
 import { MemoryLedger } from "./ledger.ts";
 import type { TurnLedger } from "./ledger.ts";
 import { DEFAULT_QUOTA_POLICY, summarizeStanding } from "./quota/balance.ts";
@@ -10,7 +10,8 @@ export const DEFAULT_RANKING_POLICY: RankingPolicy = {
   minQualifiedCapability: 3, fallbackCapabilityTolerance: 0.35, compareSubscriptionPrice: false,
 };
 
-type Filters = Pick<RouteRequest, "excludeSeat" | "excludeVendor" | "role" | "crossVendorJudge" | "failover" | "waveAuthors" | "effort">;
+type Filters = Pick<RouteRequest,
+  "excludeSeat" | "excludeVendor" | "role" | "crossVendorJudge" | "failover" | "waveAuthors" | "effort" | "avoidModelFamily" | "diversifyFamily">;
 export interface RankOptions extends Filters {
   seats: readonly NormalizedSeat[];
   catalog: Catalog;
@@ -42,6 +43,8 @@ function filter(options: Filters & { kind?: string | null }, current: () => Cand
     && nonAuthors.some((candidate) => candidate.quota.tier !== "held");
   apply("avoid-wave-authors", (candidate) => !avoidAuthors || !authors.has(candidate.seat.key));
   apply("held-quota", (candidate) => candidate.quota.tier !== "held");
+  const families = set([...set(options.avoidModelFamily)].map(inferModelFamily));
+  if (families.size) apply("avoid-model-family", (candidate) => !families.has(inferModelFamily(candidate.seat)));
 }
 
 function pipeline(options: RankOptions) {
@@ -93,7 +96,9 @@ export function rankCandidates(options: RankOptions): {
   const gap = unknownKind ? Math.max(tolerance, policy.quotaReliefCapabilityGap) : policy.quotaReliefCapabilityGap;
   const best = Math.max(...current().map((candidate) => candidate.capability));
   const floor = Math.max(best - gap, best >= policy.minQualifiedCapability ? policy.minQualifiedCapability : -Infinity);
-  apply("capability-floor", (candidate) => candidate.capability >= floor);
+  // Rotating families count as equals within the tie tolerance, or any share of a family's weakest kind would end its turns.
+  const slack = options.diversifyFamily ? tolerance : 0;
+  apply("capability-floor", (candidate) => candidate.capability >= floor - slack);
 
   const healthy = (candidate: CandidateTrace) => candidate.quota.tier === "healthy" || candidate.quota.tier === "unknown";
   const surplus = (candidate: CandidateTrace) => candidate.quota.tier === "surplus" && candidate.capability >= best - policy.surplusCapabilityGap;
@@ -128,6 +133,21 @@ export function rankCandidates(options: RankOptions): {
     apply("price", () => true, "Metered prices are incomplete.");
   }
 
+  const ledger = options.ledger ?? new MemoryLedger();
+  let ledgerKey = options.ledgerKey ?? options.role ?? "default";
+  if (options.diversifyFamily) {
+    const paces = new Map<string, number>();
+    for (const { seat, quota } of current()) {
+      const family = inferModelFamily(seat);
+      paces.set(family, Math.max(paces.get(family) ?? 0, quota.pace));
+    }
+    if (paces.size > 1) {
+      const family = ledger.pick(`${ledgerKey}:family`, [...paces.keys()], [...paces.values()], { persist: options.persist });
+      apply("model-family", (candidate) => inferModelFamily(candidate.seat) === family, "Rotate across model families.");
+      ledgerKey += `:family:${family}`;
+    }
+  }
+
   const groups = new Map<string, CandidateTrace[]>();
   for (const candidate of current()) {
     const key = candidate.quota.subscriptionKey;
@@ -144,9 +164,8 @@ export function rankCandidates(options: RankOptions): {
     return weight;
   });
   const tieRule = keys.length > 1 ? "quota" : "order";
-  const ledger = options.ledger ?? new MemoryLedger();
   const selected = tieRule === "quota"
-    ? ledger.pick(options.ledgerKey ?? options.role ?? "default", keys, weights, { persist: options.persist })
+    ? ledger.pick(ledgerKey, keys, weights, { persist: options.persist })
     : keys[0];
   const picked = groups.get(selected)?.[0] ?? current()[0];
   const narrowed = current().length === 1;

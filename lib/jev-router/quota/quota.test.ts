@@ -2,11 +2,14 @@ import assert from "node:assert/strict";
 import { existsSync, writeFileSync, utimesSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { DEFAULT_CATALOG, normalizeSeat } from "../catalog.ts";
+import { rankCandidates } from "../ranker.ts";
+import { createJevRouter } from "../router.ts";
 import { fixtureDir } from "../test-fixtures.ts";
 import {
-  QuotaStore, classifyTier, createJsonFileQuotaAdapter, createRateLimitHeaderAdapter, createStaticQuotaAdapter,
-  openPlace, parseAnthropicRateLimitHeaders, parseOpenAiRateLimitHeaders, parseStandardRateLimitHeaders,
-  standingOf, subscriptionKeyFor, summarizeStanding, windowsForModel,
+  DEFAULT_QUOTA_POLICY, QuotaStore, classifyTier, createJsonFileQuotaAdapter, createRateLimitHeaderAdapter, createStaticQuotaAdapter,
+  isQuotaSnapshot, openPlace, parseAnthropicRateLimitHeaders, parseOpenAiRateLimitHeaders, parseStandardRateLimitHeaders,
+  resolveProviderSetting, standingOf, subscriptionKeyFor, summarizeStanding, windowsForModel,
 } from "./index.ts";
 import type { QuotaSnapshot, QuotaSourceAdapter } from "./index.ts";
 
@@ -428,4 +431,214 @@ test("a refresh preserves cooldown writes made while its adapter is running", as
     assert.equal(reading.retryAfterAt, writeCooldown ? now + 100 : undefined);
     assert.equal(reading.windows[0].id, "week");
   }
+});
+
+const HOUR = 3_600_000;
+
+test("provider settings prefer the exact pool, then the family wildcard, then the family", () => {
+  const values = { "commandcode-2": 1, "commandcode-*": 2, commandcode: 3, "opencode-go": 4 };
+  const resolve = (pool: string, from: Record<string, number> = values) => resolveProviderSetting(from, pool, 9);
+  assert.deepEqual(["commandcode-2", "commandcode-3", "commandcode_4", "opencode-go", "commandcodex", "toString"].map((pool) => resolve(pool)),
+    [1, 2, 2, 4, 9, 9]);
+  assert.equal(resolve("commandcode-3", { commandcode: 3 }), 3);
+  assert.equal(resolveProviderSetting(undefined, "commandcode", 9), 9);
+});
+
+test("a six-hour pool stays fresh while other pools still expire after fifteen minutes", () => {
+  const policy = { ...DEFAULT_QUOTA_POLICY, providerMaxAgeMs: { "opencode-go": 6 * HOUR, commandcode: 6 * HOUR } };
+  const stale = (pool: string, age: number) => summarizeStanding(pool, "model", snapshot(now - age), policy, now).stale;
+  for (const pool of ["opencode-go", "commandcode", "commandcode-2"]) {
+    assert.equal(stale(pool, 2 * HOUR), false);
+    assert.equal(stale(pool, 6 * HOUR + 1), true);
+  }
+  assert.equal(stale("anthropic", 2 * HOUR), true);
+});
+
+test("Command Code accounts keep no reserve unless the caller sets one", () => {
+  const low = { fetchedAt: now, windows: [{ id: "monthly", remaining: 0.08, durationMs: 100, resetsAt: now + 100 }] };
+  const held = (pool: string, policy = DEFAULT_QUOTA_POLICY) => summarizeStanding(pool, "model", low, policy, now).held;
+  assert.deepEqual(["commandcode", "commandcode-2", "other"].map((pool) => held(pool)), [false, false, true]);
+  const providerReserve = { ...DEFAULT_QUOTA_POLICY.providerReserve, "commandcode-*": 0.1 };
+  assert.equal(held("commandcode-2", { ...DEFAULT_QUOTA_POLICY, providerReserve }), true);
+});
+
+test("a router with a six-hour pool does not read the provider again after two hours", async () => {
+  let clock = now;
+  const reads: string[] = [];
+  const pool = "commandcode-2";
+  const router = createJevRouter({
+    env: {}, judges: [], quotaPolicy: { providerMaxAgeMs: { commandcode: 6 * HOUR } },
+    quotaStoreOptions: { cacheTtlMs: { commandcode: 6 * HOUR, other: 6 * HOUR }, now: () => clock },
+    quotaAdapters: [{
+      id: "meter", providers: [pool, "other"], standard: "custom",
+      fetch: (context) => {
+        reads.push(...context!.providers);
+        return Object.fromEntries(context!.providers.map((provider) => [provider, snapshot(clock)]));
+      },
+    }],
+  });
+  const route = () => router.route({ brief: "task", now: clock, seats: [
+    { agent: "pi", model: `${pool}/deepseek-v4.1-flash` }, { agent: "pi", model: "other/deepseek-v4.1-flash" },
+  ] });
+  await route();
+  assert.deepEqual(reads.splice(0).sort(), [pool, "other"]);
+  clock += 2 * HOUR;
+  const later = await route();
+  assert.deepEqual(reads.splice(0), ["other"]);
+  assert.equal(later.candidates.find(({ seat }) => seat.quotaPool === pool)?.quota.stale, false);
+  clock += 4 * HOUR;
+  await route();
+  assert.deepEqual(reads.sort(), [pool, "other"]);
+});
+
+test("Command Code subscriptions survive the price step next to a free model", () => {
+  const seats = [
+    { agent: "pi", model: "commandcode/deepseek/deepseek-v4.1-flash" },
+    { agent: "pi", model: "commandcode-2/deepseek/deepseek-v4.1-flash" },
+    { agent: "pi", model: "opencode-free/muse-ember-1.1:free", billingModel: "free" as const },
+  ].map((seat) => normalizeSeat(seat, DEFAULT_CATALOG));
+  const billing = (model: string) => normalizeSeat({ agent: "pi", model }, DEFAULT_CATALOG).billingModel;
+  assert.deepEqual(seats.map(({ billingModel }) => billingModel), ["subscription", "subscription", "free"]);
+  assert.equal(billing("commandcodex/deepseek-v4.1-flash"), "payg");
+  const { steps } = rankCandidates({ seats, catalog: DEFAULT_CATALOG, kind: "backend", now });
+  assert.deepEqual(steps.find(({ name }) => name === "price"), {
+    name: "price", status: "skipped", kept: seats.map(({ key }) => key), removed: [], detail: "Subscription pools are balanced by quota.",
+  });
+});
+
+for (const untilReset of [30_000, HOUR]) test(`a window that passes its reset ${untilReset / 1000} s after a read is read again at once`, async () => {
+  let clock = now;
+  let calls = 0;
+  const store = new QuotaStore({ now: () => clock, cacheTtlMs: 6 * HOUR, maxAgeMs: 6 * HOUR, errorBackoffMs: 60_000, adapters: [{
+    id: "meter", providers: ["a"], standard: "custom",
+    fetch: () => {
+      calls++;
+      if (calls === 2) throw new Error("down");
+      return { a: { fetchedAt: clock, windows: [
+        { id: "monthly", remaining: 0.5 }, { id: "five_hour", remaining: calls === 1 ? 0.2 : 0.9, resetsAt: clock + untilReset },
+      ] } };
+    },
+  }] });
+  await store.refresh();
+  clock += untilReset - 1;
+  await store.refresh();
+  assert.equal(calls, 1);
+  clock += 1;
+  assert.equal((await store.refresh()).a.windows[1].remaining, 0.2);
+  assert.equal(calls, 2);
+  clock += 59_999;
+  await store.refresh();
+  assert.equal(calls, 2);
+  clock += 1;
+  assert.equal((await store.refresh()).a.windows[1].remaining, 0.9);
+  assert.equal(calls, 3);
+});
+
+for (const [name, window] of [["a passed reset", { remaining: 1, resetsAt: now - 1000 }], ["an empty window without a reset", { remaining: 0 }]] as const)
+test(`a source that keeps reporting ${name} is read again every two minutes, not on every call`, async () => {
+  let clock = now;
+  let calls = 0;
+  const store = new QuotaStore({ now: () => clock, cacheTtlMs: 6 * HOUR, maxAgeMs: 6 * HOUR, adapters: [{
+    id: "meter", providers: ["a"], standard: "custom",
+    fetch: () => { calls++; return { a: { fetchedAt: clock, windows: [{ id: "five_hour", ...window }] } }; },
+  }] });
+  for (const wait of [0, 1000, 118_999]) {
+    clock += wait;
+    await store.refresh();
+    assert.equal(calls, 1);
+  }
+  clock += 1;
+  await store.refresh();
+  assert.equal(calls, 2);
+});
+
+test("the cache keeps each account, and headers and cooldowns apply to all of them", async (t) => {
+  const cachePath = join(fixtureDir(t), "quota.json");
+  const week = (remaining: number) => ({ id: "week", remaining });
+  const reading = { fetchedAt: now, windows: [week(0.9)], accounts: [[week(0.02)], [week(0.9)]] };
+  const open = () => new QuotaStore({ cachePath, now: () => now, adapters: [{ id: "meter", providers: ["a"], standard: "custom", fetch: () => ({ a: reading }) }] });
+  const ids = () => open().getQuota().a.accounts?.map((windows) => windows.map(({ id, remaining }) => `${id}=${remaining}`));
+  await open().refresh();
+  assert.deepEqual(ids(), [["week=0.02"], ["week=0.9"]]);
+  open().ingest("a", { fetchedAt: now + 1, windows: [{ id: "requests", remaining: 0.3 }] });
+  open().recordCooldown("a", now + 100);
+  assert.deepEqual(ids(), [["week=0.02", "requests=0.3", "cooldown=0"], ["week=0.9", "requests=0.3", "cooldown=0"]]);
+  open().clearCooldown("a");
+  assert.deepEqual(ids(), [["week=0.02", "requests=0.3"], ["week=0.9", "requests=0.3"]]);
+  for (const accounts of [[], [[]], [[{ id: "week", remaining: 2 }]], "x"]) assert.equal(isQuotaSnapshot({ ...reading, accounts }), false);
+});
+
+test("a store that waited for a peer keeps the peer's newer full reading", async (t) => {
+  const cachePath = join(fixtureDir(t), "quota.json");
+  let release = () => {};
+  let started = () => {};
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const fetching = new Promise<void>((resolve) => { started = resolve; });
+  const open = (fetch: QuotaSourceAdapter["fetch"]) =>
+    new QuotaStore({ cachePath, now: () => now + 1000, adapters: [{ id: "meter", providers: ["a"], standard: "custom", fetch }] });
+  const first = open(async () => { started(); await gate; return { a: snapshot(now + 500, 0.02) }; }).refresh(["a"], { force: true });
+  await fetching;
+  const second = open(() => ({ a: snapshot(now + 100, 0.9) })).refresh(["a"], { force: true });
+  release();
+  await first;
+  assert.equal((await second).a.windows[0].remaining, 0.02);
+});
+
+test("a full reading replaces windows that a mid-refresh header added or the provider dropped", async () => {
+  let clock = now;
+  let fetched: QuotaSnapshot = { fetchedAt: now, windows: [{ id: "weekly", remaining: 0.5 }, { id: "promo", remaining: 0.01 }] };
+  let duringFetch = () => {};
+  const store = new QuotaStore({ now: () => clock, adapters: [{
+    id: "meter", providers: ["a"], standard: "custom", fetch: () => { duringFetch(); return { a: fetched }; },
+  }] });
+  await store.refresh();
+  store.ingest("a", { fetchedAt: now + 1, windows: [{ id: "requests", remaining: 0.3 }] });
+  const ids = () => store.getQuota().a.windows.map(({ id }) => id);
+  assert.deepEqual(ids(), ["weekly", "promo", "requests"]);
+
+  clock += 10_000;
+  duringFetch = () => store.ingest("a", { fetchedAt: clock + 5, windows: [{ id: "requests", remaining: 0.1 }], retryAfterAt: clock + 500 });
+  fetched = { fetchedAt: clock, windows: [{ id: "weekly", remaining: 0.4 }] };
+  const replaced = (await store.refresh(["a"], { force: true })).a;
+  assert.deepEqual(replaced.windows.map(({ id, remaining }) => [id, remaining]), [["weekly", 0.4]]);
+  assert.equal(replaced.retryAfterAt, clock + 500);
+
+  duringFetch = () => {};
+  fetched = { fetchedAt: now - 1, windows: [{ id: "weekly", remaining: 1 }] };
+  assert.equal((await store.refresh(["a"], { force: true })).a.windows[0].remaining, 0.4);
+});
+
+test("a rate-limited source waits for its retry time, across stores and later sources, unless forced", async (t) => {
+  const cachePath = join(fixtureDir(t), "quota.json");
+  let clock = now;
+  let calls = 0;
+  let retryAfterAt: number | undefined = now + 300_000;
+  const limited: QuotaSourceAdapter = {
+    id: "limited", providers: ["a"], standard: "provider-api",
+    fetch: () => { calls++; return { a: { code: "http_error", message: "Quota endpoint returned HTTP 429.", retryAfterAt } }; },
+  };
+  const silent: QuotaSourceAdapter = { id: "silent", providers: ["a"], standard: "custom", fetch: () => ({}) };
+  const open = () => new QuotaStore({ adapters: [limited, silent], cachePath, now: () => clock, errorBackoffMs: 60_000 });
+  await open().refresh();
+  assert.equal(open().getEntries().a.lastError?.retryAfterAt, now + 300_000);
+  clock += 299_999;
+  await open().refresh();
+  assert.equal(calls, 1);
+  const askedFor = retryAfterAt;
+  retryAfterAt = undefined;
+  await open().refresh(["a"], { force: true });
+  assert.equal(calls, 2);
+  assert.equal(open().getEntries().a.lastError?.retryAfterAt, askedFor, "a later plain failure keeps the wait");
+  clock += 1;
+  retryAfterAt = clock + 1;
+  await open().refresh(["a"], { force: true });
+  clock += 59_999;
+  await open().refresh();
+  assert.equal(calls, 3);
+  clock += 1;
+  const lastFinite = retryAfterAt;
+  retryAfterAt = Infinity;
+  await open().refresh();
+  assert.equal(calls, 4);
+  assert.equal(open().getEntries().a.lastError?.retryAfterAt, lastFinite);
 });

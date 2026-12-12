@@ -1,21 +1,24 @@
 import { createHash } from "node:crypto";
 import { delay, readState, tryFileLock, waitForFileLock, writeState } from "../file-state.ts";
 import type { FileLock } from "../file-state.ts";
-import { quotaError } from "./provider-io.ts";
+import { resolveProviderSetting } from "./balance.ts";
+import { followingError, groupByAdapter, quotaError } from "./provider-io.ts";
 import { copyQuotaSnapshot, isQuotaSnapshot, measuredQuota } from "./types.ts";
-import type { QuotaCacheEntry, QuotaCacheFile, QuotaFetchError, QuotaFetchResult, QuotaSnapshot, QuotaSourceAdapter } from "./types.ts";
+import type { QuotaCacheEntry, QuotaCacheFile, QuotaFetchError, QuotaFetchResult, QuotaSnapshot, QuotaSourceAdapter, QuotaWindow } from "./types.ts";
 
 export interface QuotaStoreOptions {
   adapters?: readonly QuotaSourceAdapter[];
   cachePath?: string;
   cacheTtlMs?: number | Readonly<Record<string, number>>;
   maxAgeMs?: number | Readonly<Record<string, number>>;
+  providerMaxAgeMs?: Readonly<Record<string, number>>;
   errorBackoffMs?: number;
   timeoutMs?: number;
   lockWaitMs?: number;
   now?: () => number;
 }
 
+const DEFAULT_TTL_MS = 120_000;
 const empty = (): Record<string, QuotaCacheEntry> => Object.create(null);
 const errorMessages: Record<QuotaFetchError["code"], string> = {
   unavailable: "Quota source is unavailable.",
@@ -26,8 +29,8 @@ const errorMessages: Record<QuotaFetchError["code"], string> = {
 };
 
 function sanitizedError(value: unknown): QuotaFetchError {
-  const code = (value as Partial<QuotaFetchError> | undefined)?.code;
-  return code && Object.hasOwn(errorMessages, code) ? quotaError(code, errorMessages[code])
+  const { code, retryAfterAt } = (value ?? {}) as Partial<QuotaFetchError>;
+  return code && Object.hasOwn(errorMessages, code) ? quotaError(code, errorMessages[code], retryAfterAt)
     : quotaError("invalid_response", errorMessages.invalid_response);
 }
 
@@ -48,7 +51,7 @@ function readCache(path: string): Record<string, QuotaCacheEntry> {
 }
 
 function interval(value: number | Readonly<Record<string, number>> | undefined, provider: string, fallback: number): number {
-  return typeof value === "number" ? value : (value && Object.hasOwn(value, provider) ? value[provider] : fallback);
+  return typeof value === "number" ? value : resolveProviderSetting(value, provider, fallback);
 }
 
 function providerLockPath(cachePath: string, provider: string): string {
@@ -66,12 +69,12 @@ function laterRetry(existing: QuotaSnapshot | undefined, incoming: QuotaSnapshot
 function mergeSnapshots(existing: QuotaSnapshot | undefined, incoming: QuotaSnapshot, now: number): QuotaSnapshot {
   const next = copyQuotaSnapshot(incoming);
   if (!existing) return next;
-  const byId = new Map(existing.windows.map((window) => [window.id, { ...window }]));
-  for (const window of next.windows) byId.set(window.id, { ...window });
+  const merge = (windows: QuotaWindow[]) => [...new Map([...windows, ...next.windows].map((window) => [window.id, { ...window }])).values()];
   const measured = [existing, next].filter(measuredQuota);
   return {
     fetchedAt: Math.max(...(measured.length ? measured : [existing, next]).map(({ fetchedAt }) => fetchedAt)),
-    windows: [...byId.values()],
+    windows: merge(existing.windows),
+    ...(existing.accounts && { accounts: existing.accounts.map(merge) }),
     retryAfterAt: laterRetry(existing, next, now),
   };
 }
@@ -288,11 +291,19 @@ export class QuotaStore {
   private due(provider: string, force: boolean, now: number): boolean {
     if (force || this.invalidate.has(provider)) return true;
     const entry = this.data[provider];
-    if (entry?.lastErrorAt !== undefined && now - entry.lastErrorAt < (this.options.errorBackoffMs ?? 60_000)) return false;
-    if (entry?.lastErrorAt !== undefined) return true;
+    if (entry?.lastErrorAt !== undefined) {
+      return now >= Math.max(entry.lastErrorAt + (this.options.errorBackoffMs ?? 60_000), entry.lastError?.retryAfterAt ?? 0);
+    }
     if (!entry?.snapshot || !measuredQuota(entry.snapshot)) return true;
-    const age = now - entry.snapshot.fetchedAt;
-    return age >= interval(this.options.cacheTtlMs, provider, 120_000) || age > interval(this.options.maxAgeMs, provider, 900_000);
+    const { fetchedAt, windows } = entry.snapshot;
+    if (windows.some(({ resetsAt }) => resetsAt !== undefined && resetsAt > fetchedAt && resetsAt <= now)) return true;
+    // A source can report a reset that already passed, or an empty window without one. Read it again soon, but not on every call.
+    const unsettled = windows.some(({ resetsAt, remaining }) => resetsAt === undefined ? remaining === 0 : resetsAt <= now);
+    const age = now - fetchedAt;
+    const { cacheTtlMs, maxAgeMs, providerMaxAgeMs } = this.options;
+    const ttl = interval(cacheTtlMs, provider, DEFAULT_TTL_MS);
+    return age >= (unsettled ? Math.min(ttl, DEFAULT_TTL_MS) : ttl)
+      || age > resolveProviderSetting(providerMaxAgeMs, provider, interval(maxAgeMs, provider, 900_000));
   }
 
   private async update(selected: readonly string[], force: boolean, revision: number): Promise<void> {
@@ -324,20 +335,13 @@ export class QuotaStore {
         return (!refreshedByPeer || this.invalidate.has(provider) || force) && this.due(provider, force, now());
       });
       if (!providers.length || this.revision !== revision) return;
+      const held = new Map(providers.map((provider) => [provider, this.data[provider]?.snapshot]));
       const priorities = new Map(providers.map((provider) => [provider, this.adapterList(provider)]));
       const remaining = new Set(providers);
       const changes = empty();
       const deadline = performance.now() + timeoutMs;
       for (let level = 0; remaining.size && performance.now() < deadline; level++) {
-        const byAdapter = new Map<QuotaSourceAdapter, string[]>();
-        for (const provider of remaining) {
-          const adapter = priorities.get(provider)?.[level];
-          if (adapter) {
-            const group = byAdapter.get(adapter) ?? [];
-            group.push(provider);
-            byAdapter.set(adapter, group);
-          }
-        }
+        const byAdapter = groupByAdapter(remaining, (provider) => priorities.get(provider)?.[level]);
         if (!byAdapter.size) break;
         await Promise.all([...byAdapter].map(async ([adapter, group]) => {
           const readings = await fetchWithin(adapter, group, now(), Math.max(1, Math.floor(deadline - performance.now())));
@@ -347,7 +351,7 @@ export class QuotaStore {
               changes[provider] = { snapshot: copyQuotaSnapshot(value), adapterId: adapter.id };
               remaining.delete(provider);
             } else {
-              changes[provider] = { lastError: sanitizedError(value), lastErrorAt: now() };
+              changes[provider] = { lastError: followingError(changes[provider]?.lastError, sanitizedError(value)), lastErrorAt: now() };
             }
           }
         }));
@@ -365,12 +369,13 @@ export class QuotaStore {
           const current = this.data[provider];
           const incoming = change.snapshot;
           if (!incoming) {
-            this.data[provider] = { ...current, ...change };
+            this.data[provider] = { ...current, ...change, lastError: followingError(current?.lastError, change.lastError!) };
             continue;
           }
           const existing = current?.snapshot;
+          const prior = held.get(provider);
           const retryAfterAt = laterRetry(existing, incoming, committedAt);
-          this.data[provider] = existing && measuredQuota(existing) && !this.invalidate.has(provider) && existing.fetchedAt > incoming.fetchedAt
+          this.data[provider] = existing && prior && measuredQuota(prior) && !this.invalidate.has(provider) && prior.fetchedAt > incoming.fetchedAt
             ? { ...current, snapshot: { ...existing, retryAfterAt } }
             : { ...change, snapshot: { ...incoming, retryAfterAt } };
         }

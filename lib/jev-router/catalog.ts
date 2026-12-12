@@ -87,6 +87,10 @@ export function modelLookupKey(model: string): string {
   return (model.split("/").at(-1) ?? model).toLowerCase().replace(/-(?:(?:low|medium|high|xhigh|max|ultra)(?:-fast)?|fast)$/, "");
 }
 
+export function inferModelFamily(seatOrModel: SeatSpec | string): string {
+  return modelLookupKey(typeof seatOrModel === "string" ? seatOrModel : seatOrModel.model).split(/[-:]/)[0];
+}
+
 export function inferVendor(seat: SeatSpec): string {
   if (seat.vendor) return seat.vendor;
   const model = modelLookupKey(seat.model);
@@ -105,9 +109,13 @@ export function inferQuotaPool(seat: SeatSpec): string {
   return prefix ?? inferVendor(seat);
 }
 
+export function quotaPoolFamily(pool: string): string {
+  return /^commandcode(?:$|[-_])/.test(pool) ? "commandcode" : pool;
+}
+
 export function inferBillingModel(seat: SeatSpec, entry?: ModelCatalogEntry): BillingModel {
   if (seat.billingModel) return seat.billingModel;
-  if (["anthropic", "openai-codex", "antigravity-cli", "opencode-go", "google-ai-ultra"].includes(inferQuotaPool(seat))) return "subscription";
+  if (["anthropic", "openai-codex", "antigravity-cli", "opencode-go", "google-ai-ultra", "commandcode"].includes(quotaPoolFamily(inferQuotaPool(seat)))) return "subscription";
   return entry?.billingModel ?? "payg";
 }
 

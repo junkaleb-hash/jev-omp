@@ -66,7 +66,9 @@ export class JevRouter {
     this.rankingPolicy = { ...DEFAULT_RANKING_POLICY, ...options.rankingPolicy };
     this.quotaPolicy = { ...DEFAULT_QUOTA_POLICY, ...options.quotaPolicy, providerReserve: { ...DEFAULT_QUOTA_POLICY.providerReserve, ...options.quotaPolicy?.providerReserve } };
     const adapters = options.quotaAdapters ?? createDefaultQuotaAdapters({ env: options.env, ...options.defaultQuotaOptions });
-    this.quotaStore = options.quotaStore ?? new QuotaStore({ maxAgeMs: this.quotaPolicy.maxAgeMs, ...options.quotaStoreOptions, adapters });
+    this.quotaStore = options.quotaStore ?? new QuotaStore({
+      maxAgeMs: this.quotaPolicy.maxAgeMs, providerMaxAgeMs: this.quotaPolicy.providerMaxAgeMs, ...options.quotaStoreOptions, adapters,
+    });
     if (options.headerQuotaAdapter && !this.quotaStore.listAdapters().some((adapter) => adapter.id === options.headerQuotaAdapter?.id)) {
       this.quotaStore.register(options.headerQuotaAdapter);
     }
@@ -172,7 +174,7 @@ export class JevRouter {
     const jevMode = routeMode(request);
     const fallbackPools = jevMode === "off" ? [] : fallbackQuotaPools(seats, config);
     const base = { ...request, seats, catalog: this.catalog, quotaPolicy: this.quotaPolicy };
-    const early = filterCandidates({ ...base, waveAuthors: undefined, quotaSnapshots: undefined });
+    const early = filterCandidates({ ...base, waveAuthors: undefined, avoidModelFamily: undefined, quotaSnapshots: undefined });
     const pools = [...early.eligible.map(({ seat }) => seat.quotaPool), ...fallbackPools];
     const quota = await this.routeQuota(request, pools, jevMode !== "off" && (early.eligible.length > 1 || fallbackPools.length > 0));
     const now = request.now ?? Date.now();

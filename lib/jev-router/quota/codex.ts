@@ -110,7 +110,7 @@ async function httpQuota(options: CodexQuotaOptions, context?: QuotaFetchContext
   };
   if (typeof tokens.account_id === "string") headers["ChatGPT-Account-Id"] = tokens.account_id;
   return getJson(options, "https://chatgpt.com/backend-api/wham/usage", headers, providerSignal(10_000, context),
-    (value) => reading(windowsOf(value?.rate_limit), context?.now ?? Date.now()));
+    (value) => reading(windowsOf(value?.rate_limit), context?.now ?? Date.now()), context?.now);
 }
 
 export function createCodexQuotaAdapter(options: CodexQuotaOptions = {}): QuotaSourceAdapter {

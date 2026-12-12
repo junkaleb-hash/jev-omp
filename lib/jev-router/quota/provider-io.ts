@@ -2,8 +2,10 @@ import { execFile, spawn } from "node:child_process";
 import { accessSync, constants, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
+import { expandEnvIndirection } from "../config.ts";
 import type { Env } from "../config.ts";
-import type { QuotaFetchContext, QuotaFetchError, QuotaSnapshot, QuotaWindow } from "./types.ts";
+import { parseStandardRateLimitHeaders } from "./headers.ts";
+import type { QuotaFetchContext, QuotaFetchError, QuotaSnapshot, QuotaSourceAdapter, QuotaWindow } from "./types.ts";
 
 export interface ProviderIO {
   fetchImpl?: typeof fetch;
@@ -32,12 +34,34 @@ export function timeMs(value: unknown): number | undefined {
   return parsed !== undefined && Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
 }
 
-export function remainingAfterPercent(used: unknown): number | undefined {
-  return typeof used === "number" && Number.isFinite(used) ? Math.max(0, Math.min(1, 1 - used / 100)) : undefined;
+/** The reset of a live window. A spent one keeps no reset that already passed, or `standingOf` would read it as full. */
+export function liveReset(value: unknown, remaining: number, now: number): number | undefined {
+  const resetsAt = timeMs(value);
+  return remaining === 0 && resetsAt !== undefined && resetsAt <= now ? undefined : resetsAt;
 }
 
-export function quotaError(code: QuotaFetchError["code"], message: string): QuotaFetchError {
-  return { code, message };
+export function remainingAfterPercent(used: unknown): number | undefined {
+  return typeof used === "number" && Number.isFinite(used) ? Math.max(0, Math.min(1, (100 - used) / 100)) : undefined;
+}
+
+export function quotaError(code: QuotaFetchError["code"], message: string, retryAfterAt?: number): QuotaFetchError {
+  return Number.isFinite(retryAfterAt) ? { code, message, retryAfterAt } : { code, message };
+}
+
+/** The newest error, still waiting for the latest retry time any source asked for. */
+export function followingError(prior: QuotaFetchError | undefined, next: QuotaFetchError): QuotaFetchError {
+  return quotaError(next.code, next.message, Math.max(prior?.retryAfterAt ?? -Infinity, next.retryAfterAt ?? -Infinity));
+}
+
+export function groupByAdapter(
+  providers: Iterable<string>, adapterFor: (provider: string) => QuotaSourceAdapter | undefined,
+): Map<QuotaSourceAdapter, string[]> {
+  const groups = new Map<QuotaSourceAdapter, string[]>();
+  for (const provider of providers) {
+    const adapter = adapterFor(provider);
+    if (adapter) groups.set(adapter, [...(groups.get(adapter) ?? []), provider]);
+  }
+  return groups;
 }
 
 export function reading(windows: QuotaWindow[], now: number): QuotaSnapshot | QuotaFetchError {
@@ -74,10 +98,33 @@ export function findBin(command: string, explicit: string | undefined, env: Env,
   });
 }
 
-export async function getJson(
+/** Whether a key configured for this URL may be sent to the domain. A lookalike host or plain HTTP does not count. */
+export function onHttpsHost(url: unknown, domain: string): boolean {
+  if (typeof url !== "string" || !URL.canParse(url)) return false;
+  const { protocol, hostname } = new URL(url);
+  return protocol === "https:" && (hostname === domain || hostname.endsWith(`.${domain}`));
+}
+
+export interface KeyOptions extends ProviderIO {
+  allowCommandKey?: boolean;
+}
+
+/** Reads a configured key. A leading `!` runs the rest as a shell command, as Pi does. Failures carry no detail. */
+export async function resolveKey(options: KeyOptions, value: unknown, signal?: AbortSignal): Promise<string | undefined> {
+  if (typeof value !== "string" || (value.startsWith("!") && options.allowCommandKey === false)) return undefined;
+  try {
+    const key = value.startsWith("!")
+      ? await runFile(options, "/bin/sh", ["-c", value.slice(1)], 3000, signal) : expandEnvIndirection(value, options.env);
+    return key.trim() || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function getJson<T>(
   options: ProviderIO, url: string, headers: Record<string, string>, signal: AbortSignal,
-  parse: (value: any) => QuotaSnapshot | QuotaFetchError,
-): Promise<QuotaSnapshot | QuotaFetchError> {
+  parse: (value: any) => T | QuotaFetchError, now = Date.now(),
+): Promise<T | QuotaFetchError> {
   let response: Response;
   try {
     response = await (options.fetchImpl ?? fetch)(url, { method: "GET", headers, signal, redirect: "error" });
@@ -86,7 +133,8 @@ export async function getJson(
   }
   if (!response.ok) {
     void response.body?.cancel().catch(() => {});
-    return quotaError("http_error", `Quota endpoint returned HTTP ${response.status}.`);
+    return quotaError("http_error", `Quota endpoint returned HTTP ${response.status}.`,
+      response.status === 429 ? parseStandardRateLimitHeaders(response.headers, now)?.retryAfterAt : undefined);
   }
   try {
     return parse(await response.json());

@@ -87,6 +87,7 @@ export interface JudgeAttempt {
   status?: number;
   errorCode?: DegradedCode;
   error?: string;
+  retryAfterAt?: number;
 }
 
 export interface ClassificationPolicy {
@@ -168,6 +169,10 @@ export interface RouteRequest {
   excludeVendor?: string | readonly string[];
   crossVendorJudge?: boolean;
   failover?: boolean;
+  /** Soft preference for seat-list routing: avoids these model families unless only they remain. Tiered roles ignore it. */
+  avoidModelFamily?: string | readonly string[];
+  /** Soft preference for seat-list routing: rotates across model families between calls. Tiered roles ignore it. */
+  diversifyFamily?: boolean;
   waveAuthors?: readonly string[];
   effort?: string;
   liveQuota?: boolean;
@@ -214,11 +219,13 @@ export type RouteRule =
   | "allowed-effort"
   | "avoid-wave-authors"
   | "held-quota"
+  | "avoid-model-family"
   | "capability-floor"
   | "quota-tier"
   | "quota-relief"
   | "capability"
   | "price"
+  | "model-family"
   | "quota"
   | "order"
   | "hard-unavailable"

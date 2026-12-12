@@ -1,4 +1,7 @@
 import { redactSecrets } from "./config.ts";
+import { JudgeCooldowns, cooldownForAttempt } from "./judge-cooldown.ts";
+import type { JudgeCooldownStore } from "./judge-cooldown.ts";
+import { parseStandardRateLimitHeaders } from "./quota/headers.ts";
 import type { DegradedCode, JudgeAttempt, JudgeEndpoint } from "./types.ts";
 
 export interface ChoiceQuestion {
@@ -42,6 +45,8 @@ export interface ClientOptions {
   timeoutMs?: number;
   maxRetries?: number;
   onResponseHeaders?: (provider: string, headers: Headers, now: number) => void;
+  cooldownStore?: JudgeCooldownStore;
+  judgeCooldownPath?: string;
 }
 
 export const finite = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
@@ -94,13 +99,15 @@ function wait(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 type QuestionFailure = { code: DegradedCode; message: string };
-type Batch = { answers: Record<string, Answer>; failures: Record<string, QuestionFailure>; status?: number; cost?: number; model?: string };
+type Batch = { answers: Record<string, Answer>; failures: Record<string, QuestionFailure>; status?: number; retryAfterAt?: number; cost?: number; model?: string };
 
 export class SystemOneClient implements JudgeClient {
+  readonly name: string;
   readonly #endpoint: JudgeEndpoint;
   readonly #options: ClientOptions;
 
   constructor(endpoint: JudgeEndpoint, options: ClientOptions = {}) {
+    this.name = redactSecrets(endpoint.name, [endpoint.apiKey]);
     this.#endpoint = endpoint;
     this.#options = options;
   }
@@ -125,17 +132,18 @@ export class SystemOneClient implements JudgeClient {
     const answers = Object.assign(Object.create(null), ...results.map((result) => result.answers)) as Record<string, Answer>;
     const questionErrors = Object.assign(Object.create(null), ...results.map((result) => result.failures)) as Record<string, QuestionFailure>;
     const failure = Object.values(questionErrors)[0];
+    const failedBatch = results.find((result) => Object.keys(result.failures).length);
     const ms = Math.round(performance.now() - started);
     const { name, label = name, model, apiKey } = this.#endpoint;
     const safe = (value: string) => redactSecrets(value, [apiKey]);
     return {
-      answers, questionErrors, ms, judgeUsed: safe(name), model: safe(results.find((result) => result.model)?.model ?? model),
+      answers, questionErrors, ms, judgeUsed: this.name, model: safe(results.find((result) => result.model)?.model ?? model),
       error: failure?.message,
       errorCode: failure && (Object.keys(answers).length ? "partial_answer" : failure.code),
       attempts: results.length ? [{
-        name: safe(name), label: safe(label), ok: !failure, ms,
-        status: results.find((result) => Object.keys(result.failures).length)?.status ?? results[0].status,
-        error: failure?.message, errorCode: failure?.code,
+        name: this.name, label: safe(label), ok: !failure, ms,
+        status: failedBatch?.status ?? results[0].status,
+        error: failure?.message, errorCode: failure?.code, retryAfterAt: failedBatch?.retryAfterAt,
       }] : [],
       cost: results.length && results.every((result) => result.cost !== undefined)
         ? results.reduce((sum, result) => sum + (result.cost ?? 0), 0) : undefined,
@@ -186,7 +194,10 @@ export class SystemOneClient implements JudgeClient {
           };
         }
         void response.body?.cancel().catch(() => {});
-        const httpFailure = failed("http_error", `Judge returned HTTP ${response.status}.`, response.status);
+        const httpFailure = {
+          ...failed("http_error", `Judge returned HTTP ${response.status}.`, response.status),
+          retryAfterAt: parseStandardRateLimitHeaders(response.headers, Date.now())?.retryAfterAt,
+        };
         if (!retryable.has(response.status) || attempt >= retries) return httpFailure;
         const header = response.headers.get("retry-after")?.trim();
         const seconds = header ? Number(header) : NaN;
@@ -203,10 +214,12 @@ export class SystemOneClient implements JudgeClient {
 export class ChainJudgeClient implements JudgeClient {
   readonly #links: readonly SystemOneClient[];
   readonly #options: ClientOptions;
+  readonly #cooldowns: JudgeCooldownStore;
 
   constructor(endpoints: readonly JudgeEndpoint[], options: ClientOptions = {}) {
     this.#links = endpoints.map((endpoint) => new SystemOneClient(endpoint, options));
     this.#options = options;
+    this.#cooldowns = options.cooldownStore ?? new JudgeCooldowns(options.judgeCooldownPath);
   }
 
   async decide(state: unknown, questions: Record<string, Question>, timeoutMs = this.#options.timeoutMs ?? 8000, signal?: AbortSignal): Promise<JudgeCall> {
@@ -217,17 +230,29 @@ export class ChainJudgeClient implements JudgeClient {
     const attempts: JudgeAttempt[] = [];
     let best: JudgeCall | undefined;
     const totalSignal = AbortSignal.timeout(budget);
-    for (const [index, link] of this.#links.entries()) {
+    const cooldowns = this.#cooldowns.read();
+    const now = Date.now();
+    const coolingUntil = ({ name }: SystemOneClient) => Object.hasOwn(cooldowns, name) && cooldowns[name].until > now ? cooldowns[name].until : 0;
+    const links = [...this.#links].sort((a, b) => coolingUntil(a) - coolingUntil(b));
+    for (const [index, link] of links.entries()) {
       const remaining = deadline - performance.now();
       if (remaining <= 0 || signal?.aborted) break;
-      const linksLeft = this.#links.length - index;
+      const linksLeft = links.length - index;
       const fairCap = budget <= 3500 ? Math.floor(remaining * 0.65) : Math.max(2500, Math.floor(budget * 0.65));
-      const cap = linksLeft > 1 ? Math.min(fairCap, remaining - Math.min(250, remaining / linksLeft)) : remaining;
+      const share = links.length > 2
+        ? Math.floor(remaining * (linksLeft === 2 ? 0.65 : Math.max(0.4, 1 / linksLeft + 0.15)))
+        : Math.min(fairCap, remaining - Math.min(250, remaining / linksLeft));
+      const cap = linksLeft > 1 ? share : remaining;
       const signals = [totalSignal, AbortSignal.timeout(Math.max(1, Math.floor(cap)))];
       if (signal) signals.push(signal);
       const call = await link.decideWithin(state, questions, AbortSignal.any(signals), Math.min(deadline, performance.now() + cap));
       attempts.push(...call.attempts);
-      if (!call.errorCode) return { ...call, attempts, ms: Math.round(performance.now() - started) };
+      if (!call.errorCode) {
+        if (Object.hasOwn(cooldowns, link.name)) this.#cooldowns.clear(link.name);
+        return { ...call, attempts, ms: Math.round(performance.now() - started) };
+      }
+      const cooldown = signal?.aborted ? undefined : cooldownForAttempt(call.attempts[0], Date.now());
+      if (cooldown) this.#cooldowns.set(link.name, cooldown);
       const count = Object.keys(call.answers).length;
       const bestCount = Object.keys(best?.answers ?? {}).length;
       if (!best || count > bestCount || (count === bestCount && Object.hasOwn(call.answers, "kind") && !Object.hasOwn(best.answers, "kind"))) best = call;

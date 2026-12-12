@@ -6,16 +6,22 @@ import { createClaudeQuotaAdapter } from "./claude.ts";
 import type { ClaudeQuotaOptions } from "./claude.ts";
 import { createCodexQuotaAdapter } from "./codex.ts";
 import type { CodexQuotaOptions } from "./codex.ts";
-import { DAY, HOUR, getJson, providerHome, providerSignal, quotaError, readJson, reading, remainingAfterPercent, runFile, timeMs } from "./provider-io.ts";
-import type { ProviderIO } from "./provider-io.ts";
+import { createOrcaAccountsQuotaAdapter } from "./orca-accounts.ts";
+import type { OrcaAccountsQuotaOptions } from "./orca-accounts.ts";
+import {
+  DAY, HOUR, followingError, getJson, groupByAdapter, liveReset, onHttpsHost, providerHome, providerSignal, quotaError, readJson, reading,
+  remainingAfterPercent, resolveKey, runFile,
+} from "./provider-io.ts";
+import type { KeyOptions, ProviderIO } from "./provider-io.ts";
 import { copyQuotaSnapshot, isQuotaSnapshot } from "./types.ts";
-import type { QuotaFetchContext, QuotaFetchResult, QuotaSnapshot, QuotaSourceAdapter } from "./types.ts";
+import type { QuotaFetchContext, QuotaFetchError, QuotaFetchResult, QuotaSnapshot, QuotaSourceAdapter } from "./types.ts";
 
 export { createAgyQuotaAdapter, createClaudeQuotaAdapter, createCodexQuotaAdapter };
 export type { AgyQuotaOptions, ClaudeQuotaOptions, CodexQuotaOptions, ProviderIO };
 
-export interface OpenCodeGoQuotaOptions extends ProviderIO {
+export interface OpenCodeGoQuotaOptions extends KeyOptions {
   apiKey?: string;
+  piModelsPath?: string;
 }
 
 export function createOpenCodeGoQuotaAdapter(options: OpenCodeGoQuotaOptions = {}): QuotaSourceAdapter {
@@ -25,19 +31,24 @@ export function createOpenCodeGoQuotaAdapter(options: OpenCodeGoQuotaOptions = {
     async fetch(context) {
       if (context && !context.providers.includes(provider)) return {};
       const env = options.env ?? process.env;
-      const path = join(env.XDG_DATA_HOME || join(providerHome(options), ".local", "share"), "opencode", "auth.json");
-      const token = options.apiKey || env.OPENCODE_API_KEY || readJson(path)?.[provider]?.key;
-      if (typeof token !== "string" || !token.trim()) return { [provider]: quotaError("unavailable", "OpenCode Go API key is unavailable.") };
+      const home = providerHome(options);
+      const path = join(env.XDG_DATA_HOME || join(home, ".local", "share"), "opencode", "auth.json");
+      const own = options.apiKey || env.OPENCODE_API_KEY || readJson(path)?.[provider]?.key;
+      const pi = readJson(options.piModelsPath ?? join(home, ".pi", "agent", "models.json"))?.providers?.[provider];
+      const piKey = pi?.baseUrl === undefined || onHttpsHost(pi.baseUrl, "opencode.ai") ? pi?.apiKey : undefined;
+      const token = typeof own === "string" && own.trim() ? own : await resolveKey(options, piKey, context?.signal);
+      if (!token) return { [provider]: quotaError("unavailable", "OpenCode Go API key is unavailable.") };
       const result = await getJson(options, "https://opencode.ai/zen/go/v1/usage",
         { Authorization: `Bearer ${token}`, Accept: "application/json" }, providerSignal(10_000, context), (value) => {
+          const now = context?.now ?? Date.now();
           const usage = value?.usage ?? value;
           const windows = Object.entries({ rolling: 5 * HOUR, weekly: 7 * DAY, monthly: 30 * DAY }).flatMap(([id, durationMs]) => {
             const raw = usage?.[id];
             const remaining = remainingAfterPercent(raw?.percent ?? raw?.used_percent ?? raw?.utilization);
-            return remaining === undefined ? [] : [{ id, remaining, durationMs, resetsAt: timeMs(raw?.resetsAt ?? raw?.resets_at) }];
+            return remaining === undefined ? [] : [{ id, remaining, durationMs, resetsAt: liveReset(raw?.resetsAt ?? raw?.resets_at, remaining, now) }];
           });
-          return reading(windows, context?.now ?? Date.now());
-        });
+          return reading(windows, now);
+        }, context?.now);
       return { [provider]: result };
     },
   };
@@ -99,33 +110,39 @@ export function createCommandQuotaAdapter(options: CommandQuotaOptions): QuotaSo
   };
 }
 
-export function createFallbackQuotaAdapter(adapters: readonly QuotaSourceAdapter[]): QuotaSourceAdapter {
+export function createFallbackQuotaAdapter(adapters: readonly QuotaSourceAdapter[], id = "fallback"): QuotaSourceAdapter {
   const providers = [...new Set(adapters.flatMap((adapter) => [...adapter.providers]))];
   return {
-    id: "fallback", providers, standard: "custom",
+    id, providers, standard: "custom",
     async fetch(context = { providers, now: Date.now() }) {
-      const result: QuotaFetchResult = Object.create(null);
-      for (const adapter of adapters) {
-        if (context.signal?.aborted) break;
-        const pending = context.providers.filter((provider) => adapter.providers.includes(provider) && !isQuotaSnapshot(result[provider]));
-        if (!pending.length) continue;
-        try {
-          const values = await adapter.fetch({ ...context, providers: pending });
-          for (const provider of pending) {
-            const value = values[provider];
-            if (isQuotaSnapshot(value)) result[provider] = copyQuotaSnapshot(value);
-            else if (value?.code) result[provider] = quotaError(value.code, "Quota adapter did not return a valid snapshot.");
+      const readings = new Map<string, QuotaSnapshot>();
+      const errors = new Map<string, QuotaFetchError>();
+      const fail = (provider: string, error: QuotaFetchError) => errors.set(provider, followingError(errors.get(provider), error));
+      for (let level = 0; !context.signal?.aborted; level++) {
+        const groups = groupByAdapter(context.providers.filter((provider) => !readings.has(provider)),
+          (provider) => adapters.filter((adapter) => adapter.providers.includes(provider))[level]);
+        if (!groups.size) break;
+        await Promise.all([...groups].map(async ([adapter, pending]) => {
+          try {
+            const values = await adapter.fetch({ ...context, providers: pending });
+            for (const provider of pending) {
+              const value = values[provider];
+              if (isQuotaSnapshot(value)) readings.set(provider, copyQuotaSnapshot(value));
+              else if (value && "code" in value) fail(provider, value);
+            }
+          } catch {
+            for (const provider of pending) fail(provider, quotaError("unavailable", "Quota adapter failed."));
           }
-        } catch {
-          for (const provider of pending) result[provider] = quotaError("unavailable", "Quota adapter failed.");
-        }
+        }));
       }
-      return result;
+      return Object.fromEntries([...errors, ...readings]);
     },
   };
 }
 
 export interface DefaultQuotaAdapterOptions extends ProviderIO {
+  /** Reads every account Orca manages first. The single-account adapters stay as the fallback. */
+  orcaAccounts?: boolean | OrcaAccountsQuotaOptions;
   claude?: ClaudeQuotaOptions;
   codex?: CodexQuotaOptions;
   agy?: AgyQuotaOptions;
@@ -133,10 +150,14 @@ export interface DefaultQuotaAdapterOptions extends ProviderIO {
 }
 
 export function createDefaultQuotaAdapters(options: DefaultQuotaAdapterOptions = {}): QuotaSourceAdapter[] {
-  return [
+  const { orcaAccounts } = options;
+  const accounts = [
     createClaudeQuotaAdapter({ ...options, ...options.claude }),
     createCodexQuotaAdapter({ ...options, ...options.codex }),
     createAgyQuotaAdapter({ ...options, ...options.agy }),
-    createOpenCodeGoQuotaAdapter({ ...options, ...options.openCodeGo }),
   ];
+  const openCodeGo = createOpenCodeGoQuotaAdapter({ ...options, ...options.openCodeGo });
+  if (!orcaAccounts) return [...accounts, openCodeGo];
+  const orca = createOrcaAccountsQuotaAdapter({ ...options, ...(orcaAccounts === true ? undefined : orcaAccounts) });
+  return [createFallbackQuotaAdapter([orca, ...accounts], "orca-accounts-fallback"), openCodeGo];
 }
