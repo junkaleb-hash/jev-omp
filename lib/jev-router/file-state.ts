@@ -76,3 +76,16 @@ export function tryFileLock(statePath: string, now = Date.now()): FileLock | und
     },
   };
 }
+
+export function waitForFileLock(statePath: string, waitMs: number): FileLock | undefined {
+  const timer = new Int32Array(new SharedArrayBuffer(4));
+  const deadline = performance.now() + waitMs;
+  do {
+    const lock = tryFileLock(statePath);
+    if (lock) return lock;
+    const left = deadline - performance.now();
+    if (left <= 0) return undefined;
+    Atomics.wait(timer, 0, 0, Math.min(5, left));
+  } while (performance.now() < deadline);
+  return undefined;
+}

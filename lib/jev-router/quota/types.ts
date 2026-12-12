@@ -30,6 +30,7 @@ export interface QuotaSourceAdapter {
   providers: readonly string[];
   standard: "provider-api" | "provider-cli" | "http-headers" | "custom";
   fetch(context?: QuotaFetchContext): QuotaFetchResult | Promise<QuotaFetchResult>;
+  clearCooldown?(provider: string): void;
 }
 
 export type QuotaTier = "surplus" | "healthy" | "tight" | "held" | "unknown";
@@ -89,6 +90,13 @@ export function isQuotaSnapshot(value: unknown): value is QuotaSnapshot {
       && (window.durationMs === undefined || (Number.isFinite(window.durationMs) && window.durationMs > 0))
       && (window.resetsAt === undefined || Number.isFinite(window.resetsAt))
       && (window.scope === undefined || typeof window.scope === "string"));
+}
+
+const cooldownWindowIds = new Set(["cooldown", "retry-after"]);
+
+export function measuredQuota({ fetchedAt, windows }: QuotaSnapshot): QuotaSnapshot | undefined {
+  const measured = windows.filter(({ id }) => !cooldownWindowIds.has(id));
+  return measured.length ? { fetchedAt, windows: measured } : undefined;
 }
 
 export function copyQuotaSnapshot(snapshot: QuotaSnapshot): QuotaSnapshot {

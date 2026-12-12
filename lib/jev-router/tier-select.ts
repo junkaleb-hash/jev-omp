@@ -1,12 +1,13 @@
-import { catalogEntry, expectedCapability, inferVendor } from "./catalog.ts";
+import { catalogEntry, expectedCapability } from "./catalog.ts";
 import { tierReason } from "./copy-zh.ts";
 import { pickTierEffort } from "./tier-effort.ts";
 import { tierHealth } from "./tier-health.ts";
 import { canStepDown, isCrossVendorTierRole, mainTierSeats } from "./tier-policy.ts";
+import { matchWaveAuthors } from "./wave-authors.ts";
 import type { QuotaPolicy } from "./quota/types.ts";
 import type {
   CandidateTrace, Catalog, DecisionDetails, DecisionState, NormalizedSeat, RankStepTrace,
-  ResolvedTierPolicy, RouteRequest, RouteRule, ShadowChoice,
+  ResolvedTierPolicy, RouteRequest, RouteRule, SeatFallbackApplication, ShadowChoice,
 } from "./types.ts";
 
 export type TierAssessment = Pick<DecisionDetails, "kind" | "kindDistribution" | "difficulty" | "classification"> & DecisionState;
@@ -19,6 +20,7 @@ interface TierOptions {
   quota: DecisionDetails["quota"];
   now: number;
   assessment: TierAssessment;
+  authorSeats?: readonly NormalizedSeat[];
 }
 
 type TierCandidate = CandidateTrace & { health: ReturnType<typeof tierHealth> };
@@ -34,18 +36,11 @@ export function tierUniverse(policy: ResolvedTierPolicy): NormalizedSeat[] {
 function filters(request: RouteRequest, universe: readonly NormalizedSeat[]) {
   const excluded = asSet(request.excludeSeat);
   const vendors = asSet(request.excludeVendor);
-  const authors = new Set(request.role === "review" ? request.waveAuthors : undefined);
-  const authorVendors = new Set([...authors].flatMap((key) => {
-    const registered = universe.find((seat) => seat.key === key);
-    if (registered) return [registered.vendor];
-    const separator = key.indexOf(":");
-    return separator > 0 && separator < key.length - 1
-      ? [inferVendor({ agent: key.slice(0, separator), model: key.slice(separator + 1) })] : [];
-  }));
+  const authored = matchWaveAuthors(request.role === "review" ? request.waveAuthors : undefined, universe);
   const predicates: [FilterRule, (candidate: TierCandidate) => boolean][] = [
     ["exclude-seat", ({ seat }) => !excluded.has(seat.key)],
     ["exclude-vendor", ({ seat }) => !vendors.has(seat.vendor)],
-    ["avoid-wave-authors", ({ seat }) => !authors.has(seat.key) && !authorVendors.has(seat.vendor)],
+    ["avoid-wave-authors", ({ seat }) => !authored(seat)],
     ["hard-unavailable", ({ health }) => !health.hardUnavailable],
   ];
   const { effort } = request;
@@ -77,7 +72,7 @@ export function selectTier(options: TierOptions) {
   });
 
   const difficulty = assessment.difficulty ?? "substantial";
-  const stepZero = filters(request, universe);
+  const stepZero = filters(request, options.authorSeats ?? universe);
   const useLight = canStepDown(request.role) && request.failover !== true
     && (difficulty === "trivial" || difficulty === "scoped")
     && candidates.some((candidate) => policy.light.includes(candidate.seat) && stepZero.every(([, keep]) => keep(candidate)));
@@ -122,6 +117,7 @@ export function selectTier(options: TierOptions) {
   const primary = candidates.find(({ seat }) => seat === policy.backendPrimary);
   const backendExcludedBy = primary?.excludedBy;
   let solTightFallback = false;
+  let surplusSprint = false;
   let rule: RouteRule;
   let group = inTier;
   if (!useLight && share !== null) {
@@ -142,21 +138,26 @@ export function selectTier(options: TierOptions) {
       narrow("primary-group", group);
     }
     const healthy = group.filter(({ health }) => !health.tight);
+    const surplus = healthy.filter(({ quota }) => quota.tier === "surplus");
+    const preferred = surplus.length ? surplus : healthy;
     if (healthy.length === 0) {
       const best = group.reduce((a, b) => (b.health.remaining ?? -Infinity) > (a.health.remaining ?? -Infinity) ? b : a);
       rule = "highest-remaining";
       narrow(rule, [best]);
     } else {
-      narrow("quota-tier", healthy);
-      rule = healthy.length > 1 ? "quota" : healthy.length < group.length ? "quota-tier" : filterRule ?? "order";
+      surplusSprint = surplus.length > 0 && surplus.length < group.length;
+      narrow("quota-tier", preferred, surplus.length ? "Spend surplus allowance before it expires." : undefined);
+      rule = preferred.length > 1 ? "quota" : preferred.length < group.length ? "quota-tier" : filterRule ?? "order";
     }
   }
   return {
-    ...options, tierUsed, share, difficulty, primary, backendExcludedBy, solTightFallback, group, rule, candidates, steps, finalists: active,
+    ...options, tierUsed, share, difficulty, primary, backendExcludedBy, solTightFallback, surplusSprint, group, rule, candidates, steps, finalists: active,
   } as const;
 }
 
-export function finishTierSelection(selection: ReturnType<typeof selectTier>, pickedKey?: string): ShadowChoice {
+export function finishTierSelection(
+  selection: ReturnType<typeof selectTier>, pickedKey?: string, seatFallbacks?: readonly SeatFallbackApplication[],
+): ShadowChoice {
   const { finalists, request, tierUsed, assessment, rule, group, difficulty, primary, share, solTightFallback, quota } = selection;
   const picked = finalists.find(({ seat }) => seat.key === pickedKey) ?? finalists[0];
   const { seat } = picked;
@@ -178,7 +179,7 @@ export function finishTierSelection(selection: ReturnType<typeof selectTier>, pi
       backendShare: share, backendPrimary: primary?.seat ?? null, backendExcludedBy: selection.backendExcludedBy,
       backendFallback: selection.policy.backendFallback,
       backendTight: primary?.health.tight ?? false, reservationFloor: selection.policy.reservationFloor,
-      group: group.map(({ seat }) => seat), seat, effort, rule,
+      group: group.map(({ seat }) => seat), seat, effort, rule, surplusSprint: selection.surplusSprint, seatFallbacks,
     }),
     summary: `Selected ${seat.key} (${assessment.source}; ${tierUsed} tier).`,
   };

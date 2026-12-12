@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
-import { delay, readState, tryFileLock, writeState } from "../file-state.ts";
+import { delay, readState, tryFileLock, waitForFileLock, writeState } from "../file-state.ts";
 import type { FileLock } from "../file-state.ts";
 import { quotaError } from "./provider-io.ts";
-import { copyQuotaSnapshot, isQuotaSnapshot } from "./types.ts";
+import { copyQuotaSnapshot, isQuotaSnapshot, measuredQuota } from "./types.ts";
 import type { QuotaCacheEntry, QuotaCacheFile, QuotaFetchError, QuotaFetchResult, QuotaSnapshot, QuotaSourceAdapter } from "./types.ts";
 
 export interface QuotaStoreOptions {
@@ -56,16 +56,23 @@ function providerLockPath(cachePath: string, provider: string): string {
   return `${cachePath}.p-${hash}`;
 }
 
+function laterRetry(existing: QuotaSnapshot | undefined, incoming: QuotaSnapshot, now: number): number | undefined {
+  const prior = existing?.retryAfterAt;
+  const next = incoming.retryAfterAt;
+  if (prior !== undefined && prior > now) return Math.max(prior, next ?? prior);
+  return next !== undefined && next > now ? next : undefined;
+}
+
 function mergeSnapshots(existing: QuotaSnapshot | undefined, incoming: QuotaSnapshot, now: number): QuotaSnapshot {
   const next = copyQuotaSnapshot(incoming);
   if (!existing) return next;
   const byId = new Map(existing.windows.map((window) => [window.id, { ...window }]));
   for (const window of next.windows) byId.set(window.id, { ...window });
-  const retryCandidates = [existing.retryAfterAt, next.retryAfterAt].filter((value): value is number => typeof value === "number" && value > now);
+  const measured = [existing, next].filter(measuredQuota);
   return {
-    fetchedAt: Math.max(existing.fetchedAt, next.fetchedAt),
+    fetchedAt: Math.max(...(measured.length ? measured : [existing, next]).map(({ fetchedAt }) => fetchedAt)),
     windows: [...byId.values()],
-    retryAfterAt: retryCandidates.length ? Math.max(...retryCandidates) : undefined,
+    retryAfterAt: laterRetry(existing, next, now),
   };
 }
 
@@ -158,23 +165,46 @@ export class QuotaStore {
   ingest(provider: string, snapshot: QuotaSnapshot, adapterId = "rate-limit-headers"): void {
     if (!isQuotaSnapshot(snapshot)) return;
     const now = (this.options.now ?? Date.now)();
-    this.load();
-    const existing = this.data[provider]?.snapshot;
-    const merged = mergeSnapshots(existing, snapshot, now);
-    this.data = Object.assign(empty(), this.data, { [provider]: { snapshot: merged, adapterId } });
-    if (this.options.cachePath) {
-      const lock = tryFileLock(this.options.cachePath);
-      if (lock) {
-        try {
-          const disk = readCache(this.options.cachePath);
-          const diskMerged = mergeSnapshots(disk[provider]?.snapshot, merged, now);
-          disk[provider] = { snapshot: diskMerged, adapterId };
-          if (lock.owns()) writeState(this.options.cachePath, { version: 1, byPool: disk } satisfies QuotaCacheFile);
-          this.data = disk;
-        } finally {
-          lock.release();
-        }
+    this.commit(provider, (entry) => ({ snapshot: mergeSnapshots(entry?.snapshot, snapshot, now), adapterId }), false);
+  }
+
+  recordCooldown(provider: string, retryAfterAt: number, now = (this.options.now ?? Date.now)()): QuotaSnapshot {
+    if (!Number.isFinite(retryAfterAt)) throw new Error("Quota cooldown expiry must be finite.");
+    const cooldown = { fetchedAt: now, windows: [{ id: "cooldown", remaining: 0, resetsAt: retryAfterAt }], retryAfterAt };
+    const entry = this.commit(provider, (current) => ({
+      snapshot: mergeSnapshots(current?.snapshot, cooldown, now), adapterId: "cooldown",
+    }), true);
+    return copyQuotaSnapshot(entry!.snapshot!);
+  }
+
+  clearCooldown(provider: string): void {
+    this.commit(provider, (entry) => {
+      if (!entry?.snapshot) return entry;
+      const snapshot = measuredQuota(entry.snapshot);
+      return snapshot && { ...entry, snapshot };
+    }, true);
+    for (const adapter of this.registry.values()) adapter.clearCooldown?.(provider);
+  }
+
+  private commit(provider: string, update: (entry: QuotaCacheEntry | undefined) => QuotaCacheEntry | undefined, required: boolean) {
+    const { cachePath, lockWaitMs = 1000 } = this.options;
+    const lock = cachePath ? (required ? waitForFileLock(cachePath, Math.min(lockWaitMs, 1000)) : tryFileLock(cachePath)) : undefined;
+    if (cachePath && required && !lock) throw new Error("Quota cache is busy.");
+    try {
+      this.load();
+      const current = this.data[provider];
+      const next = update(current);
+      if (next === current) return next;
+      if (next) this.data[provider] = next;
+      else delete this.data[provider];
+      if (cachePath && lock?.owns()) {
+        writeState(cachePath, { version: 1, byPool: this.data } satisfies QuotaCacheFile);
+      } else if (cachePath && required) {
+        throw new Error("Quota cache is busy.");
       }
+      return next;
+    } finally {
+      lock?.release();
     }
   }
 
@@ -260,7 +290,7 @@ export class QuotaStore {
     const entry = this.data[provider];
     if (entry?.lastErrorAt !== undefined && now - entry.lastErrorAt < (this.options.errorBackoffMs ?? 60_000)) return false;
     if (entry?.lastErrorAt !== undefined) return true;
-    if (!entry?.snapshot) return true;
+    if (!entry?.snapshot || !measuredQuota(entry.snapshot)) return true;
     const age = now - entry.snapshot.fetchedAt;
     return age >= interval(this.options.cacheTtlMs, provider, 120_000) || age > interval(this.options.maxAgeMs, provider, 900_000);
   }
@@ -314,39 +344,39 @@ export class QuotaStore {
           for (const provider of group) {
             const value = readings?.[provider];
             if (isQuotaSnapshot(value)) {
-              const existing = this.invalidate.has(provider) ? undefined : this.data[provider]?.snapshot;
-              changes[provider] = { snapshot: existing && existing.fetchedAt > value.fetchedAt ? existing : copyQuotaSnapshot(value), adapterId: adapter.id };
+              changes[provider] = { snapshot: copyQuotaSnapshot(value), adapterId: adapter.id };
               remaining.delete(provider);
             } else {
-              changes[provider] = { ...this.data[provider], lastError: sanitizedError(value), lastErrorAt: now() };
+              changes[provider] = { lastError: sanitizedError(value), lastErrorAt: now() };
             }
           }
         }));
       }
       if (this.revision !== revision) return;
       for (const provider of providers) {
-        if (!changes[provider]) changes[provider] = { ...this.data[provider], lastError: quotaError("timeout", errorMessages.timeout), lastErrorAt: now() };
+        if (!changes[provider]) changes[provider] = { lastError: quotaError("timeout", errorMessages.timeout), lastErrorAt: now() };
       }
-      if (cachePath) {
-        const commitLock = await acquireLock(cachePath, Math.min(lockWaitMs, 3000));
-        if (!commitLock) return;
-        try {
-          const disk = readCache(cachePath);
-          for (const [provider, entry] of Object.entries(changes)) {
-            const existing = this.invalidate.has(provider) ? undefined : disk[provider]?.snapshot;
-            if (entry.snapshot && existing && existing.fetchedAt > entry.snapshot.fetchedAt) {
-              disk[provider] = { ...disk[provider], snapshot: existing };
-            } else {
-              disk[provider] = entry;
-            }
+      const commitLock = cachePath ? await acquireLock(cachePath, Math.min(lockWaitMs, 3000)) : undefined;
+      try {
+        if (this.revision !== revision || (cachePath && !commitLock?.owns())) return;
+        this.load();
+        const committedAt = now();
+        for (const [provider, change] of Object.entries(changes)) {
+          const current = this.data[provider];
+          const incoming = change.snapshot;
+          if (!incoming) {
+            this.data[provider] = { ...current, ...change };
+            continue;
           }
-          if (commitLock.owns()) writeState(cachePath, { version: 1, byPool: disk } satisfies QuotaCacheFile);
-          this.data = disk;
-        } finally {
-          commitLock.release();
+          const existing = current?.snapshot;
+          const retryAfterAt = laterRetry(existing, incoming, committedAt);
+          this.data[provider] = existing && measuredQuota(existing) && !this.invalidate.has(provider) && existing.fetchedAt > incoming.fetchedAt
+            ? { ...current, snapshot: { ...existing, retryAfterAt } }
+            : { ...change, snapshot: { ...incoming, retryAfterAt } };
         }
-      } else {
-        this.data = Object.assign(empty(), this.data, changes);
+        if (cachePath) writeState(cachePath, { version: 1, byPool: this.data } satisfies QuotaCacheFile);
+      } finally {
+        commitLock?.release();
       }
       for (const provider of providers) this.invalidate.delete(provider);
     } finally {
