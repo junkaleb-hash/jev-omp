@@ -176,7 +176,7 @@ export class JevRouter {
     const jevMode = routeMode(request);
     const fallbackPools = jevMode === "off" ? [] : fallbackQuotaPools(seats, config);
     const base = { ...request, seats, catalog: this.catalog, quotaPolicy: this.quotaPolicy };
-    const early = filterCandidates({ ...base, waveAuthors: undefined, quotaSnapshots: undefined });
+    const early = filterCandidates({ ...base, waveAuthors: undefined, avoidModelFamily: undefined, quotaSnapshots: undefined });
     const pools = [...early.eligible.map(({ seat }) => seat.quotaPool), ...fallbackPools];
     const quota = await this.routeQuota(request, pools, jevMode !== "off" && (early.eligible.length > 1 || fallbackPools.length > 0));
     const now = request.now ?? Date.now();
