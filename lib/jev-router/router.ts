@@ -11,12 +11,15 @@ import { DEFAULT_QUOTA_POLICY, QuotaStore, copyQuotaSnapshot, createDefaultQuota
 import type { DefaultQuotaAdapterOptions, QuotaPolicy, QuotaSourceAdapter, QuotaStoreOptions, RateLimitHeaderAdapter } from "./quota/index.ts";
 import { DEFAULT_RANKING_POLICY, filterCandidates, rankCandidates } from "./ranker.ts";
 import type { RankOptions } from "./ranker.ts";
+import {
+  applySeatFallbacks, applyTierSeatFallbacks, fallbackQuotaPools, parseSeatFallbacks, withSeatFallbackTrace,
+} from "./seat-fallback.ts";
 import { parseTierPolicy } from "./tier-policy.ts";
 import { finishTierSelection, selectTier, tierUniverse } from "./tier-select.ts";
 import type { TierAssessment } from "./tier-select.ts";
 import type {
   Catalog, ClassificationPolicy, DecisionDetails, DecisionState, JevMode, NormalizedSeat, RankingPolicy, ResolvedTierPolicy,
-  RouteDecision, RouteRequest, RouteRule, RouterHealth, SeatSpec, ShadowChoice,
+  RouteDecision, RouteRequest, RouteRule, RouterHealth, SeatFallbackMap, SeatSpec, ShadowChoice,
 } from "./types.ts";
 
 export interface JevRouterOptions extends JudgeConfigOptions, ClientOptions {
@@ -25,6 +28,8 @@ export interface JevRouterOptions extends JudgeConfigOptions, ClientOptions {
   rankingPolicy?: Partial<RankingPolicy>;
   quotaPolicy?: Partial<QuotaPolicy>;
   quotaStore?: QuotaStore;
+  seatFallbacks?: SeatFallbackMap;
+  seatFallbackThreshold?: number;
   quotaStoreOptions?: Omit<QuotaStoreOptions, "adapters">;
   quotaAdapters?: readonly QuotaSourceAdapter[];
   defaultQuotaOptions?: DefaultQuotaAdapterOptions;
@@ -32,6 +37,8 @@ export interface JevRouterOptions extends JudgeConfigOptions, ClientOptions {
   ledger?: TurnLedger;
   judgeClient?: JudgeClient;
 }
+
+type FallbackConfig = ReturnType<typeof parseSeatFallbacks>;
 
 function routeMode(request: RouteRequest): JevMode {
   const mode = request.jevMode ?? "on";
@@ -49,8 +56,10 @@ export class JevRouter {
   readonly #config: ResolvedJudgeConfig;
   readonly #judgeClient: JudgeClient;
   private readonly customJudge: boolean;
+  private readonly seatFallbackConfig: FallbackConfig;
 
   constructor(options: JevRouterOptions = {}) {
+    this.seatFallbackConfig = parseSeatFallbacks(options.seatFallbacks, options.seatFallbackThreshold);
     this.#config = resolveJudgeConfig(options);
     this.catalog = mergeCatalog(DEFAULT_CATALOG, options.catalog);
     this.classificationPolicy = { ...DEFAULT_CLASSIFICATION_POLICY, ...options.classificationPolicy };
@@ -96,31 +105,54 @@ export class JevRouter {
 
   async route(request: RouteRequest): Promise<RouteDecision> {
     if (typeof request.brief !== "string") throw new Error("The task brief must be a string.");
+    const config = this.fallbackConfig(request);
     const policy = request.tierPolicy === undefined ? undefined : parseTierPolicy(request.tierPolicy, this.catalog);
-    if (policy && request.role !== undefined && policy.tierRoles.has(request.role)) return this.routeTier(request, policy);
-    if (!policy) return this.routeClassic(request);
-    const decision = await this.routeClassic(request);
-    const { seat, effort, shadowChoice } = decision;
+    if (policy && request.role !== undefined && policy.tierRoles.has(request.role)) return this.routeTier(request, policy, config);
+    const decision = await this.routeClassic(request, config);
+    if (!policy) return decision;
+    const { seat, effort, seatFallbacks, shadowChoice } = decision;
     return {
-      ...decision, ...fixedTierAudit(seat, effort),
-      shadowChoice: shadowChoice && { ...shadowChoice, ...fixedTierAudit(shadowChoice.seat, shadowChoice.effort) },
+      ...decision, ...fixedTierAudit(seat, effort, seatFallbacks),
+      shadowChoice: shadowChoice && {
+        ...shadowChoice, ...fixedTierAudit(shadowChoice.seat, shadowChoice.effort, shadowChoice.seatFallbacks),
+      },
     };
   }
 
-  private async routeTier(request: RouteRequest, policy: ResolvedTierPolicy): Promise<RouteDecision> {
+  private fallbackConfig(request: RouteRequest): FallbackConfig {
+    const { seatFallbacks, seatFallbackThreshold } = request;
+    const defaults = this.seatFallbackConfig;
+    if (seatFallbacks === undefined && seatFallbackThreshold === undefined) return defaults;
+    const parsed = parseSeatFallbacks(seatFallbacks, seatFallbackThreshold === undefined ? defaults.threshold : seatFallbackThreshold);
+    return seatFallbacks === undefined ? { ...parsed, chains: defaults.chains } : parsed;
+  }
+
+  private async routeTier(request: RouteRequest, policy: ResolvedTierPolicy, config: FallbackConfig): Promise<RouteDecision> {
     const seats = tierUniverse(policy);
-    const { effort } = request;
-    if (effort !== undefined && !seats.some((seat) => seat.efforts.includes(effort))) throw new Error("Requested effort is not allowed by any seat.");
     const jevMode = routeMode(request);
-    const quota = await this.routeQuota(request, seats, jevMode !== "off");
+    const fallbackPools = jevMode === "off" ? [] : fallbackQuotaPools(seats, config);
+    const { effort } = request;
+    if (effort !== undefined && !fallbackPools.length && !seats.some((seat) => seat.efforts.includes(effort))) {
+      throw new Error("Requested effort is not allowed by any seat.");
+    }
+    const quota = await this.routeQuota(request, [...seats.map(({ quotaPool }) => quotaPool), ...fallbackPools], jevMode !== "off");
     const now = request.now ?? Date.now();
-    const choose = (assessment: TierAssessment) => {
-      const selection = selectTier({ policy, request, quota, now, assessment, catalog: this.catalog, quotaPolicy: this.quotaPolicy });
+    const choose = (assessment: TierAssessment, fallback?: ReturnType<typeof applyTierSeatFallbacks>) => {
+      const activePolicy = fallback?.policy ?? policy;
+      const activeSeats = tierUniverse(activePolicy);
+      if (effort !== undefined && !activeSeats.some((seat) => seat.efforts.includes(effort))) {
+        throw new Error("Requested effort is not allowed by any seat.");
+      }
+      const selection = selectTier({
+        policy: activePolicy, request: fallback ? { ...request, waveAuthors: fallback.waveAuthors } : request,
+        quota, now, assessment, catalog: this.catalog, quotaPolicy: this.quotaPolicy, authorSeats: fallback?.authorSeats,
+      });
       const picked = selection.rule === "quota" ? this.ledger.pick(
         `${request.ledgerKey ?? "tier"}:${selection.tierUsed}`, selection.finalists.map(({ seat }) => seat.key),
         selection.finalists.map(({ quota }) => quota.pace), { persist: jevMode === "on" && request.persist !== false },
       ) : undefined;
-      return finishTierSelection(selection, picked);
+      const choice = finishTierSelection(selection, picked, fallback?.applications);
+      return fallback ? withSeatFallbackTrace(choice, activeSeats, fallback.applications) : choice;
     };
     const staticChoice = jevMode === "on" ? null : choose({
       source: jevMode === "shadow" ? "shadow" : "static", degraded: false, degradedReasons: [],
@@ -128,52 +160,75 @@ export class JevRouter {
       classification: { judgeUsed: null, judgeModel: null, latencyMs: 0, attempts: [] },
     });
     if (staticChoice && jevMode === "off") return { ...staticChoice, jevMode, shadowChoice: null };
+    const fallback = fallbackPools.length ? applyTierSeatFallbacks(policy, {
+      config, catalog: this.catalog, quotaPolicy: this.quotaPolicy, quota, now, request,
+    }) : undefined;
     const questions = buildClassificationQuestions({ needKind: true, needDifficulty: true, catalog: this.catalog });
-    const live = choose(await this.assess(request, questions));
+    const live = choose(await this.assess(request, questions), fallback);
     return staticChoice ? { ...staticChoice, jevMode, shadowChoice: live } : { ...live, jevMode, shadowChoice: null };
   }
 
-  private async routeClassic(request: RouteRequest): Promise<RouteDecision> {
+  private async routeClassic(request: RouteRequest, config: FallbackConfig): Promise<RouteDecision> {
     if (!Array.isArray(request.seats) || !request.seats.length) throw new Error("At least one seat is required.");
     const seats = request.seats.map((seat): NormalizedSeat => {
       validateSeat(seat);
       return normalizeSeat(seat, this.catalog);
     });
     if (new Set(seats.map((seat) => seat.key)).size !== seats.length) throw new Error("Seat keys must be unique.");
-    if (request.effort && !seats.some((seat) => seat.efforts.includes(request.effort!))) throw new Error("Requested effort is not allowed by any seat.");
     const jevMode = routeMode(request);
+    const fallbackPools = jevMode === "off" ? [] : fallbackQuotaPools(seats, config);
+    if (request.effort && !fallbackPools.length && !seats.some((seat) => seat.efforts.includes(request.effort!))) {
+      throw new Error("Requested effort is not allowed by any seat.");
+    }
     const base = { ...request, seats, catalog: this.catalog, quotaPolicy: this.quotaPolicy };
     const early = filterCandidates({ ...base, waveAuthors: undefined, quotaSnapshots: undefined });
-    const quota = await this.routeQuota(request, early.eligible.map(({ seat }) => seat), jevMode !== "off" && early.eligible.length > 1);
-    const rank: RankOptions = { ...base, quotaSnapshots: quota.byPool, now: request.now ?? Date.now() };
-    const eligible = filterCandidates(rank);
-    if (request.effort && !eligible.eligible.some((candidate) => candidate.seat.efforts.includes(request.effort!))) {
-      throw new Error("Requested effort is not allowed by any eligible seat.");
-    }
-    const first = eligible.eligible[0].seat;
-    const needKind = eligible.eligible.length > 1;
-    const needDifficulty = !request.effort && eligible.eligible.some((candidate) => candidate.seat.efforts.length > 1);
-    const baseClassification = { judgeUsed: null, judgeModel: null, latencyMs: 0, attempts: [] };
-    const staticChoice = (source: "static" | "shadow" | "single"): RouteDecision => {
+    const pools = [...early.eligible.map(({ seat }) => seat.quotaPool), ...fallbackPools];
+    const quota = await this.routeQuota(request, pools, jevMode !== "off" && (early.eligible.length > 1 || fallbackPools.length > 0));
+    const now = request.now ?? Date.now();
+    const rank: RankOptions = { ...base, quotaSnapshots: quota.byPool, now };
+    const eligibleFor = (options: RankOptions) => {
+      if (request.effort && !options.seats.some((seat) => seat.efforts.includes(request.effort!))) {
+        throw new Error("Requested effort is not allowed by any seat.");
+      }
+      const eligible = filterCandidates(options);
+      if (request.effort && !eligible.eligible.some(({ seat }) => seat.efforts.includes(request.effort!))) {
+        throw new Error("Requested effort is not allowed by any eligible seat.");
+      }
+      return eligible;
+    };
+    const fixedChoice = (eligible: ReturnType<typeof filterCandidates>, source: "static" | "shadow" | "single"): ShadowChoice => {
+      const seat = eligible.eligible[0].seat;
       const filterRule = [...eligible.steps].reverse().find((step) => step.status === "applied")?.name as RouteRule | undefined;
-      const rule: RouteRule = source === "single" ? (seats.length > 1 && filterRule ? filterRule : "single") : "static";
+      const rule = source === "single" ? (seats.length > 1 && filterRule ? filterRule : "single") : "static";
       return {
-        jevMode, source, degraded: false, degradedReasons: [], rule,
-        seat: first, effort: request.effort ?? pickEffortFromOutcome(first.efforts, undefined, this.catalog),
-        allowedEfforts: first.efforts, kind: null, kindDistribution: null, difficulty: null,
-        classification: baseClassification, quota, steps: eligible.steps, candidates: eligible.candidates, shadowChoice: null,
-        summary: `Selected ${first.key} (${source}).`,
+        source, degraded: false, degradedReasons: [], rule, seat,
+        effort: request.effort ?? pickEffortFromOutcome(seat.efforts, undefined, this.catalog),
+        allowedEfforts: seat.efforts, kind: null, kindDistribution: null, difficulty: null,
+        classification: { judgeUsed: null, judgeModel: null, latencyMs: 0, attempts: [] },
+        quota, steps: eligible.steps, candidates: eligible.candidates,
+        summary: `Selected ${seat.key} (${source}).`,
       };
     };
-    if (jevMode === "off") return staticChoice("static");
-    if (!needKind && !needDifficulty) {
-      if (jevMode === "shadow") {
-        const { jevMode: _mode, shadowChoice: _shadow, ...live } = staticChoice("single");
-        return { ...staticChoice("shadow"), shadowChoice: live };
-      }
-      return staticChoice("single");
-    }
+    const staticChoice = jevMode === "on" ? null : fixedChoice(eligibleFor(rank), jevMode === "off" ? "static" : "shadow");
+    if (staticChoice && jevMode === "off") return { ...staticChoice, jevMode, shadowChoice: null };
 
+    const fallback = fallbackPools.length ? applySeatFallbacks(seats, {
+      config, catalog: this.catalog, quotaPolicy: this.quotaPolicy, quota, now, request,
+    }) : undefined;
+    const liveRank = fallback ? { ...rank, seats: fallback.seats, waveAuthors: fallback.waveAuthors } : rank;
+    const eligible = eligibleFor(liveRank);
+    const needKind = eligible.eligible.length > 1;
+    const needDifficulty = !request.effort && eligible.eligible.some(({ seat }) => seat.efforts.length > 1);
+    const choice = needKind || needDifficulty
+      ? await this.rankClassic(request, liveRank, jevMode, needKind, needDifficulty, quota)
+      : fixedChoice(eligible, "single");
+    const live = fallback ? withSeatFallbackTrace(choice, fallback.seats, fallback.applications) : choice;
+    return staticChoice ? { ...staticChoice, jevMode, shadowChoice: live } : { ...live, jevMode, shadowChoice: null };
+  }
+
+  private async rankClassic(
+    request: RouteRequest, rank: RankOptions, jevMode: JevMode, needKind: boolean, needDifficulty: boolean, quota: DecisionDetails["quota"],
+  ): Promise<ShadowChoice> {
     const questions = buildClassificationQuestions({ needKind, needDifficulty, catalog: this.catalog });
     const { kind, kindDistribution, difficulty, classification, ...state } = await this.assess(request, questions);
     const result = rankCandidates({
@@ -182,22 +237,18 @@ export class JevRouter {
     });
     const effort = request.effort ?? pickEffortFromOutcome(result.picked.efforts, classification.difficulty, this.catalog);
     const primary = state.degradedReasons[0];
-    const choice: ShadowChoice = {
+    return {
       ...state, seat: result.picked, effort, allowedEfforts: result.picked.efforts, rule: result.rule,
       kind, kindDistribution, difficulty, classification, quota, candidates: result.candidates, steps: result.steps,
       summary: `Selected ${result.picked.key} (${state.source}${primary ? `: ${primary.code}` : ""}).`,
     };
-    return jevMode === "shadow"
-      ? { ...staticChoice("shadow"), shadowChoice: choice }
-      : { ...choice, jevMode, shadowChoice: null };
   }
 
-  private async routeQuota(request: RouteRequest, seats: readonly NormalizedSeat[], useLive: boolean): Promise<DecisionDetails["quota"]> {
+  private async routeQuota(request: RouteRequest, pools: readonly string[], useLive: boolean): Promise<DecisionDetails["quota"]> {
     if (request.quotaSnapshots) return { source: "provided", byPool: Object.fromEntries(Object.entries(request.quotaSnapshots)
       .filter(([, snapshot]) => isQuotaSnapshot(snapshot)).map(([pool, snapshot]) => [pool, copyQuotaSnapshot(snapshot)])) };
     if (request.liveQuota === false) return { source: "disabled", byPool: {} };
-    const pools = [...new Set(seats.map((seat) => seat.quotaPool))];
-    const snapshots = useLive ? await this.quotaStore.refresh(pools) : this.quotaStore.getQuota(pools);
+    const snapshots = useLive ? await this.quotaStore.refresh(pools) : this.quotaStore.getQuota([...new Set(pools)]);
     return { source: "store", byPool: snapshots };
   }
 

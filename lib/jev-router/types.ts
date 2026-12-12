@@ -15,6 +15,17 @@ export interface SeatSpec {
   mode?: "native" | "headless";
 }
 
+export type SeatFallbackMap = Readonly<Record<string, SeatSpec | readonly SeatSpec[]>>;
+export const DEFAULT_SEAT_FALLBACK_THRESHOLD = 0.05;
+
+export interface SeatFallbackApplication {
+  from: string;
+  to: string;
+  reason: "cooldown" | "exhausted";
+  remaining: number | null;
+  threshold: number;
+}
+
 export interface ModelCatalogEntry {
   short?: string;
   capability: Record<string, number>;
@@ -151,6 +162,8 @@ export interface RouteRequest {
   /** Enables tiered routing for the roles listed in the policy. Other requests use the caller's seats. */
   tierPolicy?: TierPolicy;
   jevMode?: JevMode;
+  seatFallbacks?: SeatFallbackMap;
+  seatFallbackThreshold?: number;
   excludeSeat?: string | readonly string[];
   excludeVendor?: string | readonly string[];
   crossVendorJudge?: boolean;
@@ -194,6 +207,7 @@ export interface RankStepTrace {
 
 export type RouteRule =
   | "single"
+  | "seat-fallback"
   | "static"
   | "exclude-seat"
   | "exclude-vendor"
@@ -234,6 +248,8 @@ export interface DecisionDetails extends Partial<TierAudit> {
   candidates: CandidateTrace[];
   steps: RankStepTrace[];
   summary: string;
+  seatFallback?: SeatFallbackApplication | null;
+  seatFallbacks?: readonly SeatFallbackApplication[];
 }
 
 export type ShadowChoice = DecisionDetails & DecisionState;
