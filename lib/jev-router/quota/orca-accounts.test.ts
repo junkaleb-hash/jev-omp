@@ -170,6 +170,21 @@ test("one Orca call serves every requested provider and unusable output names no
   }
 });
 
+test("an Orca read that first refreshes idle accounts is not cut short", async () => {
+  const limits: number[] = [];
+  const read = (timeoutMs?: number) => createOrcaAccountsQuotaAdapter({
+    bin: "/fixture/orca", timeoutMs,
+    execFileImpl: ((_file: string, _args: string[], options: { timeout: number }, callback: (error: Error | null, out: string) => void) => {
+      limits.push(options.timeout);
+      callback(null, orcaJson({ codex: ok({ weekly: used(10) }) }));
+    }) as unknown as ExecImpl,
+  }).fetch({ providers: ["openai-codex"], now });
+  await read();
+  await read(700);
+  assert.ok(limits[0] >= 12_000, `a refresh can take 9 s, but the limit was ${limits[0]}ms`);
+  assert.equal(limits[1], 700);
+});
+
 const window = (id: string, remaining: number, hours = 100, scope?: string): QuotaWindow =>
   ({ id, remaining, durationMs: WEEK, resetsAt: now + hours * HOUR, scope });
 const account = (windows: QuotaWindow[], extra: Partial<QuotaSnapshot> = {}): QuotaSnapshot => ({ fetchedAt: now, windows, ...extra });

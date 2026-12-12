@@ -5,6 +5,9 @@ import { findBin, quotaError, remainingAfterPercent, runFile, timeMs } from "./p
 import type { ProviderIO } from "./provider-io.ts";
 import type { QuotaFetchError, QuotaPolicy, QuotaSnapshot, QuotaSourceAdapter, QuotaWindow } from "./types.ts";
 
+// Orca refreshes idle readings before it answers. That took up to 9 s when measured, against 0.3 s for a repeat call.
+const READ_TIMEOUT_MS = 15_000;
+
 export interface OrcaAccountsQuotaOptions extends ProviderIO {
   bin?: string;
   timeoutMs?: number;
@@ -115,7 +118,7 @@ export function createOrcaAccountsQuotaAdapter(options: OrcaAccountsQuotaOptions
       const bin = findBin("orca", options.bin || env.ORCA_CLI_COMMAND, env, ["/Applications/Orca.app/Contents/Resources/bin/orca"]);
       if (!bin) return each(() => quotaError("unavailable", "Orca CLI is unavailable."));
       try {
-        const payload = JSON.parse(await runFile(options, bin, ["account", "list", "--json"], options.timeoutMs ?? 5000, context?.signal));
+        const payload = JSON.parse(await runFile(options, bin, ["account", "list", "--json"], options.timeoutMs ?? READ_TIMEOUT_MS, context?.signal));
         return each((provider) => aggregateAccountSnapshots(
           provider, accountsOf(provider, payload?.result, now), options.quotaPolicy, now, options.exhaustedAt,
         ) ?? quotaError("unavailable", "Orca reports no usable account."));
