@@ -175,6 +175,21 @@ test("diversified calls cover every family and use the DeepSeek pool with the hi
   assert.equal(turns.find(({ picked }) => picked.key === "muse")?.rule, "model-family");
 });
 
+test("a minor share of a family's weakest kind does not end its turns", () => {
+  const families = (options: Parameters<typeof rank>[1]) => {
+    const ledger = new MemoryLedger();
+    const inputs = [deepseekGo, muse, glm];
+    return Array.from({ length: 3 }, () => rank(inputs, { ledger, ...options }).picked.key).sort();
+  };
+  const mixed = { kind: "research", probabilities: { research: 0.8, backend: 0.08, review: 0.12 } };
+  const all = ["deepseek-go", "glm", "muse"];
+  assert.deepEqual(families({ ...mixed, diversifyFamily: true }), all);
+  assert.deepEqual(families({ degraded: true, diversifyFamily: true }), all);
+  assert.ok(!families(mixed).includes("deepseek-go"));
+  const reviewing = { kind: "review", probabilities: { review: 0.9, research: 0.1 } };
+  assert.ok(!families({ ...reviewing, diversifyFamily: true }).includes("deepseek-go"));
+});
+
 test("pools of one family share its turns even when another family has pools of its own", () => {
   const ledger = new MemoryLedger();
   const glmTwo = subscription("glm-2", "zhipu-2", "zhipu-2/glm-5.3");

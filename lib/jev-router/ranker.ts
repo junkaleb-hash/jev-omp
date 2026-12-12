@@ -96,7 +96,9 @@ export function rankCandidates(options: RankOptions): {
   const gap = unknownKind ? Math.max(tolerance, policy.quotaReliefCapabilityGap) : policy.quotaReliefCapabilityGap;
   const best = Math.max(...current().map((candidate) => candidate.capability));
   const floor = Math.max(best - gap, best >= policy.minQualifiedCapability ? policy.minQualifiedCapability : -Infinity);
-  apply("capability-floor", (candidate) => candidate.capability >= floor);
+  // Rotating families count as equals within the tie tolerance, or any share of a family's weakest kind would end its turns.
+  const slack = options.diversifyFamily ? tolerance : 0;
+  apply("capability-floor", (candidate) => candidate.capability >= floor - slack);
 
   const healthy = (candidate: CandidateTrace) => candidate.quota.tier === "healthy" || candidate.quota.tier === "unknown";
   const surplus = (candidate: CandidateTrace) => candidate.quota.tier === "surplus" && candidate.capability >= best - policy.surplusCapabilityGap;
