@@ -87,6 +87,7 @@ export interface JudgeAttempt {
   status?: number;
   errorCode?: DegradedCode;
   error?: string;
+  retryAfterAt?: number;
 }
 
 export interface ClassificationPolicy {
