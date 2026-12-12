@@ -1,6 +1,6 @@
 import { DEFAULT_RESERVATION_FLOOR } from "../tier-policy.ts";
 import { DEFAULT_SEAT_FALLBACK_THRESHOLD } from "../types.ts";
-import { DEFAULT_QUOTA_POLICY, classifyTier, isCoolingDown, resolveProviderSetting, standingOf } from "./balance.ts";
+import { DEFAULT_QUOTA_POLICY, isCoolingDown, pickAccount, resolveProviderSetting } from "./balance.ts";
 import { findBin, quotaError, remainingAfterPercent, runFile, timeMs } from "./provider-io.ts";
 import type { ProviderIO } from "./provider-io.ts";
 import type { QuotaFetchError, QuotaPolicy, QuotaSnapshot, QuotaSourceAdapter, QuotaWindow } from "./types.ts";
@@ -8,60 +8,30 @@ import type { QuotaFetchError, QuotaPolicy, QuotaSnapshot, QuotaSourceAdapter, Q
 // Orca refreshes idle readings before it answers. That took up to 9 s when measured, against 0.3 s for a repeat call.
 const READ_TIMEOUT_MS = 15_000;
 
-/** The limits the router applies to the result. One cached reading serves every request, so set them to what the caller routes with. */
-export interface AccountRankLimits {
-  /** The seat fallback threshold. */
-  exhaustedAt?: number;
-  /** The tier policy's reservation floor. */
-  reservationFloor?: number;
-}
-
-export interface OrcaAccountsQuotaOptions extends ProviderIO, AccountRankLimits {
+export interface OrcaAccountsQuotaOptions extends ProviderIO {
   bin?: string;
   timeoutMs?: number;
-  quotaPolicy?: QuotaPolicy;
 }
 
-// Only an exhausted account sends work to a stand-in, so any held account goes first.
-const accountRanks = ["surplus", "healthy", "tight", "held", "exhausted"] as const;
-
 /**
- * Reduces the accounts of one provider to the windows of the best account.
- * Each window scope picks its own account, judged on every window a model of that scope would see.
+ * Joins the accounts of one provider. The router picks an account per seat from `accounts`.
+ * `windows` holds the pick under the default limits, one account per window scope, for readers that know neither seat nor limits.
  */
 export function aggregateAccountSnapshots(
-  provider: string, accounts: readonly QuotaSnapshot[], quotaPolicy: QuotaPolicy = DEFAULT_QUOTA_POLICY,
-  now = Date.now(), { exhaustedAt = 0, reservationFloor = DEFAULT_RESERVATION_FLOOR }: AccountRankLimits = {},
+  provider: string, accounts: readonly QuotaSnapshot[], quotaPolicy: QuotaPolicy = DEFAULT_QUOTA_POLICY, now = Date.now(),
 ): QuotaSnapshot | undefined {
-  // Tiered routing drops a seat at the default threshold even when the configured one is lower.
-  const emptyAt = Math.max(exhaustedAt, DEFAULT_SEAT_FALLBACK_THRESHOLD);
   const ready = accounts.filter((account) => !isCoolingDown(account, now));
   if (!ready.length) return [...accounts].sort((a, b) => a.retryAfterAt! - b.retryAfterAt!)[0];
   const reserve = resolveProviderSetting(quotaPolicy.providerReserve, provider, quotaPolicy.reserve);
-  const judge = (windows: readonly QuotaWindow[]) => {
-    const standing = standingOf(windows, reserve, now, quotaPolicy)!;
-    const least = Math.min(...standing.windows.map(({ remaining }) => remaining));
-    const tier = classifyTier(standing, quotaPolicy);
-    const rank = least <= emptyAt ? "exhausted" : least <= reservationFloor && tier !== "held" ? "tight" : tier;
-    return { order: accountRanks.findIndex((name) => name === rank), pace: rank === "exhausted" ? 0 : standing.pace, least };
-  };
-  const best = (scope: string | undefined) => ready.filter(({ windows }) => windows.some((window) => window.scope === scope))
-    .map((account) => ({ account, ...judge(account.windows.filter((window) => !window.scope || window.scope === scope)) }))
-    .sort((a, b) => a.order - b.order || b.pace - a.pace || b.least - a.least)[0]?.account;
-
-  const general = best(undefined);
-  const scopes = new Set(ready.flatMap(({ windows }) => windows.flatMap(({ scope }) => scope ?? [])));
-  const winners = new Set(general && [general]);
-  const windows = general ? general.windows.filter(({ scope }) => !scope) : [];
-  for (const scope of scopes) {
-    const winner = best(scope)!;
-    winners.add(winner);
-    windows.push(...winner.windows.filter((window) => window.scope === scope));
-    if (winner !== general) {
-      windows.push(...winner.windows.filter((window) => !window.scope).map((window) => ({ ...window, id: `${scope}:${window.id}`, scope })));
-    }
-  }
-  return windows.length ? { fetchedAt: Math.min(...[...winners].map(({ fetchedAt }) => fetchedAt)), windows } : undefined;
+  const limits = { exhaustedAt: DEFAULT_SEAT_FALLBACK_THRESHOLD, reservationFloor: DEFAULT_RESERVATION_FLOOR };
+  const lists = ready.map(({ windows }) => windows);
+  const scopes = [...new Set(lists.flat().map(({ scope }) => scope))];
+  const windows = scopes.flatMap((scope) => {
+    const visible = lists.filter((list) => list.some((window) => window.scope === scope))
+      .map((list) => list.filter((window) => !window.scope || window.scope === scope));
+    return pickAccount(visible, reserve, now, quotaPolicy, limits).filter((window) => window.scope === scope);
+  });
+  return { fetchedAt: Math.min(...ready.map(({ fetchedAt }) => fetchedAt)), windows, ...(lists.length > 1 && { accounts: lists }) };
 }
 
 function windowOf(id: string, raw: any, now: number, scope?: string): QuotaWindow[] {
@@ -128,7 +98,7 @@ export function createOrcaAccountsQuotaAdapter(options: OrcaAccountsQuotaOptions
       try {
         const payload = JSON.parse(await runFile(options, bin, ["account", "list", "--json"], options.timeoutMs ?? READ_TIMEOUT_MS, context?.signal));
         return each((provider) => aggregateAccountSnapshots(
-          provider, accountsOf(provider, payload?.result, now), options.quotaPolicy, now, options,
+          provider, accountsOf(provider, payload?.result, now), undefined, now,
         ) ?? quotaError("unavailable", "Orca reports no usable account."));
       } catch (error) {
         const timeout = context?.signal?.aborted || (error as { killed?: boolean })?.killed === true;

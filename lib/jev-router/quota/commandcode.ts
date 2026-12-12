@@ -1,5 +1,5 @@
 import { resolveJudgeConfig } from "../config.ts";
-import { DAY, HOUR, getJson, onHttpsHost, providerSignal, quotaError, reading, resolveKey, timeMs } from "./provider-io.ts";
+import { DAY, HOUR, getJson, liveReset, onHttpsHost, providerSignal, quotaError, reading, resolveKey, timeMs } from "./provider-io.ts";
 import type { KeyOptions } from "./provider-io.ts";
 import type { QuotaFetchContext, QuotaFetchError, QuotaSnapshot, QuotaSourceAdapter, QuotaWindow } from "./types.ts";
 
@@ -40,11 +40,11 @@ function accountsOf(options: CommandCodeQuotaOptions): Map<string, Account> {
 const finite = (value: unknown): number | undefined => typeof value === "number" && Number.isFinite(value) ? value : undefined;
 const share = (value: number) => Math.max(0, Math.min(1, value));
 
-function limitWindow(id: string, raw: any, durationMs: number): QuotaWindow[] {
+function limitWindow(id: string, raw: any, durationMs: number, now: number): QuotaWindow[] {
   const used = finite(raw?.used);
   const cap = finite(raw?.cap);
   const remaining = raw?.exceeded === true ? 0 : used !== undefined && cap !== undefined && cap > 0 ? share(1 - used / cap) : undefined;
-  return remaining === undefined ? [] : [{ id, remaining, durationMs, resetsAt: timeMs(raw.resetAt) }];
+  return remaining === undefined ? [] : [{ id, remaining, durationMs, resetsAt: liveReset(raw.resetAt, remaining, now) }];
 }
 
 function monthlyWindow(left: number | undefined, cap: number | undefined, period: any, now: number): QuotaWindow[] {
@@ -79,7 +79,7 @@ async function accountQuota(options: CommandCodeQuotaOptions, account: Account, 
   const cap = left !== undefined && used !== undefined ? left + used : account.monthlyCap;
   return reading([
     ...(limits?.limited === false ? [] : [
-      ...limitWindow("five_hour", limits?.fiveHour, 5 * HOUR), ...limitWindow("weekly", limits?.weekly, 7 * DAY),
+      ...limitWindow("five_hour", limits?.fiveHour, 5 * HOUR, now), ...limitWindow("weekly", limits?.weekly, 7 * DAY, now),
     ]),
     ...monthlyWindow(left, cap, "data" in period ? period.data : undefined, now),
   ], now);

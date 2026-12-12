@@ -265,6 +265,14 @@ test("OpenCode Go runs the Pi command key only when its own key sources are empt
   assert.deepEqual([blocked.commands, blocked.tokens], [[], []]);
 });
 
+test("a spent OpenCode Go window stays spent when its reset time has just passed", async () => {
+  const adapter = createOpenCodeGoQuotaAdapter({ apiKey: "fixture-go", env: {}, homedir: () => "/fixture-home", fetchImpl: mockFetch(() => Response.json({
+    usage: { rolling: { percent: 100, resetsAt: now - 500 }, weekly: { percent: 10, resetsAt: now - 500 }, monthly: { percent: 100, resetsAt: now + 1000 } },
+  })) });
+  const { windows } = from(await adapter.fetch({ providers: ["opencode-go"], now }), "opencode-go");
+  assert.deepEqual(windows.map(({ remaining, resetsAt }) => [remaining, resetsAt]), [[0, undefined], [0.9, now - 500], [0, now + 1000]]);
+});
+
 test("OpenCode Go leaves a Pi key alone when that entry points at another host", async (t) => {
   const home = fixtureDir(t);
   const path = writePiKey(home, "!print-key");

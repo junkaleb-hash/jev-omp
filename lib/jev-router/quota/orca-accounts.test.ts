@@ -10,7 +10,7 @@ import type { SeatSpec } from "../types.ts";
 import {
   DEFAULT_QUOTA_POLICY, aggregateAccountSnapshots, createDefaultQuotaAdapters, createOrcaAccountsQuotaAdapter, isQuotaSnapshot, summarizeStanding,
 } from "./index.ts";
-import type { AccountRankLimits, QuotaFetchResult, QuotaSnapshot, QuotaWindow } from "./index.ts";
+import type { QuotaFetchResult, QuotaSnapshot, QuotaWindow } from "./index.ts";
 
 const now = 1_814_000_000_000;
 const HOUR = 3_600_000;
@@ -75,16 +75,46 @@ test("the stand-in takes over once every Antigravity account is drained", async 
   assert.equal(decision.seatFallback?.reason, "exhausted");
 });
 
-test("the router ranks accounts with its own fallback threshold and reserve", async () => {
-  const nearReset = { accountId: "a1", rateLimits: ok({ buckets: [bucket("gemini-weekly", 88, 1)] }) };
-  const json = orcaJson({ antigravityAccounts: [nearReset, { accountId: "a2", rateLimits: ok({ buckets: [bucket("gemini-weekly", 80)] }) }] });
-  const left = async (extra: JevRouterOptions) => {
-    const { quota } = await createJevRouter(routerOptions(json, extra)).route({ brief: "task", seats: [neon], now });
-    return shares(quota.byPool[agy])["gemini-weekly"];
-  };
-  assert.equal(await left({}), 12);
-  assert.equal(await left({ seatFallbackThreshold: 0.15 }), 20);
-  assert.equal(await left({ quotaPolicy: { providerReserve: { [agy]: 0 }, maxPace: 0.1 } }), 20);
+const weeklyAccounts = (...accounts: Array<[used: number, hours: number]>) => orcaJson({
+  antigravityAccounts: accounts.map(([share, hours], index) => ({ accountId: `a${index}`, rateLimits: ok({ buckets: [bucket("gemini-weekly", share, hours)] }) })),
+});
+const opus = { agent: "claude", model: "claude-opus-5-5", efforts: ["high"] } satisfies SeatSpec;
+
+test("a request's own threshold judges every account in a reading that another request cached", async () => {
+  const router = createJevRouter(routerOptions(weeklyAccounts([88, 1], [80, 100])));
+  const route = async (seatFallbackThreshold?: number) =>
+    (await router.route({ brief: "task", seats: [neon], now, seatFallbackThreshold })).seat.key;
+  assert.deepEqual([await route(), await route(0.15), await route(0.2)], [seatKey(neon), seatKey(neon), seatKey(ultra)]);
+});
+
+test("a tier policy's own reservation floor judges every account in a cached reading", async () => {
+  const router = createJevRouter(routerOptions(weeklyAccounts([80, 10], [20, 120])));
+  const route = async (reservationFloor: number) => (await router.route({
+    brief: "task", role: "feature", now, tierPolicy: { mainTier: { primary: [neon, opus] }, reservationFloor },
+  })).candidates.find(({ seat }) => seat.key === seatKey(neon));
+  assert.equal((await route(0.15))?.excludedBy, undefined);
+  const kept = await route(0.25);
+  assert.equal(kept?.excludedBy, undefined);
+  assert.equal(kept?.quota.windows[0].remaining, 0.8);
+  assert.equal((await route(0.9))?.excludedBy, "quota-tier");
+});
+
+test("tiered routing keeps a seat with a 60% account when the threshold is below five percent", async () => {
+  const router = createJevRouter(routerOptions(weeklyAccounts([96, 1], [40, 120]), { seatFallbackThreshold: 0.02 }));
+  const decision = await router.route({ brief: "task", role: "feature", now, tierPolicy: { mainTier: { primary: [neon, opus] } } });
+  assert.notEqual(decision.candidates.find(({ seat }) => seat.key === seatKey(neon))?.excludedBy, "hard-unavailable");
+});
+
+test("a low threshold still lets seat-list routing spend an account that is about to reset", async () => {
+  const router = createJevRouter(routerOptions(weeklyAccounts([97, 1], [95.1, 100]), { seatFallbackThreshold: 0.02 }));
+  const decision = await router.route({ brief: "task", seats: [neon, opus], now });
+  assert.equal(decision.seat.key, seatKey(neon));
+  assert.equal(decision.candidates[0].quota.tier, "surplus");
+});
+
+test("an account at exactly the threshold counts as drained", async () => {
+  const decision = await createJevRouter(routerOptions(weeklyAccounts([97, 100], [95, 100]))).route({ brief: "task", seats: [neon], now });
+  assert.equal(decision.seat.key, seatKey(ultra));
 });
 
 test("Antigravity scopes pick their accounts independently and ignore other buckets", async () => {
@@ -211,18 +241,6 @@ test("accounts rank by tier, then pace, then remaining share, then input order",
   assert.equal(pick(account([window("first", 0.5)]), account([window("second", 0.5)]))?.windows[0].id, "first");
 });
 
-test("account ranking follows the limits the router reads the result with", () => {
-  const ranked = (limits: AccountRankLimits, ...accounts: QuotaSnapshot[]) =>
-    shares(aggregateAccountSnapshots("anthropic", accounts, DEFAULT_QUOTA_POLICY, now, limits)).week;
-  const nearReset = (remaining: number) => account([window("week", remaining, 1)]);
-  const half = account([window("week", 0.5, 160)]);
-  assert.equal(ranked({ exhaustedAt: 0.02 }, nearReset(0.04), half), 50, "tiered routing drops a seat at 5% whatever the threshold");
-  assert.equal(ranked({ exhaustedAt: 0.02 }, nearReset(0.01), account([window("week", 0.04, 100)])), 4, "4% is above a 2% threshold");
-  const healthy = account([window("week", 0.8, 130)]);
-  assert.equal(ranked({}, nearReset(0.2), healthy), 20);
-  assert.equal(ranked({ reservationFloor: 0.25 }, nearReset(0.2), healthy), 80);
-});
-
 test("a Fable seat sees the account that holds the Fable window", () => {
   const onlyFable = pick(account([window("seven_day", 0.9), window("weekly:fable", 0.02, 100, "fable")]), account([window("seven_day", 0.02)]));
   assert.equal(exhausted("claude-opus-5-5", onlyFable), false);
@@ -230,8 +248,7 @@ test("a Fable seat sees the account that holds the Fable window", () => {
 
   const drained = pick(
     account([window("seven_day", 0.02), window("weekly:fable", 0.9, 100, "fable")], { fetchedAt: now - 50 }), account([window("seven_day", 0.9)]));
-  assert.deepEqual(drained?.windows.map(({ id, scope, remaining }) => [id, scope, remaining]),
-    [["seven_day", undefined, 0.9], ["weekly:fable", "fable", 0.9], ["fable:seven_day", "fable", 0.02]]);
+  assert.deepEqual(shares(drained), { seven_day: 90, "weekly:fable": 90 });
   assert.equal(exhausted("claude-opus-5-5", drained), false);
   assert.equal(exhausted("claude-fable-5-2", drained), true);
   assert.equal(drained?.fetchedAt, now - 50);
@@ -240,6 +257,13 @@ test("a Fable seat sees the account that holds the Fable window", () => {
     account([window("seven_day", 0.02), window("weekly:fable", 0.9, 100, "fable")]),
     account([window("seven_day", 0.9), window("weekly:fable", 0.5, 100, "fable")]));
   assert.deepEqual(shares(balanced), { seven_day: 90, "weekly:fable": 50 });
+
+  const expiring = pick(
+    account([window("five_hour", 1), window("seven_day", 0.96, 168), window("weekly:fable", 0.02, 168, "fable")]),
+    account([window("five_hour", 1), window("seven_day", 0.12, 1), window("weekly:fable", 1, 1, "fable")]));
+  const fable = summarizeStanding("anthropic", "claude-fable-5-2", expiring, undefined, now);
+  assert.equal(fable.tier, "surplus");
+  assert.deepEqual(fable.windows.map(({ remaining }) => remaining), [1, 0.12, 1]);
 });
 
 test("cooling accounts are skipped and the first to be released stands in when all cool down", () => {

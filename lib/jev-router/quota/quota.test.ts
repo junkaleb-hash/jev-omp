@@ -8,7 +8,7 @@ import { createJevRouter } from "../router.ts";
 import { fixtureDir } from "../test-fixtures.ts";
 import {
   DEFAULT_QUOTA_POLICY, QuotaStore, classifyTier, createJsonFileQuotaAdapter, createRateLimitHeaderAdapter, createStaticQuotaAdapter,
-  openPlace, parseAnthropicRateLimitHeaders, parseOpenAiRateLimitHeaders, parseStandardRateLimitHeaders,
+  isQuotaSnapshot, openPlace, parseAnthropicRateLimitHeaders, parseOpenAiRateLimitHeaders, parseStandardRateLimitHeaders,
   resolveProviderSetting, standingOf, subscriptionKeyFor, summarizeStanding, windowsForModel,
 } from "./index.ts";
 import type { QuotaSnapshot, QuotaSourceAdapter } from "./index.ts";
@@ -534,12 +534,13 @@ for (const untilReset of [30_000, HOUR]) test(`a window that passes its reset ${
   assert.equal(calls, 3);
 });
 
-test("a source that keeps reporting a passed reset is read again every two minutes, not on every call", async () => {
+for (const [name, window] of [["a passed reset", { remaining: 1, resetsAt: now - 1000 }], ["an empty window without a reset", { remaining: 0 }]] as const)
+test(`a source that keeps reporting ${name} is read again every two minutes, not on every call`, async () => {
   let clock = now;
   let calls = 0;
   const store = new QuotaStore({ now: () => clock, cacheTtlMs: 6 * HOUR, maxAgeMs: 6 * HOUR, adapters: [{
     id: "meter", providers: ["a"], standard: "custom",
-    fetch: () => { calls++; return { a: { fetchedAt: clock, windows: [{ id: "five_hour", remaining: 1, resetsAt: now - 1000 }] } }; },
+    fetch: () => { calls++; return { a: { fetchedAt: clock, windows: [{ id: "five_hour", ...window }] } }; },
   }] });
   for (const wait of [0, 1000, 118_999]) {
     clock += wait;
@@ -549,6 +550,22 @@ test("a source that keeps reporting a passed reset is read again every two minut
   clock += 1;
   await store.refresh();
   assert.equal(calls, 2);
+});
+
+test("the cache keeps each account, and headers and cooldowns apply to all of them", async (t) => {
+  const cachePath = join(fixtureDir(t), "quota.json");
+  const week = (remaining: number) => ({ id: "week", remaining });
+  const reading = { fetchedAt: now, windows: [week(0.9)], accounts: [[week(0.02)], [week(0.9)]] };
+  const open = () => new QuotaStore({ cachePath, now: () => now, adapters: [{ id: "meter", providers: ["a"], standard: "custom", fetch: () => ({ a: reading }) }] });
+  const ids = () => open().getQuota().a.accounts?.map((windows) => windows.map(({ id, remaining }) => `${id}=${remaining}`));
+  await open().refresh();
+  assert.deepEqual(ids(), [["week=0.02"], ["week=0.9"]]);
+  open().ingest("a", { fetchedAt: now + 1, windows: [{ id: "requests", remaining: 0.3 }] });
+  open().recordCooldown("a", now + 100);
+  assert.deepEqual(ids(), [["week=0.02", "requests=0.3", "cooldown=0"], ["week=0.9", "requests=0.3", "cooldown=0"]]);
+  open().clearCooldown("a");
+  assert.deepEqual(ids(), [["week=0.02", "requests=0.3"], ["week=0.9", "requests=0.3"]]);
+  for (const accounts of [[], [[]], [[{ id: "week", remaining: 2 }]], "x"]) assert.equal(isQuotaSnapshot({ ...reading, accounts }), false);
 });
 
 test("a store that waited for a peer keeps the peer's newer full reading", async (t) => {

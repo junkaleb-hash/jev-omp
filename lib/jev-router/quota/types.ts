@@ -10,6 +10,8 @@ export interface QuotaSnapshot {
   fetchedAt: number;
   windows: QuotaWindow[];
   retryAfterAt?: number;
+  /** The windows of each account when the provider has several. Which account counts depends on the seat and the limits being checked. */
+  accounts?: QuotaWindow[][];
 }
 
 export interface QuotaFetchError {
@@ -82,30 +84,30 @@ export interface QuotaCacheFile {
   byPool: Record<string, QuotaCacheEntry>;
 }
 
+function isWindowList(value: unknown): value is QuotaWindow[] {
+  return Array.isArray(value) && value.length > 0 && value.every((window) => window && typeof window.id === "string"
+    && Number.isFinite(window.remaining) && window.remaining >= 0 && window.remaining <= 1
+    && (window.durationMs === undefined || (Number.isFinite(window.durationMs) && window.durationMs > 0))
+    && (window.resetsAt === undefined || Number.isFinite(window.resetsAt))
+    && (window.scope === undefined || typeof window.scope === "string"));
+}
+
 export function isQuotaSnapshot(value: unknown): value is QuotaSnapshot {
   if (!value || typeof value !== "object") return false;
-  const snapshot = value as Partial<QuotaSnapshot>;
-  return Number.isFinite(snapshot.fetchedAt) && Array.isArray(snapshot.windows) && snapshot.windows.length > 0
-    && (snapshot.retryAfterAt === undefined || Number.isFinite(snapshot.retryAfterAt))
-    && snapshot.windows.every((window) => window && typeof window.id === "string"
-      && Number.isFinite(window.remaining) && window.remaining >= 0 && window.remaining <= 1
-      && (window.durationMs === undefined || (Number.isFinite(window.durationMs) && window.durationMs > 0))
-      && (window.resetsAt === undefined || Number.isFinite(window.resetsAt))
-      && (window.scope === undefined || typeof window.scope === "string"));
+  const { fetchedAt, windows, retryAfterAt, accounts } = value as Partial<QuotaSnapshot>;
+  return Number.isFinite(fetchedAt) && isWindowList(windows)
+    && (retryAfterAt === undefined || Number.isFinite(retryAfterAt))
+    && (accounts === undefined || (Array.isArray(accounts) && accounts.length > 0 && accounts.every(isWindowList)));
 }
 
 const cooldownWindowIds = new Set(["cooldown", "retry-after"]);
 
-export function measuredQuota({ fetchedAt, windows }: QuotaSnapshot): QuotaSnapshot | undefined {
-  const measured = windows.filter(({ id }) => !cooldownWindowIds.has(id));
-  return measured.length ? { fetchedAt, windows: measured } : undefined;
+export function measuredQuota({ fetchedAt, windows, accounts }: QuotaSnapshot): QuotaSnapshot | undefined {
+  const measured = (list: QuotaWindow[]) => list.filter(({ id }) => !cooldownWindowIds.has(id));
+  return measured(windows).length ? { fetchedAt, windows: measured(windows), ...(accounts && { accounts: accounts.map(measured) }) } : undefined;
 }
 
-export function copyQuotaSnapshot(snapshot: QuotaSnapshot): QuotaSnapshot {
-  return {
-    fetchedAt: snapshot.fetchedAt, retryAfterAt: snapshot.retryAfterAt,
-    windows: snapshot.windows.map(({ id, remaining, durationMs, resetsAt, scope }) => ({
-      id, remaining, durationMs, resetsAt, scope,
-    })),
-  };
+export function copyQuotaSnapshot({ fetchedAt, retryAfterAt, windows, accounts }: QuotaSnapshot): QuotaSnapshot {
+  const copy = (list: QuotaWindow[]) => list.map(({ id, remaining, durationMs, resetsAt, scope }) => ({ id, remaining, durationMs, resetsAt, scope }));
+  return { fetchedAt, retryAfterAt, windows: copy(windows), ...(accounts && { accounts: accounts.map(copy) }) };
 }

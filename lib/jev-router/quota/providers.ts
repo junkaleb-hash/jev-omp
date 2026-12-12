@@ -9,8 +9,8 @@ import type { CodexQuotaOptions } from "./codex.ts";
 import { createOrcaAccountsQuotaAdapter } from "./orca-accounts.ts";
 import type { OrcaAccountsQuotaOptions } from "./orca-accounts.ts";
 import {
-  DAY, HOUR, followingError, getJson, groupByAdapter, onHttpsHost, providerHome, providerSignal, quotaError, readJson, reading, remainingAfterPercent,
-  resolveKey, runFile, timeMs,
+  DAY, HOUR, followingError, getJson, groupByAdapter, liveReset, onHttpsHost, providerHome, providerSignal, quotaError, readJson, reading,
+  remainingAfterPercent, resolveKey, runFile,
 } from "./provider-io.ts";
 import type { KeyOptions, ProviderIO } from "./provider-io.ts";
 import { copyQuotaSnapshot, isQuotaSnapshot } from "./types.ts";
@@ -40,13 +40,14 @@ export function createOpenCodeGoQuotaAdapter(options: OpenCodeGoQuotaOptions = {
       if (!token) return { [provider]: quotaError("unavailable", "OpenCode Go API key is unavailable.") };
       const result = await getJson(options, "https://opencode.ai/zen/go/v1/usage",
         { Authorization: `Bearer ${token}`, Accept: "application/json" }, providerSignal(10_000, context), (value) => {
+          const now = context?.now ?? Date.now();
           const usage = value?.usage ?? value;
           const windows = Object.entries({ rolling: 5 * HOUR, weekly: 7 * DAY, monthly: 30 * DAY }).flatMap(([id, durationMs]) => {
             const raw = usage?.[id];
             const remaining = remainingAfterPercent(raw?.percent ?? raw?.used_percent ?? raw?.utilization);
-            return remaining === undefined ? [] : [{ id, remaining, durationMs, resetsAt: timeMs(raw?.resetsAt ?? raw?.resets_at) }];
+            return remaining === undefined ? [] : [{ id, remaining, durationMs, resetsAt: liveReset(raw?.resetsAt ?? raw?.resets_at, remaining, now) }];
           });
-          return reading(windows, context?.now ?? Date.now());
+          return reading(windows, now);
         }, context?.now);
       return { [provider]: result };
     },
@@ -139,7 +140,7 @@ export function createFallbackQuotaAdapter(adapters: readonly QuotaSourceAdapter
   };
 }
 
-export interface DefaultQuotaAdapterOptions extends ProviderIO, Pick<OrcaAccountsQuotaOptions, "quotaPolicy" | "exhaustedAt" | "reservationFloor"> {
+export interface DefaultQuotaAdapterOptions extends ProviderIO {
   /** Reads every account Orca manages first. The single-account adapters stay as the fallback. */
   orcaAccounts?: boolean | OrcaAccountsQuotaOptions;
   claude?: ClaudeQuotaOptions;

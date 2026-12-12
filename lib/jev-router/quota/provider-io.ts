@@ -34,8 +34,14 @@ export function timeMs(value: unknown): number | undefined {
   return parsed !== undefined && Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
 }
 
+/** The reset of a live window. A spent one keeps no reset that already passed, or `standingOf` would read it as full. */
+export function liveReset(value: unknown, remaining: number, now: number): number | undefined {
+  const resetsAt = timeMs(value);
+  return remaining === 0 && resetsAt !== undefined && resetsAt <= now ? undefined : resetsAt;
+}
+
 export function remainingAfterPercent(used: unknown): number | undefined {
-  return typeof used === "number" && Number.isFinite(used) ? Math.max(0, Math.min(1, 1 - used / 100)) : undefined;
+  return typeof used === "number" && Number.isFinite(used) ? Math.max(0, Math.min(1, (100 - used) / 100)) : undefined;
 }
 
 export function quotaError(code: QuotaFetchError["code"], message: string, retryAfterAt?: number): QuotaFetchError {

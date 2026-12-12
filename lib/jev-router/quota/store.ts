@@ -4,7 +4,7 @@ import type { FileLock } from "../file-state.ts";
 import { resolveProviderSetting } from "./balance.ts";
 import { followingError, groupByAdapter, quotaError } from "./provider-io.ts";
 import { copyQuotaSnapshot, isQuotaSnapshot, measuredQuota } from "./types.ts";
-import type { QuotaCacheEntry, QuotaCacheFile, QuotaFetchError, QuotaFetchResult, QuotaSnapshot, QuotaSourceAdapter } from "./types.ts";
+import type { QuotaCacheEntry, QuotaCacheFile, QuotaFetchError, QuotaFetchResult, QuotaSnapshot, QuotaSourceAdapter, QuotaWindow } from "./types.ts";
 
 export interface QuotaStoreOptions {
   adapters?: readonly QuotaSourceAdapter[];
@@ -69,12 +69,12 @@ function laterRetry(existing: QuotaSnapshot | undefined, incoming: QuotaSnapshot
 function mergeSnapshots(existing: QuotaSnapshot | undefined, incoming: QuotaSnapshot, now: number): QuotaSnapshot {
   const next = copyQuotaSnapshot(incoming);
   if (!existing) return next;
-  const byId = new Map(existing.windows.map((window) => [window.id, { ...window }]));
-  for (const window of next.windows) byId.set(window.id, { ...window });
+  const merge = (windows: QuotaWindow[]) => [...new Map([...windows, ...next.windows].map((window) => [window.id, { ...window }])).values()];
   const measured = [existing, next].filter(measuredQuota);
   return {
     fetchedAt: Math.max(...(measured.length ? measured : [existing, next]).map(({ fetchedAt }) => fetchedAt)),
-    windows: [...byId.values()],
+    windows: merge(existing.windows),
+    ...(existing.accounts && { accounts: existing.accounts.map(merge) }),
     retryAfterAt: laterRetry(existing, next, now),
   };
 }
@@ -296,13 +296,13 @@ export class QuotaStore {
     }
     if (!entry?.snapshot || !measuredQuota(entry.snapshot)) return true;
     const { fetchedAt, windows } = entry.snapshot;
-    const passed = windows.flatMap(({ resetsAt }) => resetsAt !== undefined && resetsAt <= now ? [resetsAt] : []);
-    if (passed.some((resetsAt) => resetsAt > fetchedAt)) return true;
+    if (windows.some(({ resetsAt }) => resetsAt !== undefined && resetsAt > fetchedAt && resetsAt <= now)) return true;
+    // A source can report a reset that already passed, or an empty window without one. Read it again soon, but not on every call.
+    const unsettled = windows.some(({ resetsAt, remaining }) => resetsAt === undefined ? remaining === 0 : resetsAt <= now);
     const age = now - fetchedAt;
     const { cacheTtlMs, maxAgeMs, providerMaxAgeMs } = this.options;
     const ttl = interval(cacheTtlMs, provider, DEFAULT_TTL_MS);
-    // A source can report a reset that already passed. Its reading is not trusted for long, but not refetched on every call.
-    return age >= (passed.length ? Math.min(ttl, DEFAULT_TTL_MS) : ttl)
+    return age >= (unsettled ? Math.min(ttl, DEFAULT_TTL_MS) : ttl)
       || age > resolveProviderSetting(providerMaxAgeMs, provider, interval(maxAgeMs, provider, 900_000));
   }
 

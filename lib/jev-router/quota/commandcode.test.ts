@@ -4,7 +4,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fixtureDir, mockFetch } from "../test-fixtures.ts";
-import { createCommandCodeQuotaAdapter, isQuotaSnapshot } from "./index.ts";
+import { createCommandCodeQuotaAdapter, isQuotaSnapshot, summarizeStanding } from "./index.ts";
 import type { CommandCodeQuotaOptions, QuotaFetchResult, QuotaSnapshot } from "./index.ts";
 
 const now = 1_814_000_000_000;
@@ -143,6 +143,13 @@ test("Command Code keeps usable windows when the subscription or the summary fai
     assert.equal(monthly(await windowsFor({ summary, credits: credits(-2) }, { accounts }))?.remaining, 0);
   }
   assert.equal(monthly(await windowsFor({}, { accounts: { commandcode: { apiKey: "fixture-key-1", monthlyCap: 9999 } } }))?.remaining, 0.75);
+});
+
+test("a live Command Code limit stays spent when its reset time has just passed", async () => {
+  const past = (exceeded: boolean) => credits(52.5, { limited: true, weekly: limits.weekly, fiveHour: { used: exceeded ? 14 : 0, cap: 14, exceeded, resetAt: now - 500 } });
+  const standing = async (exceeded: boolean) => summarizeStanding(
+    "commandcode", "deepseek-v4.1-flash", from(await fixture({ credits: past(exceeded) }).adapter.fetch({ providers: ["commandcode"], now })), undefined, now);
+  assert.deepEqual([(await standing(true)).tier, (await standing(false)).tier], ["held", "healthy"]);
 });
 
 test("Command Code limit windows honor unlimited plans, exceeded flags, and missing resets", async () => {

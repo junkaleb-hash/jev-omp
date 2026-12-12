@@ -40,7 +40,7 @@ export function seatExhaustion(
 ): { exhausted: true; reason: "cooldown" | "exhausted"; remaining: number }
   | { exhausted: false; reason: null; remaining: number | null } {
   if (isCoolingDown(snapshot, now)) return { exhausted: true, reason: "cooldown", remaining: 0 };
-  const { stale, windows } = summarizeStanding(seat.quotaPool, seat.model, snapshot, quotaPolicy, now);
+  const { stale, windows } = summarizeStanding(seat.quotaPool, seat.model, snapshot, quotaPolicy, now, { exhaustedAt: threshold });
   const remaining = stale || !windows.length ? null : Math.min(...windows.map((window) => window.remaining));
   return remaining !== null && remaining <= threshold
     ? { exhausted: true, reason: "exhausted", remaining }

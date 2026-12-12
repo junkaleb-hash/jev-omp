@@ -72,13 +72,45 @@ export function isCoolingDown(snapshot: QuotaSnapshot | undefined, now: number):
   return snapshot?.retryAfterAt !== undefined && snapshot.retryAfterAt > now;
 }
 
+/** Remaining shares a reader rejects. With them, the pick is past a limit only when every account is. */
+export interface AccountLimits {
+  exhaustedAt?: number;
+  reservationFloor?: number;
+}
+
+const accountRanks = ["surplus", "healthy", "tight", "held", "exhausted"] as const;
+
+/** Picks the account to spend: the best tier, then the higher pace, then the larger remaining share. Exhausted ones compare by share alone. */
+export function pickAccount(
+  accounts: ReadonlyArray<readonly QuotaWindow[]>, reserve: number, now: number, policy: QuotaPolicy,
+  { exhaustedAt = 0, reservationFloor = 0 }: AccountLimits = {},
+): readonly QuotaWindow[] {
+  return accounts.map((windows) => {
+    const standing = standingOf(windows, reserve, now, policy)!;
+    const least = Math.min(...standing.windows.map(({ remaining }) => remaining));
+    const tier = classifyTier(standing, policy);
+    const rank = least <= exhaustedAt ? "exhausted" : least <= reservationFloor && tier !== "held" ? "tight" : tier;
+    return { windows, least, order: accountRanks.findIndex((name) => name === rank), pace: rank === "exhausted" ? 0 : standing.pace };
+  }).sort((a, b) => a.order - b.order || b.pace - a.pace || b.least - a.least)[0].windows;
+}
+
+function accountWindows(
+  snapshot: QuotaSnapshot, quotaPool: string, model: string, reserve: number, now: number, policy: QuotaPolicy, limits: AccountLimits,
+): readonly QuotaWindow[] {
+  if (!snapshot.accounts) return windowsForModel(snapshot, quotaPool, model);
+  const visible = snapshot.accounts.map((windows) => windowsForModel({ ...snapshot, windows }, quotaPool, model)).filter((windows) => windows.length);
+  // An account that does not report a model's own limit says nothing about its allowance for that model.
+  const scoped = visible.filter((windows) => windows.some(({ scope }) => scope));
+  return visible.length ? pickAccount(scoped.length ? scoped : visible, reserve, now, policy, limits) : [];
+}
+
 export function summarizeStanding(
   quotaPool: string, model: string, snapshot: QuotaSnapshot | undefined,
-  policy: QuotaPolicy = DEFAULT_QUOTA_POLICY, now = Date.now(),
+  policy: QuotaPolicy = DEFAULT_QUOTA_POLICY, now = Date.now(), limits: AccountLimits = {},
 ): QuotaStandingSummary {
   const stale = snapshot !== undefined && now - snapshot.fetchedAt > resolveProviderSetting(policy.providerMaxAgeMs, quotaPool, policy.maxAgeMs);
-  const standing = snapshot && standingOf(windowsForModel(snapshot, quotaPool, model),
-    resolveProviderSetting(policy.providerReserve, quotaPool, policy.reserve), now, policy);
+  const reserve = resolveProviderSetting(policy.providerReserve, quotaPool, policy.reserve);
+  const standing = snapshot && standingOf(accountWindows(snapshot, quotaPool, model, reserve, now, policy, limits), reserve, now, policy);
   const cooling = isCoolingDown(snapshot, now);
   return {
     quotaPool, subscriptionKey: subscriptionKeyFor(quotaPool, model),
