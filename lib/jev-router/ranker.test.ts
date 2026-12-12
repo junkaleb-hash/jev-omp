@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DEFAULT_CATALOG, MemoryLedger, expectedCapability, normalizeSeat, rankCandidates } from "./index.ts";
+import { DEFAULT_CATALOG, MemoryLedger, expectedCapability, inferModelFamily, normalizeSeat, rankCandidates } from "./index.ts";
 import type { QuotaSnapshot, RankOptions, SeatSpec } from "./index.ts";
 import { seats } from "./test-fixtures.ts";
 
@@ -115,4 +115,16 @@ test("excludeVendor applies directly and same-pool tie favors higher capability"
   assert.equal(samePool.picked.key, "fable");
   assert.equal(samePool.candidates.find((c) => c.seat.key === "fable")?.weight, 1);
   assert.equal(samePool.candidates.find((c) => c.seat.key === "opus")?.weight, 0);
+});
+
+test("model families match across channels, vendors, letter case and effort suffixes", () => {
+  for (const [model, family] of [
+    ["deepseek-v4.1-flash", "deepseek"], ["opencode-go/deepseek-v4.1-flash", "deepseek"],
+    ["commandcode/deepseek/deepseek-v4.1-flash", "deepseek"], ["meta/muse-ember-1.1:free", "muse"],
+    ["GLM-5.3", "glm"], ["glm-5.3-high", "glm"], ["claude-opus-5-5", "claude"], ["gpt-6.2-sol", "gpt"],
+    ["gemini-4-neon", "gemini"], ["acme/novel-9-mini", "novel"], ["solo:free", "solo"], ["deepseek", "deepseek"],
+  ]) {
+    assert.equal(inferModelFamily(model), family, model);
+    assert.equal(inferModelFamily({ agent: "pi", model }), family, model);
+  }
 });

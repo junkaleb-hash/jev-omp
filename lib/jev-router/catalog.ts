@@ -87,6 +87,10 @@ export function modelLookupKey(model: string): string {
   return (model.split("/").at(-1) ?? model).toLowerCase().replace(/-(?:(?:low|medium|high|xhigh|max|ultra)(?:-fast)?|fast)$/, "");
 }
 
+export function inferModelFamily(seatOrModel: SeatSpec | string): string {
+  return modelLookupKey(typeof seatOrModel === "string" ? seatOrModel : seatOrModel.model).split(/[-:]/)[0];
+}
+
 export function inferVendor(seat: SeatSpec): string {
   if (seat.vendor) return seat.vendor;
   const model = modelLookupKey(seat.model);
