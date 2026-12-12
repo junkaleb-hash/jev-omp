@@ -9,7 +9,7 @@ import {
   createAgyQuotaAdapter, createClaudeQuotaAdapter, createCodexQuotaAdapter, createCommandQuotaAdapter,
   createDefaultQuotaAdapters, createFallbackQuotaAdapter, createOpenCodeGoQuotaAdapter, createStaticQuotaAdapter, isQuotaSnapshot,
 } from "./index.ts";
-import type { QuotaFetchResult, QuotaSnapshot } from "./index.ts";
+import type { OpenCodeGoQuotaOptions, QuotaFetchResult, QuotaSnapshot, QuotaSourceAdapter } from "./index.ts";
 
 const now = 1_814_000_000_000;
 function from(result: QuotaFetchResult, provider: string): QuotaSnapshot {
@@ -223,4 +223,102 @@ test("Claude ignores unknown limit kinds and matches dated or verbose model scop
   const snap = from(await adapter.fetch({ providers: ["anthropic"], now }), "anthropic");
   assert.equal(snap.windows.some((w) => w.remaining < 0.05), false);
   assert.deepEqual(snap.windows.map((w) => w.scope), [undefined, "fable", "opus-5-5"]);
+});
+
+function goFixture(home: string, options: OpenCodeGoQuotaOptions = {}) {
+  const commands: Array<{ file: string; args: string[]; timeout: number }> = [];
+  const tokens: Array<string | null> = [];
+  const adapter = createOpenCodeGoQuotaAdapter({
+    env: {}, homedir: () => home,
+    execFileImpl: exec((file, args, { timeout }) => { commands.push({ file, args, timeout }); return " fixture-command-key\n"; }),
+    fetchImpl: mockFetch((_url, init) => {
+      tokens.push(new Headers(init?.headers).get("authorization"));
+      return Response.json({ usage: { monthly: { percent: 40 } } });
+    }),
+    ...options,
+  });
+  return { adapter, commands, tokens };
+}
+function writePiKey(home: string, apiKey: string, path = join(home, ".pi", "agent", "models.json")) {
+  mkdirSync(join(path, ".."), { recursive: true });
+  writeFileSync(path, JSON.stringify({ providers: { "opencode-go": { apiKey } } }));
+  return path;
+}
+
+test("OpenCode Go runs the Pi command key only when its own key sources are empty", async (t) => {
+  const home = fixtureDir(t);
+  const command = `sqlite3 "$HOME/store.db" 'select "key" from keys' | head -1`;
+  writePiKey(home, `!${command}`);
+  const { adapter, commands, tokens } = goFixture(home);
+  assert.equal(from(await adapter.fetch(), "opencode-go").windows[0].remaining, 0.6);
+  assert.deepEqual(commands.map(({ file, args }) => [file, ...args]), [["/bin/sh", "-c", command]]);
+  assert.ok(commands[0].timeout > 0 && commands[0].timeout <= 3000);
+  assert.deepEqual(tokens, ["Bearer fixture-command-key"]);
+
+  const configured = goFixture(home, { env: { OPENCODE_API_KEY: "fixture-env-key" } });
+  await configured.adapter.fetch();
+  assert.deepEqual([configured.commands, configured.tokens], [[], ["Bearer fixture-env-key"]]);
+
+  const blocked = goFixture(home, { allowCommandKey: false });
+  const refused = (await blocked.adapter.fetch())["opencode-go"];
+  assert.equal(refused && "code" in refused && refused.code, "unavailable");
+  assert.deepEqual([blocked.commands, blocked.tokens], [[], []]);
+});
+
+test("OpenCode Go expands environment references from a chosen Pi file and hides command failures", async (t) => {
+  const home = fixtureDir(t);
+  const piModelsPath = writePiKey(home, "${PI_GO_KEY}", join(home, "custom.json"));
+  const expanded = goFixture(home, { piModelsPath, allowCommandKey: false, env: { PI_GO_KEY: "fixture-pi-key" } });
+  from(await expanded.adapter.fetch(), "opencode-go");
+  assert.deepEqual(expanded.tokens, ["Bearer fixture-pi-key"]);
+
+  writePiKey(home, "!print-secret --account fixture-account");
+  const failing = goFixture(home, { execFileImpl: exec(() => { throw new Error("fixture-stderr from print-secret"); }) });
+  const result = await failing.adapter.fetch();
+  assert.deepEqual(result, { "opencode-go": { code: "unavailable", message: "OpenCode Go API key is unavailable." } });
+  assert.deepEqual(failing.tokens, []);
+});
+
+test("HTTP 429 carries its retry time and other HTTP errors do not", async () => {
+  const read = async (status: number, retryAfter: string) => {
+    const adapter = createOpenCodeGoQuotaAdapter({
+      apiKey: "fixture-go", env: {}, homedir: () => "/fixture-home", fetchImpl: mockFetch(() => new Response("fixture-body", { status, headers: { "retry-after": retryAfter } })),
+    });
+    return (await adapter.fetch({ providers: ["opencode-go"], now }))["opencode-go"];
+  };
+  const limited = { code: "http_error", message: "Quota endpoint returned HTTP 429.", retryAfterAt: now + 90_000 };
+  assert.deepEqual(await read(429, "90"), limited);
+  assert.deepEqual(await read(429, new Date(now + 90_000).toUTCString()), limited);
+  assert.deepEqual(await read(503, "90"), { code: "http_error", message: "Quota endpoint returned HTTP 503." });
+});
+
+test("fallback walks each provider's adapters in order and runs one level in parallel", async () => {
+  const log: string[] = [];
+  let running = 0;
+  let peak = 0;
+  const source = (id: string, providers: string[], results: QuotaFetchResult): QuotaSourceAdapter => ({
+    id, providers, standard: "custom",
+    async fetch(context) {
+      log.push(`${id}:${context!.providers.join()}`);
+      peak = Math.max(peak, ++running);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      running--;
+      return results;
+    },
+  });
+  const ok = { fetchedAt: now, windows: [{ id: "week", remaining: 0.5 }] };
+  const unavailable = { code: "unavailable" as const, message: "No accounts." };
+  const unauthorized = { code: "http_error" as const, message: "Quota endpoint returned HTTP 401." };
+  const limited = { code: "http_error" as const, message: "Quota endpoint returned HTTP 429.", retryAfterAt: now + 5000 };
+  const fallback = createFallbackQuotaAdapter([
+    source("all", ["a", "b", "c", "d"], { a: ok, b: unavailable, c: unavailable, d: limited }),
+    source("b", ["b"], { b: ok }), source("c", ["c"], { c: unauthorized }), source("d", ["d"], { d: unavailable }),
+  ], "levels");
+  assert.equal(fallback.id, "levels");
+  const result = await fallback.fetch({ providers: ["a", "b", "c", "d"], now });
+  assert.deepEqual(log, ["all:a,b,c,d", "b:b", "c:c", "d:d"]);
+  assert.equal(peak, 3);
+  assert.equal(from(result, "a").windows[0].remaining, 0.5);
+  assert.equal(from(result, "b").windows[0].remaining, 0.5);
+  assert.deepEqual([result.c, result.d], [unauthorized, { ...unavailable, retryAfterAt: now + 5000 }]);
 });

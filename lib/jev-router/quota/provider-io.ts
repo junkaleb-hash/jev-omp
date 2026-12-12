@@ -2,7 +2,9 @@ import { execFile, spawn } from "node:child_process";
 import { accessSync, constants, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
+import { expandEnvIndirection } from "../config.ts";
 import type { Env } from "../config.ts";
+import { parseStandardRateLimitHeaders } from "./headers.ts";
 import type { QuotaFetchContext, QuotaFetchError, QuotaSnapshot, QuotaSourceAdapter, QuotaWindow } from "./types.ts";
 
 export interface ProviderIO {
@@ -90,10 +92,26 @@ export function findBin(command: string, explicit: string | undefined, env: Env,
   });
 }
 
-export async function getJson(
+export interface KeyOptions extends ProviderIO {
+  allowCommandKey?: boolean;
+}
+
+/** Reads a configured key. A leading `!` runs the rest as a shell command, as Pi does. Failures carry no detail. */
+export async function resolveKey(options: KeyOptions, value: unknown, signal?: AbortSignal): Promise<string | undefined> {
+  if (typeof value !== "string" || (value.startsWith("!") && options.allowCommandKey === false)) return undefined;
+  try {
+    const key = value.startsWith("!")
+      ? await runFile(options, "/bin/sh", ["-c", value.slice(1)], 3000, signal) : expandEnvIndirection(value, options.env);
+    return key.trim() || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function getJson<T>(
   options: ProviderIO, url: string, headers: Record<string, string>, signal: AbortSignal,
-  parse: (value: any) => QuotaSnapshot | QuotaFetchError,
-): Promise<QuotaSnapshot | QuotaFetchError> {
+  parse: (value: any) => T | QuotaFetchError, now = Date.now(),
+): Promise<T | QuotaFetchError> {
   let response: Response;
   try {
     response = await (options.fetchImpl ?? fetch)(url, { method: "GET", headers, signal, redirect: "error" });
@@ -102,7 +120,8 @@ export async function getJson(
   }
   if (!response.ok) {
     void response.body?.cancel().catch(() => {});
-    return quotaError("http_error", `Quota endpoint returned HTTP ${response.status}.`);
+    return quotaError("http_error", `Quota endpoint returned HTTP ${response.status}.`,
+      response.status === 429 ? parseStandardRateLimitHeaders(response.headers, now)?.retryAfterAt : undefined);
   }
   try {
     return parse(await response.json());
