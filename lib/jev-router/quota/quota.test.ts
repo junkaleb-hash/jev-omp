@@ -136,6 +136,14 @@ test("replace immediately refreshes the provider even while a prior reading is f
   assert.equal((await store.refresh(["a"])).a.windows[0].remaining, 0.65);
 });
 
+test("a replacement adapter that fails keeps the last valid reading", async () => {
+  const store = new QuotaStore({ adapters: [createStaticQuotaAdapter({ a: snapshot(now, 0.7) }, "original")], now: () => now });
+  await store.refresh();
+  store.replace("original", { id: "down", providers: ["a"], standard: "custom", fetch: () => { throw new Error("down"); } });
+  assert.equal((await store.refresh(["a"])).a.windows[0].remaining, 0.7);
+  assert.equal(store.getEntries().a.lastError?.code, "unavailable");
+});
+
 test("a timed-out refresh records the timeout and keeps the valid reading", async () => {
   let clock = now;
   const adapter: QuotaSourceAdapter = {

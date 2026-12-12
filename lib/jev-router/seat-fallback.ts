@@ -1,4 +1,4 @@
-import { inferQuotaPool, normalizeSeat, validateSeat } from "./catalog.ts";
+import { inferQuotaPool, modelLookupKey, normalizeSeat, validateSeat } from "./catalog.ts";
 import { isCoolingDown, summarizeStanding } from "./quota/balance.ts";
 import type { QuotaPolicy, QuotaSnapshot } from "./quota/types.ts";
 import { mainTierSeats } from "./tier-policy.ts";
@@ -59,7 +59,15 @@ interface FallbackContext {
   quotaPolicy: QuotaPolicy;
   quota: DecisionDetails["quota"];
   now: number;
-  request: Pick<RouteRequest, "excludeSeat" | "excludeVendor" | "effort" | "role" | "waveAuthors" | "liveQuota">;
+  request: Pick<RouteRequest, "excludeSeat" | "excludeVendor" | "effort" | "role" | "waveAuthors">;
+}
+
+function authorsAcrossChannels(
+  waveAuthors: readonly string[], known: readonly NormalizedSeat[], chainSeats: readonly NormalizedSeat[],
+): string[] {
+  const models = new Set(waveAuthors.map((key) =>
+    modelLookupKey(known.find((seat) => seat.key === key)?.model ?? key.slice(key.indexOf(":") + 1))));
+  return [...new Set([...waveAuthors, ...chainSeats.filter(({ model }) => models.has(modelLookupKey(model))).map(({ key }) => key)])];
 }
 
 export function applySeatFallbacks(
@@ -70,21 +78,15 @@ export function applySeatFallbacks(
     const chain = chains.get(seat.key);
     return chain ? [[seat, chain.map((spec) => normalizeSeat({ ...spec, efforts: spec.efforts ?? seat.efforts }, catalog))] as const] : [];
   }));
-  const authorKeys = new Set(request.waveAuthors);
-  const authors = new Set(authorKeys);
-  for (const [primary, chain] of standIns) {
-    const aliases = [primary.key, ...chain.map((seat) => seat.key)];
-    if (aliases.some((key) => authorKeys.has(key))) for (const key of aliases) authors.add(key);
-  }
   const authorSeats = [...seats, ...reserved, ...[...standIns.values()].flat()];
-  const authored = matchWaveAuthors(request.role === "review" ? [...authors] : undefined, authorSeats);
+  const waveAuthors = request.waveAuthors && authorsAcrossChannels(request.waveAuthors, authorSeats, [...standIns].flat(2));
+  const authored = matchWaveAuthors(request.role === "review" ? waveAuthors : undefined, authorSeats);
   const excluded = new Set([request.excludeSeat ?? []].flat());
   const vendors = new Set([request.excludeVendor ?? []].flat());
   const occupied = new Set([...seats, ...reserved].map((seat) => seat.key));
   const applications: SeatFallbackApplication[] = [];
-  const snapshots = request.liveQuota === false ? {} : quota.byPool;
   const exhaustion = (seat: NormalizedSeat) => seatExhaustion(
-    seat, Object.hasOwn(snapshots, seat.quotaPool) ? snapshots[seat.quotaPool] : undefined, quotaPolicy, now, threshold,
+    seat, Object.hasOwn(quota.byPool, seat.quotaPool) ? quota.byPool[seat.quotaPool] : undefined, quotaPolicy, now, threshold,
   );
   const replaced = seats.map((seat) => {
     const chain = standIns.get(seat);
@@ -100,7 +102,7 @@ export function applySeatFallbacks(
     applications.push({ from: seat.key, to: standIn.key, reason: status.reason, remaining: status.remaining, threshold });
     return standIn;
   });
-  return { seats: replaced, applications, waveAuthors: request.waveAuthors && [...authors], authorSeats };
+  return { seats: replaced, applications, waveAuthors, authorSeats };
 }
 
 export function applyTierSeatFallbacks(policy: ResolvedTierPolicy, context: FallbackContext) {

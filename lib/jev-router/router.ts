@@ -129,22 +129,15 @@ export class JevRouter {
 
   private async routeTier(request: RouteRequest, policy: ResolvedTierPolicy, config: FallbackConfig): Promise<RouteDecision> {
     const seats = tierUniverse(policy);
+    const { effort } = request;
+    if (effort !== undefined && !seats.some((seat) => seat.efforts.includes(effort))) throw new Error("Requested effort is not allowed by any seat.");
     const jevMode = routeMode(request);
     const fallbackPools = jevMode === "off" ? [] : fallbackQuotaPools(seats, config);
-    const { effort } = request;
-    if (effort !== undefined && !fallbackPools.length && !seats.some((seat) => seat.efforts.includes(effort))) {
-      throw new Error("Requested effort is not allowed by any seat.");
-    }
     const quota = await this.routeQuota(request, [...seats.map(({ quotaPool }) => quotaPool), ...fallbackPools], jevMode !== "off");
     const now = request.now ?? Date.now();
     const choose = (assessment: TierAssessment, fallback?: ReturnType<typeof applyTierSeatFallbacks>) => {
-      const activePolicy = fallback?.policy ?? policy;
-      const activeSeats = tierUniverse(activePolicy);
-      if (effort !== undefined && !activeSeats.some((seat) => seat.efforts.includes(effort))) {
-        throw new Error("Requested effort is not allowed by any seat.");
-      }
       const selection = selectTier({
-        policy: activePolicy, request: fallback ? { ...request, waveAuthors: fallback.waveAuthors } : request,
+        policy: fallback?.policy ?? policy, request: fallback ? { ...request, waveAuthors: fallback.waveAuthors } : request,
         quota, now, assessment, catalog: this.catalog, quotaPolicy: this.quotaPolicy, authorSeats: fallback?.authorSeats,
       });
       const picked = selection.rule === "quota" ? this.ledger.pick(
@@ -152,7 +145,7 @@ export class JevRouter {
         selection.finalists.map(({ quota }) => quota.pace), { persist: jevMode === "on" && request.persist !== false },
       ) : undefined;
       const choice = finishTierSelection(selection, picked, fallback?.applications);
-      return fallback ? withSeatFallbackTrace(choice, activeSeats, fallback.applications) : choice;
+      return fallback ? withSeatFallbackTrace(choice, tierUniverse(fallback.policy), fallback.applications) : choice;
     };
     const staticChoice = jevMode === "on" ? null : choose({
       source: jevMode === "shadow" ? "shadow" : "static", degraded: false, degradedReasons: [],
@@ -175,11 +168,9 @@ export class JevRouter {
       return normalizeSeat(seat, this.catalog);
     });
     if (new Set(seats.map((seat) => seat.key)).size !== seats.length) throw new Error("Seat keys must be unique.");
+    if (request.effort && !seats.some((seat) => seat.efforts.includes(request.effort!))) throw new Error("Requested effort is not allowed by any seat.");
     const jevMode = routeMode(request);
     const fallbackPools = jevMode === "off" ? [] : fallbackQuotaPools(seats, config);
-    if (request.effort && !fallbackPools.length && !seats.some((seat) => seat.efforts.includes(request.effort!))) {
-      throw new Error("Requested effort is not allowed by any seat.");
-    }
     const base = { ...request, seats, catalog: this.catalog, quotaPolicy: this.quotaPolicy };
     const early = filterCandidates({ ...base, waveAuthors: undefined, quotaSnapshots: undefined });
     const pools = [...early.eligible.map(({ seat }) => seat.quotaPool), ...fallbackPools];
@@ -187,9 +178,6 @@ export class JevRouter {
     const now = request.now ?? Date.now();
     const rank: RankOptions = { ...base, quotaSnapshots: quota.byPool, now };
     const eligibleFor = (options: RankOptions) => {
-      if (request.effort && !options.seats.some((seat) => seat.efforts.includes(request.effort!))) {
-        throw new Error("Requested effort is not allowed by any seat.");
-      }
       const eligible = filterCandidates(options);
       if (request.effort && !eligible.eligible.some(({ seat }) => seat.efforts.includes(request.effort!))) {
         throw new Error("Requested effort is not allowed by any eligible seat.");

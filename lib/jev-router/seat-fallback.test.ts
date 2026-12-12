@@ -167,7 +167,9 @@ test("a standby may be excluded by key, vendor, effort, duplicate key, or its ow
     assert.equal(decision.seat.key, otherKey);
     assert.deepEqual(decision.seatFallbacks?.map(({ to }) => to), [otherKey]);
   }
-  const allowed = await router.route({ ...base, effort: "medium", seatFallbacks: { [neonKey]: [restricted, other] } });
+  const allowed = await router.route({
+    ...base, seats: [{ ...neon, efforts: ["medium", "high"] }], effort: "medium", seatFallbacks: { [neonKey]: [restricted, other] },
+  });
   assert.equal(allowed.seat.key, ultraKey);
   assert.deepEqual(allowed.allowedEfforts, ["medium"]);
   assert.equal((await router.route(base)).seat.key, ultraKey);
@@ -208,6 +210,34 @@ for (const customKeys of [false, true]) {
     }
   });
 }
+
+test("a stand-in that runs another model does not make its primary a wave author", async () => {
+  const solStandIn = { ...sol, key: "sol-stand-in" };
+  for (const tierPolicy of [undefined, { mainTier: { primary: [neon, opus] } }]) {
+    const router = createJevRouter(options());
+    const input = {
+      ...request, role: "review", tierPolicy, seats: [neon, opus], quotaSnapshots: {}, waveAuthors: [opusKey],
+      seatFallbacks: { [neonKey]: [ultra, opus, solStandIn] },
+    };
+    for (let turn = 0; turn < 4; turn++) assert.equal((await router.route(input)).seat.key, neonKey);
+    const swapped = await router.route({
+      ...input, quotaSnapshots: { [agyPool]: reading(0), [ultraPool]: reading(0) },
+    });
+    assert.equal(swapped.seat.key, solStandIn.key);
+  }
+});
+
+test("an author on another channel of the same model cannot review through a stand-in", async () => {
+  const router = createJevRouter(options("review"));
+  const input = { ...request, seats: [neon, opus], quotaSnapshots: { [agyPool]: reading(0) } };
+  for (const role of ["review", "perf"]) {
+    for (let turn = 0; turn < 4; turn++) {
+      const decision = await router.route({ ...input, role, waveAuthors: ["devin:gemini-4-neon-high"] });
+      assert.equal(decision.seat.key, opusKey);
+    }
+  }
+  assert.equal((await router.route({ ...input, role: "review", waveAuthors: [opusKey] })).seat.key, ultraKey);
+});
 
 test("scope mismatches, stale windows, missing readings and elapsed resets leave the primary in place", async () => {
   const router = createJevRouter(options());
@@ -277,12 +307,10 @@ test("off and disabled live quota skip reads while shadow swaps only its live ch
     assert.equal(live.calls(), 0);
     assert.ok(off.steps.every(({ name }) => name !== "seat-fallback"));
     assert.equal(disabled.steps[0].status, "skipped");
-    const quotaSnapshots = { [agyPool]: cooling };
-    const providedDisabled = await router.route({ ...input, liveQuota: false, quotaSnapshots });
-    assert.equal(providedDisabled.quota.source, "provided");
-    assert.equal(providedDisabled.seat.key, neonKey);
-    assert.equal(providedDisabled.steps[0].status, "skipped");
-    assert.equal((await router.route({ ...input, quotaSnapshots })).seat.key, ultraKey);
+    const provided = await router.route({ ...input, liveQuota: false, quotaSnapshots: { [agyPool]: cooling } });
+    assert.equal(provided.quota.source, "provided");
+    assert.equal(provided.seat.key, ultraKey);
+    assert.equal(live.calls(), 0);
     const shadow = await router.route({ ...input, jevMode: "shadow" });
     assert.equal(live.calls(), 1);
     assert.equal(shadow.seat.key, neonKey);
@@ -290,9 +318,9 @@ test("off and disabled live quota skip reads while shadow swaps only its live ch
     assert.equal(shadow.shadowChoice?.rule, "seat-fallback");
     assert.equal(shadow.shadowChoice?.steps[0].status, "applied");
     assertHidden(shadow, ultraKey);
-    const cachedOff = await router.route({ ...input, jevMode: "off" });
-    assert.equal(cachedOff.seat.key, neonKey);
-    assertHidden(cachedOff, ultraKey);
+    live.store.recordCooldown(ultraPool, now + 100);
+    const unconfigured = createJevRouter({ ...options(), quotaStore: live.store, seatFallbacks: undefined });
+    assert.deepEqual(await router.route({ ...input, jevMode: "off" }), await unconfigured.route({ ...input, jevMode: "off" }));
   }
 });
 

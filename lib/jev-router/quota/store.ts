@@ -362,12 +362,12 @@ export class QuotaStore {
         this.load();
         const committedAt = now();
         for (const [provider, change] of Object.entries(changes)) {
-          const current = this.invalidate.has(provider) ? undefined : this.data[provider];
           const incoming = change.snapshot;
           if (!incoming) {
-            this.data[provider] = { ...current, ...change };
+            this.data[provider] = { ...this.data[provider], ...change };
             continue;
           }
+          const current = this.invalidate.has(provider) ? undefined : this.data[provider];
           const existing = current?.snapshot;
           const retryAfterAt = laterRetry(existing, incoming, committedAt);
           this.data[provider] = existing && existing.fetchedAt > incoming.fetchedAt
