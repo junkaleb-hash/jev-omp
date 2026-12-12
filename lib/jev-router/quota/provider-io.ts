@@ -3,7 +3,7 @@ import { accessSync, constants, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
 import type { Env } from "../config.ts";
-import type { QuotaFetchContext, QuotaFetchError, QuotaSnapshot, QuotaWindow } from "./types.ts";
+import type { QuotaFetchContext, QuotaFetchError, QuotaSnapshot, QuotaSourceAdapter, QuotaWindow } from "./types.ts";
 
 export interface ProviderIO {
   fetchImpl?: typeof fetch;
@@ -36,8 +36,24 @@ export function remainingAfterPercent(used: unknown): number | undefined {
   return typeof used === "number" && Number.isFinite(used) ? Math.max(0, Math.min(1, 1 - used / 100)) : undefined;
 }
 
-export function quotaError(code: QuotaFetchError["code"], message: string): QuotaFetchError {
-  return { code, message };
+export function quotaError(code: QuotaFetchError["code"], message: string, retryAfterAt?: number): QuotaFetchError {
+  return Number.isFinite(retryAfterAt) ? { code, message, retryAfterAt } : { code, message };
+}
+
+/** The newest error, still waiting for the latest retry time any source asked for. */
+export function followingError(prior: QuotaFetchError | undefined, next: QuotaFetchError): QuotaFetchError {
+  return quotaError(next.code, next.message, Math.max(prior?.retryAfterAt ?? -Infinity, next.retryAfterAt ?? -Infinity));
+}
+
+export function groupByAdapter(
+  providers: Iterable<string>, adapterFor: (provider: string) => QuotaSourceAdapter | undefined,
+): Map<QuotaSourceAdapter, string[]> {
+  const groups = new Map<QuotaSourceAdapter, string[]>();
+  for (const provider of providers) {
+    const adapter = adapterFor(provider);
+    if (adapter) groups.set(adapter, [...(groups.get(adapter) ?? []), provider]);
+  }
+  return groups;
 }
 
 export function reading(windows: QuotaWindow[], now: number): QuotaSnapshot | QuotaFetchError {

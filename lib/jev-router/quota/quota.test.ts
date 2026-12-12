@@ -505,3 +505,86 @@ test("Command Code subscriptions survive the price step next to a free model", (
     name: "price", status: "skipped", kept: seats.map(({ key }) => key), removed: [], detail: "Subscription pools are balanced by quota.",
   });
 });
+
+test("a window that passed its reset is read again before the cache expires", async () => {
+  let clock = now;
+  let calls = 0;
+  const store = new QuotaStore({ now: () => clock, cacheTtlMs: 6 * HOUR, maxAgeMs: 6 * HOUR, errorBackoffMs: 60_000, adapters: [{
+    id: "meter", providers: ["a"], standard: "custom",
+    fetch: () => {
+      calls++;
+      if (calls === 2) throw new Error("down");
+      return { a: { fetchedAt: clock, windows: [
+        { id: "monthly", remaining: 0.5 }, { id: "five_hour", remaining: calls === 1 ? 0.2 : 0.9, resetsAt: clock + HOUR },
+      ] } };
+    },
+  }] });
+  await store.refresh();
+  clock += HOUR - 1;
+  await store.refresh();
+  assert.equal(calls, 1);
+  clock += 1;
+  assert.equal((await store.refresh()).a.windows[1].remaining, 0.2);
+  assert.equal(calls, 2);
+  clock += 59_999;
+  await store.refresh();
+  assert.equal(calls, 2);
+  clock += 1;
+  assert.equal((await store.refresh()).a.windows[1].remaining, 0.9);
+  assert.equal(calls, 3);
+});
+
+test("a full reading replaces windows that a mid-refresh header added or the provider dropped", async () => {
+  let clock = now;
+  let fetched: QuotaSnapshot = { fetchedAt: now, windows: [{ id: "weekly", remaining: 0.5 }, { id: "promo", remaining: 0.01 }] };
+  let duringFetch = () => {};
+  const store = new QuotaStore({ now: () => clock, adapters: [{
+    id: "meter", providers: ["a"], standard: "custom", fetch: () => { duringFetch(); return { a: fetched }; },
+  }] });
+  await store.refresh();
+  store.ingest("a", { fetchedAt: now + 1, windows: [{ id: "requests", remaining: 0.3 }] });
+  const ids = () => store.getQuota().a.windows.map(({ id }) => id);
+  assert.deepEqual(ids(), ["weekly", "promo", "requests"]);
+
+  clock += 10_000;
+  duringFetch = () => store.ingest("a", { fetchedAt: clock + 5, windows: [{ id: "requests", remaining: 0.1 }], retryAfterAt: clock + 500 });
+  fetched = { fetchedAt: clock, windows: [{ id: "weekly", remaining: 0.4 }] };
+  const replaced = (await store.refresh(["a"], { force: true })).a;
+  assert.deepEqual(replaced.windows.map(({ id, remaining }) => [id, remaining]), [["weekly", 0.4]]);
+  assert.equal(replaced.retryAfterAt, clock + 500);
+
+  duringFetch = () => {};
+  fetched = { fetchedAt: now - 1, windows: [{ id: "weekly", remaining: 1 }] };
+  assert.equal((await store.refresh(["a"], { force: true })).a.windows[0].remaining, 0.4);
+});
+
+test("a rate-limited source waits for its retry time, across stores and later sources, unless forced", async (t) => {
+  const cachePath = join(fixtureDir(t), "quota.json");
+  let clock = now;
+  let calls = 0;
+  let retryAfterAt: number | undefined = now + 300_000;
+  const limited: QuotaSourceAdapter = {
+    id: "limited", providers: ["a"], standard: "provider-api",
+    fetch: () => { calls++; return { a: { code: "http_error", message: "Quota endpoint returned HTTP 429.", retryAfterAt } }; },
+  };
+  const silent: QuotaSourceAdapter = { id: "silent", providers: ["a"], standard: "custom", fetch: () => ({}) };
+  const open = () => new QuotaStore({ adapters: [limited, silent], cachePath, now: () => clock, errorBackoffMs: 60_000 });
+  await open().refresh();
+  assert.equal(open().getEntries().a.lastError?.retryAfterAt, now + 300_000);
+  clock += 299_999;
+  await open().refresh();
+  assert.equal(calls, 1);
+  await open().refresh(["a"], { force: true });
+  assert.equal(calls, 2);
+  clock += 1;
+  retryAfterAt = clock + 1;
+  await open().refresh(["a"], { force: true });
+  clock += 59_999;
+  await open().refresh();
+  assert.equal(calls, 3);
+  clock += 1;
+  retryAfterAt = Infinity;
+  await open().refresh();
+  assert.equal(calls, 4);
+  assert.equal(open().getEntries().a.lastError?.retryAfterAt, undefined);
+});

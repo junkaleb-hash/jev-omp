@@ -15,6 +15,7 @@ export interface QuotaSnapshot {
 export interface QuotaFetchError {
   code: "unavailable" | "timeout" | "invalid_response" | "http_error" | "network_error";
   message: string;
+  retryAfterAt?: number;
 }
 
 export interface QuotaFetchContext {
