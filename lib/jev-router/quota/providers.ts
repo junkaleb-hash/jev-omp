@@ -6,6 +6,8 @@ import { createClaudeQuotaAdapter } from "./claude.ts";
 import type { ClaudeQuotaOptions } from "./claude.ts";
 import { createCodexQuotaAdapter } from "./codex.ts";
 import type { CodexQuotaOptions } from "./codex.ts";
+import { createOrcaAccountsQuotaAdapter } from "./orca-accounts.ts";
+import type { OrcaAccountsQuotaOptions } from "./orca-accounts.ts";
 import {
   DAY, HOUR, followingError, getJson, groupByAdapter, providerHome, providerSignal, quotaError, readJson, reading, remainingAfterPercent,
   resolveKey, runFile, timeMs,
@@ -136,7 +138,9 @@ export function createFallbackQuotaAdapter(adapters: readonly QuotaSourceAdapter
   };
 }
 
-export interface DefaultQuotaAdapterOptions extends ProviderIO {
+export interface DefaultQuotaAdapterOptions extends ProviderIO, Pick<OrcaAccountsQuotaOptions, "quotaPolicy" | "exhaustedAt"> {
+  /** Reads every account Orca manages first. The single-account adapters stay as the fallback. */
+  orcaAccounts?: boolean | OrcaAccountsQuotaOptions;
   claude?: ClaudeQuotaOptions;
   codex?: CodexQuotaOptions;
   agy?: AgyQuotaOptions;
@@ -144,10 +148,14 @@ export interface DefaultQuotaAdapterOptions extends ProviderIO {
 }
 
 export function createDefaultQuotaAdapters(options: DefaultQuotaAdapterOptions = {}): QuotaSourceAdapter[] {
-  return [
+  const { orcaAccounts } = options;
+  const accounts = [
     createClaudeQuotaAdapter({ ...options, ...options.claude }),
     createCodexQuotaAdapter({ ...options, ...options.codex }),
     createAgyQuotaAdapter({ ...options, ...options.agy }),
-    createOpenCodeGoQuotaAdapter({ ...options, ...options.openCodeGo }),
   ];
+  const openCodeGo = createOpenCodeGoQuotaAdapter({ ...options, ...options.openCodeGo });
+  if (!orcaAccounts) return [...accounts, openCodeGo];
+  const orca = createOrcaAccountsQuotaAdapter({ ...options, ...(orcaAccounts === true ? undefined : orcaAccounts) });
+  return [createFallbackQuotaAdapter([orca, ...accounts], "orca-accounts-fallback"), openCodeGo];
 }
