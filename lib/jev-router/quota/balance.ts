@@ -58,6 +58,10 @@ export function windowsForModel(snapshot: QuotaSnapshot, quotaPool: string, mode
   });
 }
 
+export function isCoolingDown(snapshot: QuotaSnapshot | undefined, now: number): boolean {
+  return snapshot?.retryAfterAt !== undefined && snapshot.retryAfterAt > now;
+}
+
 export function summarizeStanding(
   quotaPool: string, model: string, snapshot: QuotaSnapshot | undefined,
   policy: QuotaPolicy = DEFAULT_QUOTA_POLICY, now = Date.now(),
@@ -65,11 +69,11 @@ export function summarizeStanding(
   const stale = snapshot !== undefined && now - snapshot.fetchedAt > policy.maxAgeMs;
   const standing = snapshot && standingOf(windowsForModel(snapshot, quotaPool, model),
     Object.hasOwn(policy.providerReserve, quotaPool) ? policy.providerReserve[quotaPool] : policy.reserve, now, policy);
-  if (standing && snapshot?.retryAfterAt !== undefined && snapshot.retryAfterAt > now) standing.held = true;
+  const cooling = isCoolingDown(snapshot, now);
   return {
     quotaPool, subscriptionKey: subscriptionKeyFor(quotaPool, model),
-    tier: classifyTier(stale ? undefined : standing, policy),
-    pace: stale ? 1 : standing?.pace ?? 1, held: !stale && (standing?.held ?? false),
+    tier: cooling ? "held" : classifyTier(stale ? undefined : standing, policy),
+    pace: cooling ? 0 : stale ? 1 : standing?.pace ?? 1, held: cooling || (!stale && (standing?.held ?? false)),
     stale, fetchedAt: snapshot?.fetchedAt ?? null, windows: standing?.windows ?? [],
   };
 }

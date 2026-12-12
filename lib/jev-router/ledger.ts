@@ -1,4 +1,4 @@
-import { readState, tryFileLock, writeState } from "./file-state.ts";
+import { readState, waitForFileLock, writeState } from "./file-state.ts";
 
 export interface TurnLedger {
   pick(key: string, members: readonly string[], weights: readonly number[], options?: { persist?: boolean }): string;
@@ -56,23 +56,16 @@ export class FileLedger implements TurnLedger {
 
   pick(key: string, members: readonly string[], weights: readonly number[], options: { persist?: boolean } = {}): string {
     if (options.persist === false || members.length < 2) return choose(this.read(), key, members, weights, false);
-    const waitUntil = performance.now() + 100;
-    const timer = new Int32Array(new SharedArrayBuffer(4));
-    do {
-      const lock = tryFileLock(this.path);
-      if (lock) {
-        try {
-          const state = this.read();
-          const picked = choose(state, key, members, weights, true);
-          if (!lock.owns()) throw new Error("Turn ledger lock expired before the pick could be persisted.");
-          writeState(this.path, state);
-          return picked;
-        } finally {
-          lock.release();
-        }
-      }
-      Atomics.wait(timer, 0, 0, 5);
-    } while (performance.now() < waitUntil);
-    throw new Error("Turn ledger is busy.");
+    const lock = waitForFileLock(this.path, 100);
+    if (!lock) throw new Error("Turn ledger is busy.");
+    try {
+      const state = this.read();
+      const picked = choose(state, key, members, weights, true);
+      if (!lock.owns()) throw new Error("Turn ledger lock expired before the pick could be persisted.");
+      writeState(this.path, state);
+      return picked;
+    } finally {
+      lock.release();
+    }
   }
 }

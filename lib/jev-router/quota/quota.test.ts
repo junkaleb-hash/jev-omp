@@ -252,3 +252,124 @@ test("force refresh is not swallowed, slow provider does not block peers, header
   assert.equal(liveStore.listAdapters().some((adapter) => adapter.id === "override-1"), false);
   assert.equal(liveStore.listAdapters().some((adapter) => adapter.id === "override-2"), true);
 });
+
+test("a cooldown holds stale, fresh and out-of-scope readings until expiry", () => {
+  for (const fetchedAt of [now, now - 900_001]) {
+    for (const windows of [[], [{ id: "claude", scope: "3p", remaining: 0 }], [{ id: "week", remaining: 1 }]]) {
+      const reading = { fetchedAt, windows, retryAfterAt: now + 1 };
+      const held = summarizeStanding("antigravity-cli", "gemini-4-neon", reading, undefined, now);
+      assert.equal(held.stale, fetchedAt !== now);
+      assert.equal(held.held, true);
+      assert.equal(held.tier, "held");
+      assert.equal(held.pace, 0);
+      const released = summarizeStanding("antigravity-cli", "gemini-4-neon", reading, undefined, now + 1);
+      assert.equal(released.held, false);
+      assert.equal(released.tier, fetchedAt === now && windows[0]?.id === "week" ? "healthy" : "unknown");
+    }
+  }
+});
+
+test("explicit cooldowns round-trip without adapters and clear only cooldown windows", async (t) => {
+  const provider = "google-ai-ultra";
+  const cachePath = join(fixtureDir(t), "quota.json");
+  const options = { cachePath, now: () => now };
+  const store = new QuotaStore(options);
+  store.clearCooldown(provider);
+  assert.equal(existsSync(cachePath), false);
+  assert.throws(() => store.recordCooldown(provider, Infinity), /expiry must be finite/);
+
+  const peer = new QuotaStore(options);
+  const recorded = store.recordCooldown(provider, now + 900_002);
+  assert.deepEqual((await peer.refresh([provider]))[provider], recorded);
+  assert.equal(peer.getEntries()[provider].adapterId, "cooldown");
+  peer.clearCooldown(provider);
+  assert.deepEqual(store.getQuota(), {});
+
+  store.ingest(provider, { fetchedAt: now, retryAfterAt: now + 10, windows: [
+    { id: "week", remaining: 1 }, { id: "retry-after", remaining: 0, resetsAt: now + 10 },
+  ] });
+  peer.recordCooldown(provider, now + 20, now + 1);
+  assert.deepEqual(store.getQuota()[provider].windows.map(({ id }) => id), ["week", "retry-after", "cooldown"]);
+  assert.equal(store.getQuota()[provider].fetchedAt, now + 1);
+  assert.equal(store.getQuota()[provider].retryAfterAt, now + 20);
+  peer.clearCooldown(provider);
+  assert.deepEqual(store.getQuota()[provider].windows.map(({ id, remaining }) => ({ id, remaining })), [{ id: "week", remaining: 1 }]);
+  assert.equal(store.getQuota()[provider].retryAfterAt, undefined);
+});
+
+test("explicit cooldown writes fail under lock contention while ingest stays best effort", (t) => {
+  const cachePath = join(fixtureDir(t), "quota.json");
+  const store = new QuotaStore({ cachePath, lockWaitMs: 15, now: () => now });
+  store.recordCooldown("a", now + 100);
+  writeFileSync(cachePath + ".lock", "");
+  assert.throws(() => store.recordCooldown("a", now + 200), /Quota cache is busy/);
+  assert.throws(() => store.clearCooldown("a"), /Quota cache is busy/);
+  store.ingest("a", snapshot(now));
+  assert.equal(store.getQuota().a.retryAfterAt, now + 100);
+  utimesSync(cachePath + ".lock", new Date(0), new Date(0));
+  assert.equal(store.recordCooldown("a", now + 200).retryAfterAt, now + 200);
+  store.clearCooldown("a");
+  assert.deepEqual(store.getQuota(), {});
+});
+
+for (const persist of [false, true]) {
+  test(`adapter refresh respects cooldown commits ${persist ? "on disk" : "in memory"}`, async (t) => {
+    const cachePath = persist ? join(fixtureDir(t), "quota.json") : undefined;
+    let clock = now;
+    let retryAfterAt: number | undefined;
+    const adapter: QuotaSourceAdapter = {
+      id: "meter", providers: ["a"], standard: "custom",
+      fetch: () => ({ a: { ...snapshot(clock, 1), retryAfterAt } }),
+    };
+    const options = { cachePath, now: () => clock };
+    const store = new QuotaStore({ ...options, adapters: [adapter], cacheTtlMs: 120_000 });
+    const writer = persist ? new QuotaStore(options) : store;
+    await store.refresh();
+    writer.recordCooldown("a", now + 300_000);
+    retryAfterAt = now + 240_000;
+    clock += 120_000;
+    const during = (await store.refresh()).a;
+    assert.equal(during.fetchedAt, clock);
+    assert.equal(during.retryAfterAt, now + 300_000);
+    assert.equal(summarizeStanding("a", "model", during, undefined, clock).held, true);
+    retryAfterAt = now + 360_000;
+    clock += 120_000;
+    assert.equal((await store.refresh()).a.retryAfterAt, retryAfterAt);
+    retryAfterAt = undefined;
+    clock += 120_000;
+    const after = (await store.refresh()).a;
+    assert.equal(after.retryAfterAt, undefined);
+    assert.equal(summarizeStanding("a", "model", after, undefined, clock).tier, "healthy");
+    writer.recordCooldown("a", clock + 100);
+    store.replace("a", createStaticQuotaAdapter({ a: snapshot(clock, 0.9) }, "replacement"));
+    assert.equal((await store.refresh()).a.retryAfterAt, undefined);
+  });
+}
+
+test("a refresh preserves cooldown writes made while its adapter is running", async (t) => {
+  const cachePath = join(fixtureDir(t), "quota.json");
+  let reply: (value: Record<string, QuotaSnapshot>) => void;
+  let started: () => void;
+  const adapter: QuotaSourceAdapter = {
+    id: "delayed", providers: ["a"], standard: "custom",
+    fetch: () => new Promise((resolve) => { reply = resolve; started(); }),
+  };
+  const options = { cachePath, now: () => now };
+  const store = new QuotaStore({ ...options, adapters: [adapter] });
+  const peer = new QuotaStore(options);
+  for (const writeCooldown of [true, false]) {
+    const fetching = new Promise<void>((resolve) => { started = resolve; });
+    const pending = store.refresh(["a"], { force: true });
+    await fetching;
+    if (writeCooldown) {
+      peer.recordCooldown("a", now + 100);
+      reply!({ a: snapshot(now, 1) });
+    } else {
+      peer.clearCooldown("a");
+      reply!({});
+    }
+    const reading = (await pending).a;
+    assert.equal(reading.retryAfterAt, writeCooldown ? now + 100 : undefined);
+    assert.equal(reading.windows[0].id, "week");
+  }
+});

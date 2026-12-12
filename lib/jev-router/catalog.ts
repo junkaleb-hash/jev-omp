@@ -107,7 +107,7 @@ export function inferQuotaPool(seat: SeatSpec): string {
 
 export function inferBillingModel(seat: SeatSpec, entry?: ModelCatalogEntry): BillingModel {
   if (seat.billingModel) return seat.billingModel;
-  if (["anthropic", "openai-codex", "antigravity-cli", "opencode-go"].includes(inferQuotaPool(seat))) return "subscription";
+  if (["anthropic", "openai-codex", "antigravity-cli", "opencode-go", "google-ai-ultra"].includes(inferQuotaPool(seat))) return "subscription";
   return entry?.billingModel ?? "payg";
 }
 
