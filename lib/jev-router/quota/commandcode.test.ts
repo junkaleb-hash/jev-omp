@@ -86,7 +86,7 @@ test("Command Code accounts come from judges on its own host only", async (t) =>
   writeFileSync(configPath, JSON.stringify({ judges: [
     judge("commandcode", "https://api.commandcode.ai/provider/v1/systemone"), judge("bare", "https://commandcode.ai/v1"),
     judge("lookalike", "https://commandcode.ai.example.com/v1"), judge("suffix", "https://evilcommandcode.ai/v1"),
-    judge("path", "https://judge.example/commandcode.ai"), judge("keyless", "https://api.commandcode.ai/v1", ""),
+    judge("path", "https://judge.example/commandcode.ai"), judge("plain", "http://api.commandcode.ai/v1"), judge("keyless", "https://api.commandcode.ai/v1", ""),
     judge("referenced", "https://eu.commandcode.ai/v1", "${CC_KEY}"),
   ] }));
   const { adapter, requests } = fixture({}, { accounts: undefined, configPath, env: { CC_KEY: "!fixture$literal" } });

@@ -92,6 +92,13 @@ export function findBin(command: string, explicit: string | undefined, env: Env,
   });
 }
 
+/** Whether a key configured for this URL may be sent to the domain. A lookalike host or plain HTTP does not count. */
+export function onHttpsHost(url: unknown, domain: string): boolean {
+  if (typeof url !== "string" || !URL.canParse(url)) return false;
+  const { protocol, hostname } = new URL(url);
+  return protocol === "https:" && (hostname === domain || hostname.endsWith(`.${domain}`));
+}
+
 export interface KeyOptions extends ProviderIO {
   allowCommandKey?: boolean;
 }

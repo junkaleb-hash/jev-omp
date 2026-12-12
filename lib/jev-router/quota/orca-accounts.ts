@@ -8,12 +8,18 @@ import type { QuotaFetchError, QuotaPolicy, QuotaSnapshot, QuotaSourceAdapter, Q
 // Orca refreshes idle readings before it answers. That took up to 9 s when measured, against 0.3 s for a repeat call.
 const READ_TIMEOUT_MS = 15_000;
 
-export interface OrcaAccountsQuotaOptions extends ProviderIO {
+/** The limits the router applies to the result. One cached reading serves every request, so set them to what the caller routes with. */
+export interface AccountRankLimits {
+  /** The seat fallback threshold. */
+  exhaustedAt?: number;
+  /** The tier policy's reservation floor. */
+  reservationFloor?: number;
+}
+
+export interface OrcaAccountsQuotaOptions extends ProviderIO, AccountRankLimits {
   bin?: string;
   timeoutMs?: number;
   quotaPolicy?: QuotaPolicy;
-  /** Remaining share at or below which the router replaces a seat. */
-  exhaustedAt?: number;
 }
 
 // Only an exhausted account sends work to a stand-in, so any held account goes first.
@@ -25,8 +31,10 @@ const accountRanks = ["surplus", "healthy", "tight", "held", "exhausted"] as con
  */
 export function aggregateAccountSnapshots(
   provider: string, accounts: readonly QuotaSnapshot[], quotaPolicy: QuotaPolicy = DEFAULT_QUOTA_POLICY,
-  now = Date.now(), exhaustedAt = DEFAULT_SEAT_FALLBACK_THRESHOLD,
+  now = Date.now(), { exhaustedAt = 0, reservationFloor = DEFAULT_RESERVATION_FLOOR }: AccountRankLimits = {},
 ): QuotaSnapshot | undefined {
+  // Tiered routing drops a seat at the default threshold even when the configured one is lower.
+  const emptyAt = Math.max(exhaustedAt, DEFAULT_SEAT_FALLBACK_THRESHOLD);
   const ready = accounts.filter((account) => !isCoolingDown(account, now));
   if (!ready.length) return [...accounts].sort((a, b) => a.retryAfterAt! - b.retryAfterAt!)[0];
   const reserve = resolveProviderSetting(quotaPolicy.providerReserve, provider, quotaPolicy.reserve);
@@ -34,8 +42,8 @@ export function aggregateAccountSnapshots(
     const standing = standingOf(windows, reserve, now, quotaPolicy)!;
     const least = Math.min(...standing.windows.map(({ remaining }) => remaining));
     const tier = classifyTier(standing, quotaPolicy);
-    const rank = least <= exhaustedAt ? "exhausted" : least <= DEFAULT_RESERVATION_FLOOR && tier !== "held" ? "tight" : tier;
-    return { order: accountRanks.findIndex((name) => name === rank), pace: standing.pace, least };
+    const rank = least <= emptyAt ? "exhausted" : least <= reservationFloor && tier !== "held" ? "tight" : tier;
+    return { order: accountRanks.findIndex((name) => name === rank), pace: rank === "exhausted" ? 0 : standing.pace, least };
   };
   const best = (scope: string | undefined) => ready.filter(({ windows }) => windows.some((window) => window.scope === scope))
     .map((account) => ({ account, ...judge(account.windows.filter((window) => !window.scope || window.scope === scope)) }))
@@ -120,7 +128,7 @@ export function createOrcaAccountsQuotaAdapter(options: OrcaAccountsQuotaOptions
       try {
         const payload = JSON.parse(await runFile(options, bin, ["account", "list", "--json"], options.timeoutMs ?? READ_TIMEOUT_MS, context?.signal));
         return each((provider) => aggregateAccountSnapshots(
-          provider, accountsOf(provider, payload?.result, now), options.quotaPolicy, now, options.exhaustedAt,
+          provider, accountsOf(provider, payload?.result, now), options.quotaPolicy, now, options,
         ) ?? quotaError("unavailable", "Orca reports no usable account."));
       } catch (error) {
         const timeout = context?.signal?.aborted || (error as { killed?: boolean })?.killed === true;

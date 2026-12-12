@@ -506,7 +506,7 @@ test("Command Code subscriptions survive the price step next to a free model", (
   });
 });
 
-test("a window that passed its reset is read again before the cache expires", async () => {
+for (const untilReset of [30_000, HOUR]) test(`a window that passes its reset ${untilReset / 1000} s after a read is read again at once`, async () => {
   let clock = now;
   let calls = 0;
   const store = new QuotaStore({ now: () => clock, cacheTtlMs: 6 * HOUR, maxAgeMs: 6 * HOUR, errorBackoffMs: 60_000, adapters: [{
@@ -515,12 +515,12 @@ test("a window that passed its reset is read again before the cache expires", as
       calls++;
       if (calls === 2) throw new Error("down");
       return { a: { fetchedAt: clock, windows: [
-        { id: "monthly", remaining: 0.5 }, { id: "five_hour", remaining: calls === 1 ? 0.2 : 0.9, resetsAt: clock + HOUR },
+        { id: "monthly", remaining: 0.5 }, { id: "five_hour", remaining: calls === 1 ? 0.2 : 0.9, resetsAt: clock + untilReset },
       ] } };
     },
   }] });
   await store.refresh();
-  clock += HOUR - 1;
+  clock += untilReset - 1;
   await store.refresh();
   assert.equal(calls, 1);
   clock += 1;
@@ -532,6 +532,39 @@ test("a window that passed its reset is read again before the cache expires", as
   clock += 1;
   assert.equal((await store.refresh()).a.windows[1].remaining, 0.9);
   assert.equal(calls, 3);
+});
+
+test("a source that keeps reporting a passed reset is read again every two minutes, not on every call", async () => {
+  let clock = now;
+  let calls = 0;
+  const store = new QuotaStore({ now: () => clock, cacheTtlMs: 6 * HOUR, maxAgeMs: 6 * HOUR, adapters: [{
+    id: "meter", providers: ["a"], standard: "custom",
+    fetch: () => { calls++; return { a: { fetchedAt: clock, windows: [{ id: "five_hour", remaining: 1, resetsAt: now - 1000 }] } }; },
+  }] });
+  for (const wait of [0, 1000, 118_999]) {
+    clock += wait;
+    await store.refresh();
+    assert.equal(calls, 1);
+  }
+  clock += 1;
+  await store.refresh();
+  assert.equal(calls, 2);
+});
+
+test("a store that waited for a peer keeps the peer's newer full reading", async (t) => {
+  const cachePath = join(fixtureDir(t), "quota.json");
+  let release = () => {};
+  let started = () => {};
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const fetching = new Promise<void>((resolve) => { started = resolve; });
+  const open = (fetch: QuotaSourceAdapter["fetch"]) =>
+    new QuotaStore({ cachePath, now: () => now + 1000, adapters: [{ id: "meter", providers: ["a"], standard: "custom", fetch }] });
+  const first = open(async () => { started(); await gate; return { a: snapshot(now + 500, 0.02) }; }).refresh(["a"], { force: true });
+  await fetching;
+  const second = open(() => ({ a: snapshot(now + 100, 0.9) })).refresh(["a"], { force: true });
+  release();
+  await first;
+  assert.equal((await second).a.windows[0].remaining, 0.02);
 });
 
 test("a full reading replaces windows that a mid-refresh header added or the provider dropped", async () => {
@@ -574,8 +607,11 @@ test("a rate-limited source waits for its retry time, across stores and later so
   clock += 299_999;
   await open().refresh();
   assert.equal(calls, 1);
+  const askedFor = retryAfterAt;
+  retryAfterAt = undefined;
   await open().refresh(["a"], { force: true });
   assert.equal(calls, 2);
+  assert.equal(open().getEntries().a.lastError?.retryAfterAt, askedFor, "a later plain failure keeps the wait");
   clock += 1;
   retryAfterAt = clock + 1;
   await open().refresh(["a"], { force: true });
@@ -583,8 +619,9 @@ test("a rate-limited source waits for its retry time, across stores and later so
   await open().refresh();
   assert.equal(calls, 3);
   clock += 1;
+  const lastFinite = retryAfterAt;
   retryAfterAt = Infinity;
   await open().refresh();
   assert.equal(calls, 4);
-  assert.equal(open().getEntries().a.lastError?.retryAfterAt, undefined);
+  assert.equal(open().getEntries().a.lastError?.retryAfterAt, lastFinite);
 });

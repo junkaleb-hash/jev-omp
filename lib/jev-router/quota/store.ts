@@ -18,6 +18,7 @@ export interface QuotaStoreOptions {
   now?: () => number;
 }
 
+const DEFAULT_TTL_MS = 120_000;
 const empty = (): Record<string, QuotaCacheEntry> => Object.create(null);
 const errorMessages: Record<QuotaFetchError["code"], string> = {
   unavailable: "Quota source is unavailable.",
@@ -294,10 +295,14 @@ export class QuotaStore {
       return now >= Math.max(entry.lastErrorAt + (this.options.errorBackoffMs ?? 60_000), entry.lastError?.retryAfterAt ?? 0);
     }
     if (!entry?.snapshot || !measuredQuota(entry.snapshot)) return true;
-    if (entry.snapshot.windows.some(({ resetsAt }) => resetsAt !== undefined && resetsAt <= now)) return true;
-    const age = now - entry.snapshot.fetchedAt;
+    const { fetchedAt, windows } = entry.snapshot;
+    const passed = windows.flatMap(({ resetsAt }) => resetsAt !== undefined && resetsAt <= now ? [resetsAt] : []);
+    if (passed.some((resetsAt) => resetsAt > fetchedAt)) return true;
+    const age = now - fetchedAt;
     const { cacheTtlMs, maxAgeMs, providerMaxAgeMs } = this.options;
-    return age >= interval(cacheTtlMs, provider, 120_000)
+    const ttl = interval(cacheTtlMs, provider, DEFAULT_TTL_MS);
+    // A source can report a reset that already passed. Its reading is not trusted for long, but not refetched on every call.
+    return age >= (passed.length ? Math.min(ttl, DEFAULT_TTL_MS) : ttl)
       || age > resolveProviderSetting(providerMaxAgeMs, provider, interval(maxAgeMs, provider, 900_000));
   }
 
@@ -330,6 +335,7 @@ export class QuotaStore {
         return (!refreshedByPeer || this.invalidate.has(provider) || force) && this.due(provider, force, now());
       });
       if (!providers.length || this.revision !== revision) return;
+      const held = new Map(providers.map((provider) => [provider, this.data[provider]?.snapshot]));
       const priorities = new Map(providers.map((provider) => [provider, this.adapterList(provider)]));
       const remaining = new Set(providers);
       const changes = empty();
@@ -363,13 +369,13 @@ export class QuotaStore {
           const current = this.data[provider];
           const incoming = change.snapshot;
           if (!incoming) {
-            this.data[provider] = { ...current, ...change };
+            this.data[provider] = { ...current, ...change, lastError: followingError(current?.lastError, change.lastError!) };
             continue;
           }
           const existing = current?.snapshot;
-          const held = before.get(provider)?.snapshot;
+          const prior = held.get(provider);
           const retryAfterAt = laterRetry(existing, incoming, committedAt);
-          this.data[provider] = existing && held && measuredQuota(held) && !this.invalidate.has(provider) && held.fetchedAt > incoming.fetchedAt
+          this.data[provider] = existing && prior && measuredQuota(prior) && !this.invalidate.has(provider) && prior.fetchedAt > incoming.fetchedAt
             ? { ...current, snapshot: { ...existing, retryAfterAt } }
             : { ...change, snapshot: { ...incoming, retryAfterAt } };
         }

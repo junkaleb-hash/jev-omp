@@ -265,6 +265,21 @@ test("OpenCode Go runs the Pi command key only when its own key sources are empt
   assert.deepEqual([blocked.commands, blocked.tokens], [[], []]);
 });
 
+test("OpenCode Go leaves a Pi key alone when that entry points at another host", async (t) => {
+  const home = fixtureDir(t);
+  const path = writePiKey(home, "!print-key");
+  const use = async (baseUrl: string) => {
+    writeFileSync(path, JSON.stringify({ providers: { "opencode-go": { baseUrl, apiKey: "!print-key" } } }));
+    const { adapter, commands, tokens } = goFixture(home);
+    await adapter.fetch();
+    return commands.length + tokens.length;
+  };
+  for (const other of ["https://gateway.example/v1", "https://opencode.ai.example.com/v1", "https://evilopencode.ai", "http://opencode.ai/v1", "not a url"]) {
+    assert.equal(await use(other), 0, other);
+  }
+  for (const own of ["https://opencode.ai/zen/go/v1", "https://api.opencode.ai/v1"]) assert.equal(await use(own), 2, own);
+});
+
 test("OpenCode Go expands environment references from a chosen Pi file and hides command failures", async (t) => {
   const home = fixtureDir(t);
   const piModelsPath = writePiKey(home, "${PI_GO_KEY}", join(home, "custom.json"));

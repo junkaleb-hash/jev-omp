@@ -9,7 +9,7 @@ import type { CodexQuotaOptions } from "./codex.ts";
 import { createOrcaAccountsQuotaAdapter } from "./orca-accounts.ts";
 import type { OrcaAccountsQuotaOptions } from "./orca-accounts.ts";
 import {
-  DAY, HOUR, followingError, getJson, groupByAdapter, providerHome, providerSignal, quotaError, readJson, reading, remainingAfterPercent,
+  DAY, HOUR, followingError, getJson, groupByAdapter, onHttpsHost, providerHome, providerSignal, quotaError, readJson, reading, remainingAfterPercent,
   resolveKey, runFile, timeMs,
 } from "./provider-io.ts";
 import type { KeyOptions, ProviderIO } from "./provider-io.ts";
@@ -34,8 +34,9 @@ export function createOpenCodeGoQuotaAdapter(options: OpenCodeGoQuotaOptions = {
       const home = providerHome(options);
       const path = join(env.XDG_DATA_HOME || join(home, ".local", "share"), "opencode", "auth.json");
       const own = options.apiKey || env.OPENCODE_API_KEY || readJson(path)?.[provider]?.key;
-      const token = typeof own === "string" && own.trim() ? own : await resolveKey(
-        options, readJson(options.piModelsPath ?? join(home, ".pi", "agent", "models.json"))?.providers?.[provider]?.apiKey, context?.signal);
+      const pi = readJson(options.piModelsPath ?? join(home, ".pi", "agent", "models.json"))?.providers?.[provider];
+      const piKey = pi?.baseUrl === undefined || onHttpsHost(pi.baseUrl, "opencode.ai") ? pi?.apiKey : undefined;
+      const token = typeof own === "string" && own.trim() ? own : await resolveKey(options, piKey, context?.signal);
       if (!token) return { [provider]: quotaError("unavailable", "OpenCode Go API key is unavailable.") };
       const result = await getJson(options, "https://opencode.ai/zen/go/v1/usage",
         { Authorization: `Bearer ${token}`, Accept: "application/json" }, providerSignal(10_000, context), (value) => {
@@ -138,7 +139,7 @@ export function createFallbackQuotaAdapter(adapters: readonly QuotaSourceAdapter
   };
 }
 
-export interface DefaultQuotaAdapterOptions extends ProviderIO, Pick<OrcaAccountsQuotaOptions, "quotaPolicy" | "exhaustedAt"> {
+export interface DefaultQuotaAdapterOptions extends ProviderIO, Pick<OrcaAccountsQuotaOptions, "quotaPolicy" | "exhaustedAt" | "reservationFloor"> {
   /** Reads every account Orca manages first. The single-account adapters stay as the fallback. */
   orcaAccounts?: boolean | OrcaAccountsQuotaOptions;
   claude?: ClaudeQuotaOptions;

@@ -1,5 +1,5 @@
 import { resolveJudgeConfig } from "../config.ts";
-import { DAY, HOUR, getJson, providerSignal, quotaError, reading, resolveKey, timeMs } from "./provider-io.ts";
+import { DAY, HOUR, getJson, onHttpsHost, providerSignal, quotaError, reading, resolveKey, timeMs } from "./provider-io.ts";
 import type { KeyOptions } from "./provider-io.ts";
 import type { QuotaFetchContext, QuotaFetchError, QuotaSnapshot, QuotaSourceAdapter, QuotaWindow } from "./types.ts";
 
@@ -33,7 +33,7 @@ function accountsOf(options: CommandCodeQuotaOptions): Map<string, Account> {
     }]));
   }
   const { activeJudges } = resolveJudgeConfig({ configPath: options.configPath, env: options.env });
-  return new Map(activeJudges.filter(({ url }) => /(?:^|\.)commandcode\.ai$/.test(new URL(url).hostname))
+  return new Map(activeJudges.filter(({ url }) => onHttpsHost(url, "commandcode.ai"))
     .map(({ name, url, apiKey }) => [name, { baseUrl: url, key: async () => apiKey }]));
 }
 

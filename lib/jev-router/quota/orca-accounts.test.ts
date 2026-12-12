@@ -10,7 +10,7 @@ import type { SeatSpec } from "../types.ts";
 import {
   DEFAULT_QUOTA_POLICY, aggregateAccountSnapshots, createDefaultQuotaAdapters, createOrcaAccountsQuotaAdapter, isQuotaSnapshot, summarizeStanding,
 } from "./index.ts";
-import type { QuotaFetchResult, QuotaSnapshot, QuotaWindow } from "./index.ts";
+import type { AccountRankLimits, QuotaFetchResult, QuotaSnapshot, QuotaWindow } from "./index.ts";
 
 const now = 1_814_000_000_000;
 const HOUR = 3_600_000;
@@ -205,9 +205,22 @@ test("accounts rank by tier, then pace, then remaining share, then input order",
   assert.equal(best(account([window("week", 0.2, 168)]), account([window("week", 0.16, 40)])), 16, "within a tier the higher pace beats the larger share");
   assert.equal(best(account([window("week", 0.07, 100)]), account([window("week", 0.5, 160)])), 50, "held after tight");
   assert.equal(best(account([window("week", 0.04, 60)]), account([window("week", 0.06, 168)])), 6, "exhausted after held");
+  assert.equal(best(account([window("week", 0.01, 1)]), account([window("week", 0.04, 100)])), 4, "among exhausted accounts the larger share");
   const short = (remaining: number) => ({ ...window("5h", remaining), durationMs: 5 * HOUR, resetsAt: now + 5 * HOUR });
   assert.equal(shares(pick(account([window("week", 0.9), short(0.5)]), account([window("week", 0.9), short(0.8)])))["5h"], 80);
   assert.equal(pick(account([window("first", 0.5)]), account([window("second", 0.5)]))?.windows[0].id, "first");
+});
+
+test("account ranking follows the limits the router reads the result with", () => {
+  const ranked = (limits: AccountRankLimits, ...accounts: QuotaSnapshot[]) =>
+    shares(aggregateAccountSnapshots("anthropic", accounts, DEFAULT_QUOTA_POLICY, now, limits)).week;
+  const nearReset = (remaining: number) => account([window("week", remaining, 1)]);
+  const half = account([window("week", 0.5, 160)]);
+  assert.equal(ranked({ exhaustedAt: 0.02 }, nearReset(0.04), half), 50, "tiered routing drops a seat at 5% whatever the threshold");
+  assert.equal(ranked({ exhaustedAt: 0.02 }, nearReset(0.01), account([window("week", 0.04, 100)])), 4, "4% is above a 2% threshold");
+  const healthy = account([window("week", 0.8, 130)]);
+  assert.equal(ranked({}, nearReset(0.2), healthy), 20);
+  assert.equal(ranked({ reservationFloor: 0.25 }, nearReset(0.2), healthy), 80);
 });
 
 test("a Fable seat sees the account that holds the Fable window", () => {
