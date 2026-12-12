@@ -41,6 +41,7 @@ export interface QuotaPolicy {
   surplusPace: number;
   maxPace: number;
   maxAgeMs: number;
+  providerMaxAgeMs?: Readonly<Record<string, number>>;
 }
 
 export interface WindowStanding extends QuotaWindow {

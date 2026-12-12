@@ -105,9 +105,13 @@ export function inferQuotaPool(seat: SeatSpec): string {
   return prefix ?? inferVendor(seat);
 }
 
+export function quotaPoolFamily(pool: string): string {
+  return /^commandcode(?:$|[-_])/.test(pool) ? "commandcode" : pool;
+}
+
 export function inferBillingModel(seat: SeatSpec, entry?: ModelCatalogEntry): BillingModel {
   if (seat.billingModel) return seat.billingModel;
-  if (["anthropic", "openai-codex", "antigravity-cli", "opencode-go", "google-ai-ultra"].includes(inferQuotaPool(seat))) return "subscription";
+  if (["anthropic", "openai-codex", "antigravity-cli", "opencode-go", "google-ai-ultra", "commandcode"].includes(quotaPoolFamily(inferQuotaPool(seat)))) return "subscription";
   return entry?.billingModel ?? "payg";
 }
 

@@ -1,14 +1,24 @@
-import { modelLookupKey } from "../catalog.ts";
+import { modelLookupKey, quotaPoolFamily } from "../catalog.ts";
 import type { QuotaPolicy, QuotaSnapshot, QuotaStandingSummary, QuotaTier, QuotaWindow, Standing, WindowStanding } from "./types.ts";
 
 export const DEFAULT_QUOTA_POLICY: QuotaPolicy = {
   reserve: 0.1,
-  providerReserve: { anthropic: 0.15, "antigravity-cli": 0.15, "openai-codex": 0.05, "opencode-go": 0 },
+  providerReserve: { anthropic: 0.15, "antigravity-cli": 0.15, "openai-codex": 0.05, "opencode-go": 0, commandcode: 0 },
   healthyPace: 0.95,
   surplusPace: 1.5,
   maxPace: 4,
   maxAgeMs: 900_000,
+  providerMaxAgeMs: {},
 };
+
+/** A setting for `commandcode-*` or `commandcode` also covers numbered accounts such as `commandcode-2`. */
+export function resolveProviderSetting(
+  values: Readonly<Record<string, number>> | undefined, pool: string, fallback: number,
+): number {
+  const family = quotaPoolFamily(pool);
+  const key = [pool, `${family}-*`, family].find((name) => values && Object.hasOwn(values, name));
+  return key === undefined ? fallback : values![key];
+}
 
 export function standingOf(
   windows: readonly QuotaWindow[], reserve: number, now: number,
@@ -66,9 +76,9 @@ export function summarizeStanding(
   quotaPool: string, model: string, snapshot: QuotaSnapshot | undefined,
   policy: QuotaPolicy = DEFAULT_QUOTA_POLICY, now = Date.now(),
 ): QuotaStandingSummary {
-  const stale = snapshot !== undefined && now - snapshot.fetchedAt > policy.maxAgeMs;
+  const stale = snapshot !== undefined && now - snapshot.fetchedAt > resolveProviderSetting(policy.providerMaxAgeMs, quotaPool, policy.maxAgeMs);
   const standing = snapshot && standingOf(windowsForModel(snapshot, quotaPool, model),
-    Object.hasOwn(policy.providerReserve, quotaPool) ? policy.providerReserve[quotaPool] : policy.reserve, now, policy);
+    resolveProviderSetting(policy.providerReserve, quotaPool, policy.reserve), now, policy);
   const cooling = isCoolingDown(snapshot, now);
   return {
     quotaPool, subscriptionKey: subscriptionKeyFor(quotaPool, model),

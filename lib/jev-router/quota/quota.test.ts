@@ -2,11 +2,14 @@ import assert from "node:assert/strict";
 import { existsSync, writeFileSync, utimesSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { DEFAULT_CATALOG, normalizeSeat } from "../catalog.ts";
+import { rankCandidates } from "../ranker.ts";
+import { createJevRouter } from "../router.ts";
 import { fixtureDir } from "../test-fixtures.ts";
 import {
-  QuotaStore, classifyTier, createJsonFileQuotaAdapter, createRateLimitHeaderAdapter, createStaticQuotaAdapter,
+  DEFAULT_QUOTA_POLICY, QuotaStore, classifyTier, createJsonFileQuotaAdapter, createRateLimitHeaderAdapter, createStaticQuotaAdapter,
   openPlace, parseAnthropicRateLimitHeaders, parseOpenAiRateLimitHeaders, parseStandardRateLimitHeaders,
-  standingOf, subscriptionKeyFor, summarizeStanding, windowsForModel,
+  resolveProviderSetting, standingOf, subscriptionKeyFor, summarizeStanding, windowsForModel,
 } from "./index.ts";
 import type { QuotaSnapshot, QuotaSourceAdapter } from "./index.ts";
 
@@ -428,4 +431,77 @@ test("a refresh preserves cooldown writes made while its adapter is running", as
     assert.equal(reading.retryAfterAt, writeCooldown ? now + 100 : undefined);
     assert.equal(reading.windows[0].id, "week");
   }
+});
+
+const HOUR = 3_600_000;
+
+test("provider settings prefer the exact pool, then the family wildcard, then the family", () => {
+  const values = { "commandcode-2": 1, "commandcode-*": 2, commandcode: 3, "opencode-go": 4 };
+  const resolve = (pool: string, from: Record<string, number> = values) => resolveProviderSetting(from, pool, 9);
+  assert.deepEqual(["commandcode-2", "commandcode-3", "commandcode_4", "opencode-go", "commandcodex", "toString"].map((pool) => resolve(pool)),
+    [1, 2, 2, 4, 9, 9]);
+  assert.equal(resolve("commandcode-3", { commandcode: 3 }), 3);
+  assert.equal(resolveProviderSetting(undefined, "commandcode", 9), 9);
+});
+
+test("a six-hour pool stays fresh while other pools still expire after fifteen minutes", () => {
+  const policy = { ...DEFAULT_QUOTA_POLICY, providerMaxAgeMs: { "opencode-go": 6 * HOUR, commandcode: 6 * HOUR } };
+  const stale = (pool: string, age: number) => summarizeStanding(pool, "model", snapshot(now - age), policy, now).stale;
+  for (const pool of ["opencode-go", "commandcode", "commandcode-2"]) {
+    assert.equal(stale(pool, 2 * HOUR), false);
+    assert.equal(stale(pool, 6 * HOUR + 1), true);
+  }
+  assert.equal(stale("anthropic", 2 * HOUR), true);
+});
+
+test("Command Code accounts keep no reserve unless the caller sets one", () => {
+  const low = { fetchedAt: now, windows: [{ id: "monthly", remaining: 0.08, durationMs: 100, resetsAt: now + 100 }] };
+  const held = (pool: string, policy = DEFAULT_QUOTA_POLICY) => summarizeStanding(pool, "model", low, policy, now).held;
+  assert.deepEqual(["commandcode", "commandcode-2", "other"].map((pool) => held(pool)), [false, false, true]);
+  const providerReserve = { ...DEFAULT_QUOTA_POLICY.providerReserve, "commandcode-*": 0.1 };
+  assert.equal(held("commandcode-2", { ...DEFAULT_QUOTA_POLICY, providerReserve }), true);
+});
+
+test("a router with a six-hour pool does not read the provider again after two hours", async () => {
+  let clock = now;
+  const reads: string[] = [];
+  const pool = "commandcode-2";
+  const router = createJevRouter({
+    env: {}, judges: [], quotaPolicy: { providerMaxAgeMs: { commandcode: 6 * HOUR } },
+    quotaStoreOptions: { cacheTtlMs: { commandcode: 6 * HOUR, other: 6 * HOUR }, now: () => clock },
+    quotaAdapters: [{
+      id: "meter", providers: [pool, "other"], standard: "custom",
+      fetch: (context) => {
+        reads.push(...context!.providers);
+        return Object.fromEntries(context!.providers.map((provider) => [provider, snapshot(clock)]));
+      },
+    }],
+  });
+  const route = () => router.route({ brief: "task", now: clock, seats: [
+    { agent: "pi", model: `${pool}/deepseek-v4.1-flash` }, { agent: "pi", model: "other/deepseek-v4.1-flash" },
+  ] });
+  await route();
+  assert.deepEqual(reads.splice(0).sort(), [pool, "other"]);
+  clock += 2 * HOUR;
+  const later = await route();
+  assert.deepEqual(reads.splice(0), ["other"]);
+  assert.equal(later.candidates.find(({ seat }) => seat.quotaPool === pool)?.quota.stale, false);
+  clock += 4 * HOUR;
+  await route();
+  assert.deepEqual(reads.sort(), [pool, "other"]);
+});
+
+test("Command Code subscriptions survive the price step next to a free model", () => {
+  const seats = [
+    { agent: "pi", model: "commandcode/deepseek/deepseek-v4.1-flash" },
+    { agent: "pi", model: "commandcode-2/deepseek/deepseek-v4.1-flash" },
+    { agent: "pi", model: "opencode-free/muse-ember-1.1:free", billingModel: "free" as const },
+  ].map((seat) => normalizeSeat(seat, DEFAULT_CATALOG));
+  const billing = (model: string) => normalizeSeat({ agent: "pi", model }, DEFAULT_CATALOG).billingModel;
+  assert.deepEqual(seats.map(({ billingModel }) => billingModel), ["subscription", "subscription", "free"]);
+  assert.equal(billing("commandcodex/deepseek-v4.1-flash"), "payg");
+  const { steps } = rankCandidates({ seats, catalog: DEFAULT_CATALOG, kind: "backend", now });
+  assert.deepEqual(steps.find(({ name }) => name === "price"), {
+    name: "price", status: "skipped", kept: seats.map(({ key }) => key), removed: [], detail: "Subscription pools are balanced by quota.",
+  });
 });

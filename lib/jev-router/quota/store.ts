@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { delay, readState, tryFileLock, waitForFileLock, writeState } from "../file-state.ts";
 import type { FileLock } from "../file-state.ts";
+import { resolveProviderSetting } from "./balance.ts";
 import { quotaError } from "./provider-io.ts";
 import { copyQuotaSnapshot, isQuotaSnapshot, measuredQuota } from "./types.ts";
 import type { QuotaCacheEntry, QuotaCacheFile, QuotaFetchError, QuotaFetchResult, QuotaSnapshot, QuotaSourceAdapter } from "./types.ts";
@@ -10,6 +11,7 @@ export interface QuotaStoreOptions {
   cachePath?: string;
   cacheTtlMs?: number | Readonly<Record<string, number>>;
   maxAgeMs?: number | Readonly<Record<string, number>>;
+  providerMaxAgeMs?: Readonly<Record<string, number>>;
   errorBackoffMs?: number;
   timeoutMs?: number;
   lockWaitMs?: number;
@@ -48,7 +50,7 @@ function readCache(path: string): Record<string, QuotaCacheEntry> {
 }
 
 function interval(value: number | Readonly<Record<string, number>> | undefined, provider: string, fallback: number): number {
-  return typeof value === "number" ? value : (value && Object.hasOwn(value, provider) ? value[provider] : fallback);
+  return typeof value === "number" ? value : resolveProviderSetting(value, provider, fallback);
 }
 
 function providerLockPath(cachePath: string, provider: string): string {
@@ -292,7 +294,9 @@ export class QuotaStore {
     if (entry?.lastErrorAt !== undefined) return true;
     if (!entry?.snapshot || !measuredQuota(entry.snapshot)) return true;
     const age = now - entry.snapshot.fetchedAt;
-    return age >= interval(this.options.cacheTtlMs, provider, 120_000) || age > interval(this.options.maxAgeMs, provider, 900_000);
+    const { cacheTtlMs, maxAgeMs, providerMaxAgeMs } = this.options;
+    return age >= interval(cacheTtlMs, provider, 120_000)
+      || age > resolveProviderSetting(providerMaxAgeMs, provider, interval(maxAgeMs, provider, 900_000));
   }
 
   private async update(selected: readonly string[], force: boolean, revision: number): Promise<void> {
