@@ -30,6 +30,7 @@ interface ReasonOptions {
   seat: NormalizedSeat;
   effort: string | null;
   rule: RouteRule;
+  surplusSprint?: boolean;
 }
 
 const percent = (share: number) => `${Math.round(share * 10000) / 100}%`;
@@ -64,6 +65,7 @@ export function tierReason(options: ReasonOptions): string {
   }
   const level = Object.hasOwn(difficultyNames, difficulty) ? difficultyNames[difficulty] : difficulty;
   const tier = tierUsed === "light" ? "下沉轻量档" : "主力档";
-  const balance = rule === "quota" ? " 动态均衡" : rule === "highest-remaining" ? " 按剩余额度选择" : "";
+  const balance = options.surplusSprint ? " 富余冲刺"
+    : rule === "quota" ? " 动态均衡" : rule === "highest-remaining" ? " 按剩余额度选择" : "";
   return [...clauses, `难度=${level}`, `${tier}（${names}${balance}）→ ${destination}`].join(" → ");
 }

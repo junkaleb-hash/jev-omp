@@ -122,6 +122,7 @@ export function selectTier(options: TierOptions) {
   const primary = candidates.find(({ seat }) => seat === policy.backendPrimary);
   const backendExcludedBy = primary?.excludedBy;
   let solTightFallback = false;
+  let surplusSprint = false;
   let rule: RouteRule;
   let group = inTier;
   if (!useLight && share !== null) {
@@ -142,17 +143,20 @@ export function selectTier(options: TierOptions) {
       narrow("primary-group", group);
     }
     const healthy = group.filter(({ health }) => !health.tight);
+    const surplus = healthy.filter(({ quota }) => quota.tier === "surplus");
+    const preferred = surplus.length ? surplus : healthy;
     if (healthy.length === 0) {
       const best = group.reduce((a, b) => (b.health.remaining ?? -Infinity) > (a.health.remaining ?? -Infinity) ? b : a);
       rule = "highest-remaining";
       narrow(rule, [best]);
     } else {
-      narrow("quota-tier", healthy);
-      rule = healthy.length > 1 ? "quota" : healthy.length < group.length ? "quota-tier" : filterRule ?? "order";
+      surplusSprint = surplus.length > 0 && surplus.length < group.length;
+      narrow("quota-tier", preferred, surplus.length ? "Spend surplus allowance before it expires." : undefined);
+      rule = preferred.length > 1 ? "quota" : preferred.length < group.length ? "quota-tier" : filterRule ?? "order";
     }
   }
   return {
-    ...options, tierUsed, share, difficulty, primary, backendExcludedBy, solTightFallback, group, rule, candidates, steps, finalists: active,
+    ...options, tierUsed, share, difficulty, primary, backendExcludedBy, solTightFallback, surplusSprint, group, rule, candidates, steps, finalists: active,
   } as const;
 }
 
@@ -178,7 +182,7 @@ export function finishTierSelection(selection: ReturnType<typeof selectTier>, pi
       backendShare: share, backendPrimary: primary?.seat ?? null, backendExcludedBy: selection.backendExcludedBy,
       backendFallback: selection.policy.backendFallback,
       backendTight: primary?.health.tight ?? false, reservationFloor: selection.policy.reservationFloor,
-      group: group.map(({ seat }) => seat), seat, effort, rule,
+      group: group.map(({ seat }) => seat), seat, effort, rule, surplusSprint: selection.surplusSprint,
     }),
     summary: `Selected ${seat.key} (${assessment.source}; ${tierUsed} tier).`,
   };

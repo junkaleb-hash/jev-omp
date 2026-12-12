@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { MemoryLedger } from "./ledger.ts";
+
 import type { QuotaSnapshot } from "./quota/types.ts";
 import { routeTask } from "./router.ts";
 import { choice } from "./test-fixtures.ts";
@@ -18,11 +20,11 @@ const quota = (remaining: number, extra: Partial<QuotaSnapshot> = {}): QuotaSnap
 const pure = choice("backend", { backend: 0.94, frontend: 0.06 });
 const frontend = choice("frontend");
 
-function route(input: Partial<RouteRequest> = {}, kind = pure, difficulty = "substantial") {
+function route(input: Partial<RouteRequest> = {}, kind = pure, difficulty = "substantial", ledger?: MemoryLedger) {
   return routeTask({
     brief: "Task", role: "feature", tierPolicy: DEFAULT_TIER_POLICY, now, quotaSnapshots: {}, ...input,
   }, {
-    judges: [], quotaAdapters: [],
+    judges: [], quotaAdapters: [], ledger,
     judgeClient: { async decide() { return { answers: { kind, difficulty: choice(difficulty) }, ms: 1, attempts: [] }; } },
   });
 }
@@ -211,4 +213,42 @@ test("explicit effort can prevent light routing and main effort filters never sk
     { message: "Requested effort is not allowed by any eligible seat." });
   await assert.rejects(route({ tierPolicy: custom, effort: "ultra" }),
     { message: "Requested effort is not allowed by any seat." });
+});
+
+const surplusQuota = (pace: number): QuotaSnapshot => quota(1, {
+  windows: [{ id: "week", remaining: 1, durationMs: 100, resetsAt: now + 100 / pace }],
+});
+
+test("main and light routes spend surplus before healthy slots", async () => {
+  const ledger = new MemoryLedger();
+  for (const [difficulty, expected, removed] of [["substantial", opus, neon], ["scoped", sonnet, hydrogen]]) {
+    for (let turn = 0; turn < 5; turn++) {
+      const decision = await route({ quotaSnapshots: { anthropic: surplusQuota(2), "antigravity-cli": quota(1) } },
+        frontend, difficulty, ledger);
+      assert.deepEqual([decision.seat.key, decision.rule], [expected, "quota-tier"]);
+      assert.deepEqual(decision.steps.find(({ name }) => name === "quota-tier")?.removed, [removed]);
+      assert.match(decision.reason!, /富余冲刺/);
+    }
+  }
+});
+
+test("two surplus seats rotate at their quota pace without reporting a narrowed sprint", async () => {
+  const ledger = new MemoryLedger();
+  const picked = [];
+  for (let turn = 0; turn < 9; turn++) {
+    const decision = await route({ quotaSnapshots: { anthropic: surplusQuota(4), "antigravity-cli": surplusQuota(2) } },
+      frontend, "substantial", ledger);
+    assert.equal(decision.rule, "quota");
+    assert.deepEqual(decision.steps.find(({ name }) => name === "quota-tier")?.kept, [opus, neon]);
+    assert.doesNotMatch(decision.reason!, /富余冲刺/);
+    picked.push(decision.seat.key);
+  }
+  assert.equal(picked.filter((key) => key === opus).length, 6);
+  assert.equal(picked.filter((key) => key === neon).length, 3);
+});
+
+test("pure backend prefers healthy Sol over surplus Opus", async () => {
+  const decision = await route({ quotaSnapshots: { anthropic: surplusQuota(2), "openai-codex": quota(1) } });
+  assert.deepEqual([decision.seat.key, decision.rule], [sol, "pure-backend"]);
+  assert.doesNotMatch(decision.reason!, /富余冲刺/);
 });
