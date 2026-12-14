@@ -236,8 +236,9 @@ test("accounts rank by tier, then pace, then remaining share, then input order",
   assert.equal(best(account([window("week", 0.07, 100)]), account([window("week", 0.45, 160)])), 45, "held after tight");
   assert.equal(best(account([window("week", 0.04, 60)]), account([window("week", 0.06, 168)])), 6, "exhausted after held");
   assert.equal(best(account([window("week", 0.01, 1)]), account([window("week", 0.04, 100)])), 4, "among exhausted accounts the larger share");
+  assert.equal(best(account([window("week", 0.6, 168)]), account([window("week", 0.8, 168)])), 80, "within a tier and pace the larger primary share wins");
   const short = (remaining: number) => ({ ...window("5h", remaining), durationMs: 5 * HOUR, resetsAt: now + 5 * HOUR });
-  assert.equal(shares(pick(account([window("week", 0.9), short(0.5)]), account([window("week", 0.9), short(0.8)])))["5h"], 80);
+  assert.equal(shares(pick(account([window("week", 0.86, 0.953 * 168), short(0.03)]), account([window("week", 0.4, 0.953 * 168), short(1)]))).week, 86);
   assert.equal(pick(account([window("first", 0.5)]), account([window("second", 0.5)]))?.windows[0].id, "first");
 });
 
@@ -292,17 +293,16 @@ test("Orca accounts are opt-in and fall back to the single-account adapters", as
   assert.match((result[agy] as { message: string }).message, /1\.1\.11 or later/);
 });
 
-test("pickAccount ranks a high-remaining long-window account as healthy over a tight account", () => {
-  const highRemaining = [window("gemini-weekly", 0.86, 0.953 * 168, "gemini")];
+test("pickAccount ranks a high-remaining long-window account as healthy over a tight account even with a low short window", () => {
+  const shortLow = { id: "gemini-5h", remaining: 0.05, durationMs: 5 * HOUR, resetsAt: now + 4 * HOUR, scope: "gemini" };
+  const highRemaining = [window("gemini-weekly", 0.86, 0.953 * 168, "gemini"), shortLow];
   const lowRemaining = [window("gemini-weekly", 0.4, 0.953 * 168, "gemini")];
   for (const pair of [[highRemaining, lowRemaining], [lowRemaining, highRemaining]]) {
     const picked = pickAccount(pair, 0.15, now, DEFAULT_QUOTA_POLICY);
     assert.equal(picked[0].remaining, 0.86);
     const summary = summarizeStanding(agy, neon.model, { fetchedAt: now, windows: pair[0], accounts: pair }, DEFAULT_QUOTA_POLICY, now);
     assert.equal(summary.tier, "healthy");
+    assert.equal(summary.held, false);
     assert.equal(summary.windows[0].remaining, 0.86);
   }
-  const disabled = { ...DEFAULT_QUOTA_POLICY, comfortRemaining: 0 };
-  const legacySummary = summarizeStanding(agy, neon.model, { fetchedAt: now, windows: highRemaining, accounts: [highRemaining, lowRemaining] }, disabled, now);
-  assert.equal(legacySummary.tier, "tight");
 });

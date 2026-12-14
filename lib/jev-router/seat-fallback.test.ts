@@ -275,6 +275,30 @@ test("scope mismatches, stale windows, missing readings and elapsed resets leave
   assert.equal((await router.route({ ...request, quotaSnapshots: { [agyPool]: snapshot } })).seat.key, ultraKey);
 });
 
+test("short-window lows do not trigger seat fallback when the primary window is healthy, while 429 cooldowns still do", async () => {
+  const hour = 3_600_000;
+  const week = 7 * 24 * hour;
+  const seat = normalizeSeat(neon, DEFAULT_CATALOG);
+  const router = createJevRouter(options());
+  const lowShort: QuotaSnapshot = {
+    fetchedAt: now,
+    windows: [
+      { id: "gemini-weekly", remaining: 0.86, durationMs: week, resetsAt: now + 0.953 * week, scope: "gemini" },
+      { id: "gemini-5h", remaining: 0.05, durationMs: 5 * hour, resetsAt: now + 4 * hour, scope: "gemini" },
+    ],
+  };
+  assert.deepEqual(seatExhaustion(seat, lowShort, DEFAULT_QUOTA_POLICY, now), { exhausted: false, reason: null, remaining: 0.86 });
+  const kept = await router.route({ ...request, quotaSnapshots: { [agyPool]: lowShort } });
+  assert.equal(kept.seat.key, neonKey);
+  assert.equal(kept.seatFallback, null);
+
+  const cooling = { ...lowShort, retryAfterAt: now + 60_000 };
+  assert.deepEqual(seatExhaustion(seat, cooling, DEFAULT_QUOTA_POLICY, now), { exhausted: true, reason: "cooldown", remaining: 0 });
+  const fallback = await router.route({ ...request, quotaSnapshots: { [agyPool]: cooling } });
+  assert.equal(fallback.seat.key, ultraKey);
+  assert.equal(fallback.seatFallback?.reason, "cooldown");
+});
+
 test("default chains and threshold can be independently replaced per request", async () => {
   const router = createJevRouter({ ...options(), seatFallbackThreshold: 0.09 });
   const input = { ...request, quotaSnapshots: { [agyPool]: reading(0.08) } };

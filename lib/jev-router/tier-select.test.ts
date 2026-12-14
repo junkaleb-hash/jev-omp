@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { MemoryLedger } from "./ledger.ts";
-import type { QuotaPolicy, QuotaSnapshot } from "./quota/types.ts";
+import type { QuotaSnapshot } from "./quota/types.ts";
 import { routeTask } from "./router.ts";
 import { choice } from "./test-fixtures.ts";
 import { DEFAULT_TIER_POLICY } from "./tier-policy.ts";
@@ -19,13 +19,11 @@ const quota = (remaining: number, extra: Partial<QuotaSnapshot> = {}): QuotaSnap
 const pure = choice("backend", { backend: 0.94, frontend: 0.06 });
 const frontend = choice("frontend");
 
-function route(
-  input: Partial<RouteRequest> = {}, kind = pure, difficulty = "substantial", ledger?: MemoryLedger, quotaPolicy?: Partial<QuotaPolicy>,
-) {
+function route(input: Partial<RouteRequest> = {}, kind = pure, difficulty = "substantial", ledger?: MemoryLedger) {
   return routeTask({
     brief: "Task", role: "feature", tierPolicy: DEFAULT_TIER_POLICY, now, quotaSnapshots: {}, ...input,
   }, {
-    judges: [], quotaAdapters: [], ledger, quotaPolicy,
+    judges: [], quotaAdapters: [], ledger,
     judgeClient: { async decide() { return { answers: { kind, difficulty: choice(difficulty) }, ms: 1, attempts: [] }; } },
   });
 }
@@ -254,10 +252,11 @@ test("pure backend prefers healthy Sol over surplus Opus", async () => {
   assert.doesNotMatch(decision.reason!, /富余冲刺/);
 });
 
-test("high-remaining long windows stay healthy in tiered routing without triggering fallback", async () => {
-  const week = 7 * 24 * 3_600_000;
-  const weekly = (remaining: number, timeLeft: number): QuotaSnapshot => ({
-    fetchedAt: now, windows: [{ id: "weekly", remaining, durationMs: week, resetsAt: now + timeLeft * week }],
+test("high-remaining long windows stay healthy in tiered routing even with a low short window, while 429 cooldowns fall back", async () => {
+  const hour = 3_600_000;
+  const week = 7 * 24 * hour;
+  const weekly = (remaining: number, timeLeft: number, extra: Partial<QuotaSnapshot> = {}): QuotaSnapshot => ({
+    fetchedAt: now, windows: [{ id: "weekly", remaining, durationMs: week, resetsAt: now + timeLeft * week }], ...extra,
   });
 
   const backend = await route({ quotaSnapshots: { "openai-codex": weekly(0.86, 0.953), "antigravity-cli": quota(1) } });
@@ -273,9 +272,18 @@ test("high-remaining long windows stay healthy in tiered routing without trigger
     ["healthy", "healthy"],
   );
 
-  const disabled = await route(
-    { quotaSnapshots: { "openai-codex": weekly(0.86, 0.953), "antigravity-cli": quota(1) } },
-    pure, "substantial", undefined, { comfortRemaining: 0 },
-  );
-  assert.deepEqual([disabled.seat.key, disabled.rule, disabled.solTightFallback], [neon, "backend-fallback", true]);
+  const lowShort: QuotaSnapshot = {
+    fetchedAt: now,
+    windows: [
+      { id: "weekly", remaining: 0.86, durationMs: week, resetsAt: now + 0.953 * week },
+      { id: "5h", remaining: 0.05, durationMs: 5 * hour, resetsAt: now + 4 * hour },
+    ],
+  };
+  const withShortLow = await route({ quotaSnapshots: { "openai-codex": lowShort, "antigravity-cli": quota(1) } });
+  assert.deepEqual([withShortLow.seat.key, withShortLow.rule, withShortLow.solTightFallback], [sol, "pure-backend", false]);
+  assert.equal(withShortLow.candidates.find(({ seat }) => seat.key === sol)?.quota.tier, "healthy");
+
+  const cooling = await route({ quotaSnapshots: { "openai-codex": { ...lowShort, retryAfterAt: now + 60_000 }, "antigravity-cli": quota(1) } });
+  assert.deepEqual([cooling.seat.key, cooling.rule, cooling.solTightFallback], [neon, "backend-fallback", true]);
+  assert.equal(cooling.candidates.find(({ seat }) => seat.key === sol)?.excludedBy, "hard-unavailable");
 });

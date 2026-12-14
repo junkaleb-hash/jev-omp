@@ -30,13 +30,14 @@ test("quota windows cover held, tight, healthy, surplus, and unknown", () => {
   })[key]).members, ["healthy"]);
 });
 
-test("short-window pressure reduces pace and stale readings become unknown", () => {
+test("short windows do not reduce pace or hold the pool and stale readings become unknown", () => {
   const windows = [{ id: "week", remaining: 0.9, durationMs: 1000, resetsAt: now + 300 },
-    { id: "5h", remaining: 0.17, durationMs: 100, resetsAt: now + 100 }];
+    { id: "5h", remaining: 0.05, durationMs: 100, resetsAt: now + 100 }];
   const standing = standingOf(windows, 0.1, now);
-  assert.equal(standing?.pace, 0.17);
-  assert.equal(classifyTier(standing), "tight");
-  assert.equal(classifyTier(standingOf(windows, 0.1, now + 100)), "surplus");
+  assert.equal(standing?.pace, 3);
+  assert.equal(standing?.held, false);
+  assert.equal(standing?.windows[1].held, true);
+  assert.equal(classifyTier(standing), "surplus");
   const stale = summarizeStanding("anthropic", "claude", { fetchedAt: now - 900_001, windows }, undefined, now);
   assert.equal(stale.stale, true);
   assert.equal(stale.tier, "unknown");
@@ -647,7 +648,7 @@ const DAY = 24 * HOUR;
 const WEEK = 7 * DAY;
 const MONTH = 30 * DAY;
 
-test("long-window comfort zone keeps high-remaining windows healthy while preserving surplus, tight, held, short-window pressure, and opt-out", () => {
+test("long-window comfort zone keeps high-remaining windows healthy, ignores short windows, and preserves surplus, tight, held, and 429 cooldowns", () => {
   const win = (id: string, remaining: number, timeLeft: number, durationMs = WEEK) =>
     ({ id, remaining, durationMs, resetsAt: now + timeLeft * durationMs });
 
@@ -678,28 +679,23 @@ test("long-window comfort zone keeps high-remaining windows healthy while preser
   assert.equal(classifyTier(standingOf([win("weekly", 0.45, 0.45)], 0.15, now)), "healthy");
   assert.equal(classifyTier(standingOf([win("weekly", 0.1, 0.9)], 0.15, now)), "held");
 
-  const shortTightDefaultReserve = standingOf([win("weekly", 0.8, 0.95), win("five_hour", 0.1, 0.8, 5 * HOUR)], 0.1, now);
-  assert.equal(classifyTier(shortTightDefaultReserve), "tight");
-  assert.equal(shortTightDefaultReserve?.pace, 0.125);
-  assert.equal(classifyTier(standingOf([win("weekly", 0.8, 0.95), win("five_hour", 0.15, 0.8, 5 * HOUR)], 0.15, now)), "tight");
+  for (const shortRemaining of [0.1, 0.05]) {
+    const withLowShort = standingOf([win("weekly", 0.8, 0.95), win("five_hour", shortRemaining, 0.8, 5 * HOUR)], 0.15, now);
+    assert.equal(classifyTier(withLowShort), "healthy");
+    assert.equal(withLowShort?.held, false);
+    assert.equal(withLowShort?.windows.length, 2);
+  }
 
-  const disabled = { ...DEFAULT_QUOTA_POLICY, comfortRemaining: 0 };
-  assert.equal(classifyTier(standingOf([win("gemini-weekly", 0.86, 0.953)], 0.15, now, disabled), disabled), "tight");
-
-  const legacyPolicy = {
-    reserve: 0.1, providerReserve: { anthropic: 0.15 }, healthyPace: 0.95, surplusPace: 1.5, maxPace: 4, maxAgeMs: 900_000,
-  };
-  assert.equal(summarizeStanding("anthropic", "claude-opus-5-5", { fetchedAt: now, windows: [win("seven_day", 0.86, 0.953)] }, legacyPolicy, now).tier, "healthy");
-  assert.equal(createJevRouter({ env: {}, judges: [], quotaAdapters: [], quotaPolicy: { comfortRemaining: undefined } }).quotaPolicy.comfortRemaining, 0.5);
+  const cooling = summarizeStanding("anthropic", "claude-opus-5-5", {
+    fetchedAt: now, retryAfterAt: now + 60_000,
+    windows: [win("seven_day", 0.86, 0.953), win("five_hour", 0.05, 0.8, 5 * HOUR)],
+  }, DEFAULT_QUOTA_POLICY, now);
+  assert.equal(cooling.tier, "held");
+  assert.equal(cooling.held, true);
+  assert.equal(cooling.pace, 0);
 
   const highHealthy = { ...DEFAULT_QUOTA_POLICY, healthyPace: 1.1, surplusPace: 1.5 };
   assert.equal(classifyTier(standingOf([win("weekly", 0.8, 1)], 0.15, now, highHealthy), highHealthy), "healthy");
   const lowSurplus = { ...DEFAULT_QUOTA_POLICY, healthyPace: 0.8, surplusPace: 0.9 };
   assert.equal(classifyTier(standingOf([win("weekly", 0.6, 1)], 0.15, now, lowSurplus), lowSurplus), "healthy");
-
-  for (const bad of [-0.01, 1.01, Number.NaN, Infinity]) {
-    assert.throws(() => standingOf([win("weekly", 0.86, 0.953)], 0.15, now, { comfortRemaining: bad }), /comfortRemaining/);
-    assert.throws(() => summarizeStanding("anthropic", "claude-opus-5-5", undefined, { ...DEFAULT_QUOTA_POLICY, comfortRemaining: bad }, now), /comfortRemaining/);
-    assert.throws(() => createJevRouter({ env: {}, judges: [], quotaAdapters: [], quotaPolicy: { comfortRemaining: bad } }), /comfortRemaining/);
-  }
 });
