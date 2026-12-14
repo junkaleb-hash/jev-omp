@@ -8,7 +8,7 @@ import { seatExhaustion } from "../seat-fallback.ts";
 import { mockFetch } from "../test-fixtures.ts";
 import type { SeatSpec } from "../types.ts";
 import {
-  DEFAULT_QUOTA_POLICY, aggregateAccountSnapshots, createDefaultQuotaAdapters, createOrcaAccountsQuotaAdapter, isQuotaSnapshot, summarizeStanding,
+  DEFAULT_QUOTA_POLICY, aggregateAccountSnapshots, createDefaultQuotaAdapters, createOrcaAccountsQuotaAdapter, isQuotaSnapshot, pickAccount, summarizeStanding,
 } from "./index.ts";
 import type { QuotaFetchResult, QuotaSnapshot, QuotaWindow } from "./index.ts";
 
@@ -290,4 +290,19 @@ test("Orca accounts are opt-in and fall back to the single-account adapters", as
   const result = await fallback.fetch({ providers: ["anthropic", agy], now });
   assert.deepEqual(shares(from(result, "anthropic")), { seven_day: 70 });
   assert.match((result[agy] as { message: string }).message, /1\.1\.11 or later/);
+});
+
+test("pickAccount ranks a high-remaining long-window account as healthy over a tight account", () => {
+  const highRemaining = [window("gemini-weekly", 0.86, 0.953 * 168, "gemini")];
+  const lowRemaining = [window("gemini-weekly", 0.4, 0.953 * 168, "gemini")];
+  for (const pair of [[highRemaining, lowRemaining], [lowRemaining, highRemaining]]) {
+    const picked = pickAccount(pair, 0.15, now, DEFAULT_QUOTA_POLICY);
+    assert.equal(picked[0].remaining, 0.86);
+    const summary = summarizeStanding(agy, neon.model, { fetchedAt: now, windows: pair[0], accounts: pair }, DEFAULT_QUOTA_POLICY, now);
+    assert.equal(summary.tier, "healthy");
+    assert.equal(summary.windows[0].remaining, 0.86);
+  }
+  const disabled = { ...DEFAULT_QUOTA_POLICY, comfortRemaining: 0 };
+  const legacySummary = summarizeStanding(agy, neon.model, { fetchedAt: now, windows: highRemaining, accounts: [highRemaining, lowRemaining] }, disabled, now);
+  assert.equal(legacySummary.tier, "tight");
 });

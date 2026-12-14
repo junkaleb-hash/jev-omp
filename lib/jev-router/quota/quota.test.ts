@@ -642,3 +642,74 @@ test("a rate-limited source waits for its retry time, across stores and later so
   assert.equal(calls, 4);
   assert.equal(open().getEntries().a.lastError?.retryAfterAt, lastFinite);
 });
+
+const DAY = 24 * HOUR;
+const WEEK = 7 * DAY;
+const MONTH = 30 * DAY;
+
+test("long-window comfort zone keeps high-remaining windows healthy while preserving surplus, tight, held, short-window pressure, and opt-out", () => {
+  const win = (id: string, remaining: number, timeLeft: number, durationMs = WEEK) =>
+    ({ id, remaining, durationMs, resetsAt: now + timeLeft * durationMs });
+
+  for (const [label, windows, reserve, expectedRawPace] of [
+    ["7d 86% / 95.3%", [win("gemini-weekly", 0.86, 0.953)], 0.15, 0.86 / 0.953],
+    ["7d 77% / 86.1%", [win("seven_day", 0.77, 0.861)], 0.15, 0.77 / 0.861],
+    ["7d 94% / 99.4%", [win("seven_day", 0.94, 0.994)], 0.15, 0.94 / 0.994],
+    ["30d 88% / 96.7%", [win("monthly", 0.88, 0.967, MONTH)], 0, 0.88 / 0.967],
+  ] as const) {
+    const standing = standingOf(windows, reserve, now);
+    assert.equal(classifyTier(standing), "healthy", label);
+    assert.ok(standing!.pace >= DEFAULT_QUOTA_POLICY.healthyPace, label);
+    assert.ok(Math.abs(standing!.windows[0].pace - expectedRawPace) < 1e-9, `${label} keeps raw window pace`);
+  }
+
+  // Exact comfortRemaining boundary (0.50 inclusive vs 0.49 below).
+  assert.equal(classifyTier(standingOf([win("weekly", 0.5, 1)], 0.15, now)), "healthy");
+  assert.equal(classifyTier(standingOf([win("weekly", 0.49, 1)], 0.15, now)), "tight");
+
+  // openPlace keeps a comfort-zone member in healthy instead of demoting it to tight.
+  const place = openPlace([["primary"], ["backup"]], (member) =>
+    member === "primary" ? standingOf([win("gemini-weekly", 0.86, 0.953)], 0.15, now) : standingOf([win("seven_day", 1, 1)], 0.15, now));
+  assert.deepEqual(place, { members: ["primary"], tier: "healthy", held: [], tight: [] });
+
+  // Surplus sprint is preserved when remaining >= comfortRemaining and raw pace >= surplusPace.
+  const surplus = standingOf([win("weekly", 0.6, 0.3)], 0.15, now);
+  assert.equal(classifyTier(surplus), "surplus");
+  assert.equal(surplus?.pace, 2);
+
+  // Below 50% remaining restores proportional throttling, while on-pace below 50% stays healthy.
+  assert.equal(classifyTier(standingOf([win("weekly", 0.45, 0.9)], 0.15, now)), "tight");
+  assert.equal(classifyTier(standingOf([win("weekly", 0.45, 0.45)], 0.15, now)), "healthy");
+
+  // Reserve floor still holds windows under the shrinking floor.
+  assert.equal(classifyTier(standingOf([win("weekly", 0.1, 0.9)], 0.15, now)), "held");
+
+  // Short-window pressure still triggers tight even when the long window is in the comfort zone.
+  const shortTightDefaultReserve = standingOf([win("weekly", 0.8, 0.95), win("five_hour", 0.1, 0.8, 5 * HOUR)], 0.1, now);
+  assert.equal(classifyTier(shortTightDefaultReserve), "tight");
+  assert.equal(shortTightDefaultReserve?.pace, 0.125);
+  const shortTightHigherReserve = standingOf([win("weekly", 0.8, 0.95), win("five_hour", 0.15, 0.8, 5 * HOUR)], 0.15, now);
+  assert.equal(classifyTier(shortTightHigherReserve), "tight");
+
+  // Explicit comfortRemaining = 0 disables the comfort zone and restores pure proportional pacing.
+  const disabled = { ...DEFAULT_QUOTA_POLICY, comfortRemaining: 0 };
+  assert.equal(classifyTier(standingOf([win("gemini-weekly", 0.86, 0.953)], 0.15, now, disabled), disabled), "tight");
+
+  // Legacy policies without comfortRemaining inherit the 0.50 default.
+  const legacyPolicy = {
+    reserve: 0.1, providerReserve: { anthropic: 0.15 }, healthyPace: 0.95, surplusPace: 1.5, maxPace: 4, maxAgeMs: 900_000,
+  };
+  assert.equal(summarizeStanding("anthropic", "claude-opus-5-5", { fetchedAt: now, windows: [win("seven_day", 0.86, 0.953)] }, legacyPolicy, now).tier, "healthy");
+
+  // Custom healthyPace / surplusPace thresholds never stay tight or falsely jump to surplus.
+  const highHealthy = { ...DEFAULT_QUOTA_POLICY, healthyPace: 1.1, surplusPace: 1.5 };
+  assert.equal(classifyTier(standingOf([win("weekly", 0.8, 1)], 0.15, now, highHealthy), highHealthy), "healthy");
+  const lowSurplus = { ...DEFAULT_QUOTA_POLICY, healthyPace: 0.8, surplusPace: 0.9 };
+  assert.equal(classifyTier(standingOf([win("weekly", 0.6, 1)], 0.15, now, lowSurplus), lowSurplus), "healthy");
+
+  // Out-of-range comfortRemaining values fail fast at boundaries.
+  for (const bad of [-0.01, 1.01, Number.NaN, Infinity]) {
+    assert.throws(() => standingOf([win("weekly", 0.86, 0.953)], 0.15, now, { comfortRemaining: bad }), /comfortRemaining/);
+    assert.throws(() => createJevRouter({ env: {}, judges: [], quotaAdapters: [], quotaPolicy: { comfortRemaining: bad } }), /comfortRemaining/);
+  }
+});

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { MemoryLedger } from "./ledger.ts";
-import type { QuotaSnapshot } from "./quota/types.ts";
+import type { QuotaPolicy, QuotaSnapshot } from "./quota/types.ts";
 import { routeTask } from "./router.ts";
 import { choice } from "./test-fixtures.ts";
 import { DEFAULT_TIER_POLICY } from "./tier-policy.ts";
@@ -19,11 +19,13 @@ const quota = (remaining: number, extra: Partial<QuotaSnapshot> = {}): QuotaSnap
 const pure = choice("backend", { backend: 0.94, frontend: 0.06 });
 const frontend = choice("frontend");
 
-function route(input: Partial<RouteRequest> = {}, kind = pure, difficulty = "substantial", ledger?: MemoryLedger) {
+function route(
+  input: Partial<RouteRequest> = {}, kind = pure, difficulty = "substantial", ledger?: MemoryLedger, quotaPolicy?: Partial<QuotaPolicy>,
+) {
   return routeTask({
     brief: "Task", role: "feature", tierPolicy: DEFAULT_TIER_POLICY, now, quotaSnapshots: {}, ...input,
   }, {
-    judges: [], quotaAdapters: [], ledger,
+    judges: [], quotaAdapters: [], ledger, quotaPolicy,
     judgeClient: { async decide() { return { answers: { kind, difficulty: choice(difficulty) }, ms: 1, attempts: [] }; } },
   });
 }
@@ -250,4 +252,30 @@ test("pure backend prefers healthy Sol over surplus Opus", async () => {
   const decision = await route({ quotaSnapshots: { anthropic: surplusQuota(2), "openai-codex": quota(1) } });
   assert.deepEqual([decision.seat.key, decision.rule], [sol, "pure-backend"]);
   assert.doesNotMatch(decision.reason!, /富余冲刺/);
+});
+
+test("high-remaining long windows stay healthy in tiered routing without triggering fallback", async () => {
+  const week = 7 * 24 * 3_600_000;
+  const weekly = (remaining: number, timeLeft: number): QuotaSnapshot => ({
+    fetchedAt: now, windows: [{ id: "weekly", remaining, durationMs: week, resetsAt: now + timeLeft * week }],
+  });
+
+  const backend = await route({ quotaSnapshots: { "openai-codex": weekly(0.86, 0.953), "antigravity-cli": quota(1) } });
+  assert.deepEqual([backend.seat.key, backend.rule, backend.solTightFallback], [sol, "pure-backend", false]);
+  assert.equal(backend.candidates.find(({ seat }) => seat.key === sol)?.quota.tier, "healthy");
+
+  const primary = await route({
+    quotaSnapshots: { anthropic: weekly(0.77, 0.861), "antigravity-cli": weekly(0.86, 0.953) },
+  }, frontend);
+  assert.equal(primary.rule, "quota");
+  assert.deepEqual(
+    primary.candidates.filter(({ seat }) => seat.key === opus || seat.key === neon).map(({ quota: q }) => q.tier),
+    ["healthy", "healthy"],
+  );
+
+  const disabled = await route(
+    { quotaSnapshots: { "openai-codex": weekly(0.86, 0.953), "antigravity-cli": quota(1) } },
+    pure, "substantial", undefined, { comfortRemaining: 0 },
+  );
+  assert.deepEqual([disabled.seat.key, disabled.rule, disabled.solTightFallback], [neon, "backend-fallback", true]);
 });

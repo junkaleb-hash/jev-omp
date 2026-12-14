@@ -216,3 +216,29 @@ test("an expiring pool is spent before families rotate", () => {
     assert.equal(result.rule, "quota-tier");
   }
 });
+
+test("classic routing keeps high-remaining long-window leaders instead of triggering quota relief", () => {
+  const backend = rank(seats, {
+    kind: "backend",
+    quotaSnapshots: { "openai-codex": quota(0.86, 0.953), "antigravity-cli": quota(1) },
+  });
+  assert.equal(backend.picked.key, "sol");
+  assert.equal(backend.rule, "quota-tier");
+  assert.equal(backend.candidates.find(({ seat }) => seat.key === "sol")?.quota.tier, "healthy");
+  assert.equal(backend.steps.some(({ name }) => name === "quota-relief"), false);
+
+  const ui = rank([opus, ...seats], {
+    kind: "frontend",
+    quotaSnapshots: { anthropic: quota(0.77, 0.861), "antigravity-cli": quota(1), "openai-codex": quota(1) },
+  });
+  assert.equal(ui.picked.key, "opus");
+  assert.equal(ui.rule, "quota-tier");
+  assert.equal(ui.candidates.find(({ seat }) => seat.key === "opus")?.quota.tier, "healthy");
+
+  const month = 30 * 24 * 3_600_000;
+  const monthly: QuotaSnapshot = { fetchedAt: now, windows: [{ id: "monthly", remaining: 0.88, durationMs: month, resetsAt: now + 0.967 * month }] };
+  const researchPick = research([deepseekOne, deepseekTwo], {
+    quotaSnapshots: { commandcode: monthly, "commandcode-2": quota(1) },
+  });
+  assert.equal(researchPick.candidates.find(({ seat }) => seat.key === "deepseek-1")?.quota.tier, "healthy");
+});
