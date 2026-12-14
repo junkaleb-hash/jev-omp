@@ -85,7 +85,7 @@ test("tight pools in the capability band share turns in proportion to their pace
   const ledger = new MemoryLedger();
   const counted = { opus: 0, neon: 0 };
   for (let turn = 0; turn < 30; turn++) {
-    const result = rank([opus, seats[1]], { kind: "backend", ledger, quotaSnapshots: { "antigravity-cli": quota(0.6), anthropic: quota(0.3) } });
+    const result = rank([opus, seats[1]], { kind: "backend", ledger, quotaSnapshots: { "antigravity-cli": quota(0.4), anthropic: quota(0.2) } });
     counted[result.picked.key as keyof typeof counted]++;
   }
   assert.deepEqual(counted, { opus: 10, neon: 20 });
@@ -100,7 +100,7 @@ test("frontend prefers opus when healthy and yields to neon when opus is tight",
   assert.equal(healthy.rule, "quota-tier");
   const tightOpus = rank([opus, ...seats], {
     kind: "frontend",
-    quotaSnapshots: { anthropic: quota(0.75), "antigravity-cli": quota(0.96), "openai-codex": quota(0.96) },
+    quotaSnapshots: { anthropic: quota(0.45), "antigravity-cli": quota(0.96), "openai-codex": quota(0.96) },
   });
   assert.equal(tightOpus.picked.key, "neon");
   assert.equal(tightOpus.rule, "quota-relief");

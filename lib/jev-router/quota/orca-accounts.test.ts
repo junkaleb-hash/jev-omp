@@ -233,7 +233,7 @@ test("accounts rank by tier, then pace, then remaining share, then input order",
   assert.equal(best(account([window("week", 1, 168)]), account([window("week", 0.9, 24)])), 90, "surplus first");
   assert.equal(best(account([window("week", 0.15, 10)]), account([window("week", 0.96, 168)])), 96, "the reservation floor caps at tight");
   assert.equal(best(account([window("week", 0.2, 168)]), account([window("week", 0.16, 40)])), 16, "within a tier the higher pace beats the larger share");
-  assert.equal(best(account([window("week", 0.07, 100)]), account([window("week", 0.5, 160)])), 50, "held after tight");
+  assert.equal(best(account([window("week", 0.07, 100)]), account([window("week", 0.45, 160)])), 45, "held after tight");
   assert.equal(best(account([window("week", 0.04, 60)]), account([window("week", 0.06, 168)])), 6, "exhausted after held");
   assert.equal(best(account([window("week", 0.01, 1)]), account([window("week", 0.04, 100)])), 4, "among exhausted accounts the larger share");
   const short = (remaining: number) => ({ ...window("5h", remaining), durationMs: 5 * HOUR, resetsAt: now + 5 * HOUR });

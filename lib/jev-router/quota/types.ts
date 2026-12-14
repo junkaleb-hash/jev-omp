@@ -42,6 +42,8 @@ export interface QuotaPolicy {
   providerReserve: Record<string, number>;
   healthyPace: number;
   surplusPace: number;
+  /** Minimum remaining share on the longest window that stays out of tight throttling; 0 disables the comfort zone. */
+  comfortRemaining?: number;
   maxPace: number;
   maxAgeMs: number;
   providerMaxAgeMs?: Readonly<Record<string, number>>;

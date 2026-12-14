@@ -7,7 +7,7 @@ import type { JudgeConfigOptions, ResolvedJudgeConfig } from "./config.ts";
 import { fixedTierAudit } from "./copy-zh.ts";
 import { MemoryLedger } from "./ledger.ts";
 import type { TurnLedger } from "./ledger.ts";
-import { DEFAULT_QUOTA_POLICY, QuotaStore, copyQuotaSnapshot, createDefaultQuotaAdapters, isQuotaSnapshot } from "./quota/index.ts";
+import { QuotaStore, copyQuotaSnapshot, createDefaultQuotaAdapters, isQuotaSnapshot, normalizeQuotaPolicy } from "./quota/index.ts";
 import type { DefaultQuotaAdapterOptions, QuotaPolicy, QuotaSourceAdapter, QuotaStoreOptions, RateLimitHeaderAdapter } from "./quota/index.ts";
 import { DEFAULT_RANKING_POLICY, filterCandidates, rankCandidates } from "./ranker.ts";
 import type { RankOptions } from "./ranker.ts";
@@ -64,7 +64,7 @@ export class JevRouter {
     this.catalog = mergeCatalog(DEFAULT_CATALOG, options.catalog);
     this.classificationPolicy = { ...DEFAULT_CLASSIFICATION_POLICY, ...options.classificationPolicy };
     this.rankingPolicy = { ...DEFAULT_RANKING_POLICY, ...options.rankingPolicy };
-    this.quotaPolicy = { ...DEFAULT_QUOTA_POLICY, ...options.quotaPolicy, providerReserve: { ...DEFAULT_QUOTA_POLICY.providerReserve, ...options.quotaPolicy?.providerReserve } };
+    this.quotaPolicy = normalizeQuotaPolicy(options.quotaPolicy);
     const adapters = options.quotaAdapters ?? createDefaultQuotaAdapters({ env: options.env, ...options.defaultQuotaOptions });
     this.quotaStore = options.quotaStore ?? new QuotaStore({
       maxAgeMs: this.quotaPolicy.maxAgeMs, providerMaxAgeMs: this.quotaPolicy.providerMaxAgeMs, ...options.quotaStoreOptions, adapters,

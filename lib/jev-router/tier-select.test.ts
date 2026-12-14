@@ -144,9 +144,9 @@ test("the primary group favors healthy quota, then highest remaining with stable
   }, frontend);
   const healthy = await routeWith(0.4, 1);
   assert.deepEqual([healthy.seat.key, healthy.rule], [neon, "quota-tier"]);
-  const tight = await routeWith(0.5, 0.6);
+  const tight = await routeWith(0.3, 0.4);
   assert.deepEqual([tight.seat.key, tight.rule], [neon, "highest-remaining"]);
-  assert.equal((await routeWith(0.6, 0.6)).seat.key, opus);
+  assert.equal((await routeWith(0.4, 0.4)).seat.key, opus);
   assert.equal((await route({ excludeSeat: [neon, opus] }, frontend)).seat.key, sol);
 });
 
