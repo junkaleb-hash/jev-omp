@@ -146,10 +146,17 @@ test("Command Code keeps usable windows when the subscription or the summary fai
 });
 
 test("a live Command Code limit stays spent when its reset time has just passed", async () => {
-  const past = (exceeded: boolean) => credits(52.5, { limited: true, weekly: limits.weekly, fiveHour: { used: exceeded ? 14 : 0, cap: 14, exceeded, resetAt: now - 500 } });
+  const pastWeekly = (exceeded: boolean) => credits(52.5, { limited: true, weekly: { used: exceeded ? 35 : 0, cap: 35, exceeded, resetAt: now - 500 }, fiveHour: limits.fiveHour });
   const standing = async (exceeded: boolean) => summarizeStanding(
-    "commandcode", "deepseek-v4.1-flash", from(await fixture({ credits: past(exceeded) }).adapter.fetch({ providers: ["commandcode"], now })), undefined, now);
+    "commandcode", "deepseek-v4.1-flash", from(await fixture({ credits: pastWeekly(exceeded), summary: failed() }).adapter.fetch({ providers: ["commandcode"], now })), undefined, now);
   assert.deepEqual([(await standing(true)).tier, (await standing(false)).tier], ["held", "healthy"]);
+
+  const pastFiveHour = credits(52.5, { limited: true, weekly: limits.weekly, fiveHour: { used: 14, cap: 14, exceeded: true, resetAt: now - 500 } });
+  const withMonthly = summarizeStanding(
+    "commandcode", "deepseek-v4.1-flash", from(await fixture({ credits: pastFiveHour }).adapter.fetch({ providers: ["commandcode"], now })), undefined, now);
+  assert.equal(withMonthly.tier, "healthy");
+  assert.equal(withMonthly.windows.find(({ id }) => id === "five_hour")?.remaining, 0);
+  assert.equal(withMonthly.windows.find(({ id }) => id === "five_hour")?.refilled, false);
 });
 
 test("Command Code limit windows honor unlimited plans, exceeded flags, and missing resets", async () => {

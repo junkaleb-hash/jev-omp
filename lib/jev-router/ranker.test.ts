@@ -85,7 +85,7 @@ test("tight pools in the capability band share turns in proportion to their pace
   const ledger = new MemoryLedger();
   const counted = { opus: 0, neon: 0 };
   for (let turn = 0; turn < 30; turn++) {
-    const result = rank([opus, seats[1]], { kind: "backend", ledger, quotaSnapshots: { "antigravity-cli": quota(0.6), anthropic: quota(0.3) } });
+    const result = rank([opus, seats[1]], { kind: "backend", ledger, quotaSnapshots: { "antigravity-cli": quota(0.4), anthropic: quota(0.2) } });
     counted[result.picked.key as keyof typeof counted]++;
   }
   assert.deepEqual(counted, { opus: 10, neon: 20 });
@@ -100,7 +100,7 @@ test("frontend prefers opus when healthy and yields to neon when opus is tight",
   assert.equal(healthy.rule, "quota-tier");
   const tightOpus = rank([opus, ...seats], {
     kind: "frontend",
-    quotaSnapshots: { anthropic: quota(0.75), "antigravity-cli": quota(0.96), "openai-codex": quota(0.96) },
+    quotaSnapshots: { anthropic: quota(0.45), "antigravity-cli": quota(0.96), "openai-codex": quota(0.96) },
   });
   assert.equal(tightOpus.picked.key, "neon");
   assert.equal(tightOpus.rule, "quota-relief");
@@ -215,4 +215,30 @@ test("an expiring pool is spent before families rotate", () => {
     assert.equal(result.picked.key, "deepseek-1");
     assert.equal(result.rule, "quota-tier");
   }
+});
+
+test("classic routing keeps high-remaining long-window leaders instead of triggering quota relief", () => {
+  const backend = rank(seats, {
+    kind: "backend",
+    quotaSnapshots: { "openai-codex": quota(0.86, 0.953), "antigravity-cli": quota(1) },
+  });
+  assert.equal(backend.picked.key, "sol");
+  assert.equal(backend.rule, "quota-tier");
+  assert.equal(backend.candidates.find(({ seat }) => seat.key === "sol")?.quota.tier, "healthy");
+  assert.equal(backend.steps.some(({ name }) => name === "quota-relief"), false);
+
+  const ui = rank([opus, ...seats], {
+    kind: "frontend",
+    quotaSnapshots: { anthropic: quota(0.77, 0.861), "antigravity-cli": quota(1), "openai-codex": quota(1) },
+  });
+  assert.equal(ui.picked.key, "opus");
+  assert.equal(ui.rule, "quota-tier");
+  assert.equal(ui.candidates.find(({ seat }) => seat.key === "opus")?.quota.tier, "healthy");
+
+  const month = 30 * 24 * 3_600_000;
+  const monthly: QuotaSnapshot = { fetchedAt: now, windows: [{ id: "monthly", remaining: 0.88, durationMs: month, resetsAt: now + 0.967 * month }] };
+  const researchPick = research([deepseekOne, deepseekTwo], {
+    quotaSnapshots: { commandcode: monthly, "commandcode-2": quota(1) },
+  });
+  assert.equal(researchPick.candidates.find(({ seat }) => seat.key === "deepseek-1")?.quota.tier, "healthy");
 });

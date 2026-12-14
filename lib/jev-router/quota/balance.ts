@@ -1,6 +1,8 @@
 import { modelLookupKey, quotaPoolFamily } from "../catalog.ts";
 import type { QuotaPolicy, QuotaSnapshot, QuotaStandingSummary, QuotaTier, QuotaWindow, Standing, WindowStanding } from "./types.ts";
 
+const LONG_WINDOW_COMFORT_REMAINING = 0.5;
+
 export const DEFAULT_QUOTA_POLICY: QuotaPolicy = {
   reserve: 0.1,
   providerReserve: { anthropic: 0.15, "antigravity-cli": 0.15, "openai-codex": 0.05, "opencode-go": 0, commandcode: 0 },
@@ -10,6 +12,12 @@ export const DEFAULT_QUOTA_POLICY: QuotaPolicy = {
   maxAgeMs: 900_000,
   providerMaxAgeMs: {},
 };
+
+export function primaryWindows<T extends Pick<QuotaWindow, "durationMs">>(windows: readonly T[]): T[] {
+  if (windows.length === 0) return [];
+  const longestDuration = Math.max(...windows.map((window) => window.durationMs ?? 0));
+  return windows.filter((window) => (window.durationMs ?? 0) === longestDuration);
+}
 
 /** A setting for `commandcode-*` or `commandcode` also covers numbered accounts such as `commandcode-2`. */
 export function resolveProviderSetting(
@@ -35,14 +43,10 @@ export function standingOf(
     const floor = reserve * (timeLeft ?? 1);
     return { ...window, remaining, resetsAt, timeLeft, floor, held: remaining <= floor, pace: Math.min(maxPace, remaining / Math.max(0.02, timeLeft ?? 1)), refilled };
   });
-  const longestDuration = Math.max(...standings.map((window) => window.durationMs ?? 0));
-  let pace = Math.min(...standings.filter((window) => (window.durationMs ?? 0) === longestDuration).map((window) => window.pace));
-  for (const window of standings) {
-    if ((window.durationMs ?? 0) < longestDuration && !window.refilled && window.remaining < 0.25 && window.pace < healthyPace) {
-      pace = Math.min(pace, window.pace);
-    }
-  }
-  return { pace, held: standings.some((window) => window.held), windows: standings };
+  const primary = primaryWindows(standings);
+  const pace = Math.min(...primary.map((window) =>
+    !window.held && window.remaining >= LONG_WINDOW_COMFORT_REMAINING ? Math.max(healthyPace, window.pace) : window.pace));
+  return { pace, held: primary.some((window) => window.held), windows: standings };
 }
 
 export function classifyTier(standing: Standing | undefined, policy: QuotaPolicy = DEFAULT_QUOTA_POLICY): QuotaTier {
@@ -87,7 +91,7 @@ export function pickAccount(
 ): readonly QuotaWindow[] {
   return accounts.map((windows) => {
     const standing = standingOf(windows, reserve, now, policy)!;
-    const least = Math.min(...standing.windows.map(({ remaining }) => remaining));
+    const least = Math.min(...primaryWindows(standing.windows).map(({ remaining }) => remaining));
     const tier = classifyTier(standing, policy);
     const rank = least <= exhaustedAt ? "exhausted" : least <= reservationFloor && tier !== "held" ? "tight" : tier;
     return { windows, least, order: accountRanks.findIndex((name) => name === rank), pace: rank === "exhausted" ? 0 : standing.pace };

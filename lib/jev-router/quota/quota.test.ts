@@ -30,13 +30,14 @@ test("quota windows cover held, tight, healthy, surplus, and unknown", () => {
   })[key]).members, ["healthy"]);
 });
 
-test("short-window pressure reduces pace and stale readings become unknown", () => {
+test("short windows do not reduce pace or hold the pool and stale readings become unknown", () => {
   const windows = [{ id: "week", remaining: 0.9, durationMs: 1000, resetsAt: now + 300 },
-    { id: "5h", remaining: 0.17, durationMs: 100, resetsAt: now + 100 }];
+    { id: "5h", remaining: 0.05, durationMs: 100, resetsAt: now + 100 }];
   const standing = standingOf(windows, 0.1, now);
-  assert.equal(standing?.pace, 0.17);
-  assert.equal(classifyTier(standing), "tight");
-  assert.equal(classifyTier(standingOf(windows, 0.1, now + 100)), "surplus");
+  assert.equal(standing?.pace, 3);
+  assert.equal(standing?.held, false);
+  assert.equal(standing?.windows[1].held, true);
+  assert.equal(classifyTier(standing), "surplus");
   const stale = summarizeStanding("anthropic", "claude", { fetchedAt: now - 900_001, windows }, undefined, now);
   assert.equal(stale.stale, true);
   assert.equal(stale.tier, "unknown");
@@ -641,4 +642,60 @@ test("a rate-limited source waits for its retry time, across stores and later so
   await open().refresh();
   assert.equal(calls, 4);
   assert.equal(open().getEntries().a.lastError?.retryAfterAt, lastFinite);
+});
+
+const DAY = 24 * HOUR;
+const WEEK = 7 * DAY;
+const MONTH = 30 * DAY;
+
+test("long-window comfort zone keeps high-remaining windows healthy, ignores short windows, and preserves surplus, tight, held, and 429 cooldowns", () => {
+  const win = (id: string, remaining: number, timeLeft: number, durationMs = WEEK) =>
+    ({ id, remaining, durationMs, resetsAt: now + timeLeft * durationMs });
+
+  for (const [label, windows, reserve, expectedRawPace] of [
+    ["7d 86% / 95.3%", [win("gemini-weekly", 0.86, 0.953)], 0.15, 0.86 / 0.953],
+    ["7d 77% / 86.1%", [win("seven_day", 0.77, 0.861)], 0.15, 0.77 / 0.861],
+    ["7d 94% / 99.4%", [win("seven_day", 0.94, 0.994)], 0.15, 0.94 / 0.994],
+    ["30d 88% / 96.7%", [win("monthly", 0.88, 0.967, MONTH)], 0, 0.88 / 0.967],
+  ] as const) {
+    const standing = standingOf(windows, reserve, now);
+    assert.equal(classifyTier(standing), "healthy", label);
+    assert.ok(standing!.pace >= DEFAULT_QUOTA_POLICY.healthyPace, label);
+    assert.ok(Math.abs(standing!.windows[0].pace - expectedRawPace) < 1e-9, `${label} keeps raw window pace`);
+  }
+
+  assert.equal(classifyTier(standingOf([win("weekly", 0.5, 1)], 0.15, now)), "healthy");
+  assert.equal(classifyTier(standingOf([win("weekly", 0.49, 1)], 0.15, now)), "tight");
+
+  const place = openPlace([["primary"], ["backup"]], (member) =>
+    member === "primary" ? standingOf([win("gemini-weekly", 0.86, 0.953)], 0.15, now) : standingOf([win("seven_day", 1, 1)], 0.15, now));
+  assert.deepEqual(place, { members: ["primary"], tier: "healthy", held: [], tight: [] });
+
+  const surplus = standingOf([win("weekly", 0.6, 0.3)], 0.15, now);
+  assert.equal(classifyTier(surplus), "surplus");
+  assert.equal(surplus?.pace, 2);
+
+  assert.equal(classifyTier(standingOf([win("weekly", 0.45, 0.9)], 0.15, now)), "tight");
+  assert.equal(classifyTier(standingOf([win("weekly", 0.45, 0.45)], 0.15, now)), "healthy");
+  assert.equal(classifyTier(standingOf([win("weekly", 0.1, 0.9)], 0.15, now)), "held");
+
+  for (const shortRemaining of [0.1, 0.05]) {
+    const withLowShort = standingOf([win("weekly", 0.8, 0.95), win("five_hour", shortRemaining, 0.8, 5 * HOUR)], 0.15, now);
+    assert.equal(classifyTier(withLowShort), "healthy");
+    assert.equal(withLowShort?.held, false);
+    assert.equal(withLowShort?.windows.length, 2);
+  }
+
+  const cooling = summarizeStanding("anthropic", "claude-opus-5-5", {
+    fetchedAt: now, retryAfterAt: now + 60_000,
+    windows: [win("seven_day", 0.86, 0.953), win("five_hour", 0.05, 0.8, 5 * HOUR)],
+  }, DEFAULT_QUOTA_POLICY, now);
+  assert.equal(cooling.tier, "held");
+  assert.equal(cooling.held, true);
+  assert.equal(cooling.pace, 0);
+
+  const highHealthy = { ...DEFAULT_QUOTA_POLICY, healthyPace: 1.1, surplusPace: 1.5 };
+  assert.equal(classifyTier(standingOf([win("weekly", 0.8, 1)], 0.15, now, highHealthy), highHealthy), "healthy");
+  const lowSurplus = { ...DEFAULT_QUOTA_POLICY, healthyPace: 0.8, surplusPace: 0.9 };
+  assert.equal(classifyTier(standingOf([win("weekly", 0.6, 1)], 0.15, now, lowSurplus), lowSurplus), "healthy");
 });

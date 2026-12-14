@@ -1,5 +1,5 @@
 import { inferQuotaPool, modelLookupKey, normalizeSeat, validateSeat } from "./catalog.ts";
-import { isCoolingDown, summarizeStanding } from "./quota/balance.ts";
+import { isCoolingDown, primaryWindows, summarizeStanding } from "./quota/balance.ts";
 import type { QuotaPolicy, QuotaSnapshot } from "./quota/types.ts";
 import { mainTierSeats } from "./tier-policy.ts";
 import { DEFAULT_SEAT_FALLBACK_THRESHOLD } from "./types.ts";
@@ -41,7 +41,8 @@ export function seatExhaustion(
   | { exhausted: false; reason: null; remaining: number | null } {
   if (isCoolingDown(snapshot, now)) return { exhausted: true, reason: "cooldown", remaining: 0 };
   const { stale, windows } = summarizeStanding(seat.quotaPool, seat.model, snapshot, quotaPolicy, now, { exhaustedAt: threshold });
-  const remaining = stale || !windows.length ? null : Math.min(...windows.map((window) => window.remaining));
+  const primary = primaryWindows(windows);
+  const remaining = stale || !primary.length ? null : Math.min(...primary.map((window) => window.remaining));
   return remaining !== null && remaining <= threshold
     ? { exhausted: true, reason: "exhausted", remaining }
     : { exhausted: false, reason: null, remaining };

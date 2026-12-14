@@ -142,9 +142,9 @@ test("the primary group favors healthy quota, then highest remaining with stable
   }, frontend);
   const healthy = await routeWith(0.4, 1);
   assert.deepEqual([healthy.seat.key, healthy.rule], [neon, "quota-tier"]);
-  const tight = await routeWith(0.5, 0.6);
+  const tight = await routeWith(0.3, 0.4);
   assert.deepEqual([tight.seat.key, tight.rule], [neon, "highest-remaining"]);
-  assert.equal((await routeWith(0.6, 0.6)).seat.key, opus);
+  assert.equal((await routeWith(0.4, 0.4)).seat.key, opus);
   assert.equal((await route({ excludeSeat: [neon, opus] }, frontend)).seat.key, sol);
 });
 
@@ -250,4 +250,40 @@ test("pure backend prefers healthy Sol over surplus Opus", async () => {
   const decision = await route({ quotaSnapshots: { anthropic: surplusQuota(2), "openai-codex": quota(1) } });
   assert.deepEqual([decision.seat.key, decision.rule], [sol, "pure-backend"]);
   assert.doesNotMatch(decision.reason!, /富余冲刺/);
+});
+
+test("high-remaining long windows stay healthy in tiered routing even with a low short window, while 429 cooldowns fall back", async () => {
+  const hour = 3_600_000;
+  const week = 7 * 24 * hour;
+  const weekly = (remaining: number, timeLeft: number, extra: Partial<QuotaSnapshot> = {}): QuotaSnapshot => ({
+    fetchedAt: now, windows: [{ id: "weekly", remaining, durationMs: week, resetsAt: now + timeLeft * week }], ...extra,
+  });
+
+  const backend = await route({ quotaSnapshots: { "openai-codex": weekly(0.86, 0.953), "antigravity-cli": quota(1) } });
+  assert.deepEqual([backend.seat.key, backend.rule, backend.solTightFallback], [sol, "pure-backend", false]);
+  assert.equal(backend.candidates.find(({ seat }) => seat.key === sol)?.quota.tier, "healthy");
+
+  const primary = await route({
+    quotaSnapshots: { anthropic: weekly(0.77, 0.861), "antigravity-cli": weekly(0.86, 0.953) },
+  }, frontend);
+  assert.equal(primary.rule, "quota");
+  assert.deepEqual(
+    primary.candidates.filter(({ seat }) => seat.key === opus || seat.key === neon).map(({ quota: q }) => q.tier),
+    ["healthy", "healthy"],
+  );
+
+  const lowShort: QuotaSnapshot = {
+    fetchedAt: now,
+    windows: [
+      { id: "weekly", remaining: 0.86, durationMs: week, resetsAt: now + 0.953 * week },
+      { id: "5h", remaining: 0.05, durationMs: 5 * hour, resetsAt: now + 4 * hour },
+    ],
+  };
+  const withShortLow = await route({ quotaSnapshots: { "openai-codex": lowShort, "antigravity-cli": quota(1) } });
+  assert.deepEqual([withShortLow.seat.key, withShortLow.rule, withShortLow.solTightFallback], [sol, "pure-backend", false]);
+  assert.equal(withShortLow.candidates.find(({ seat }) => seat.key === sol)?.quota.tier, "healthy");
+
+  const cooling = await route({ quotaSnapshots: { "openai-codex": { ...lowShort, retryAfterAt: now + 60_000 }, "antigravity-cli": quota(1) } });
+  assert.deepEqual([cooling.seat.key, cooling.rule, cooling.solTightFallback], [neon, "backend-fallback", true]);
+  assert.equal(cooling.candidates.find(({ seat }) => seat.key === sol)?.excludedBy, "hard-unavailable");
 });
