@@ -12,7 +12,7 @@
 
 [![OMP Extensions](https://img.shields.io/badge/OMP-oh--my--pi-18181B?style=flat-square&labelColor=27272A)](https://github.com/can1357/oh-my-pi)
 [![TypeSafe Jev](https://img.shields.io/badge/classifier-jev--1.14.0-059669?style=flat-square&labelColor=27272A)](https://typesafe.ai)
-[![Tests](https://img.shields.io/badge/tests-257_passing-0284C7?style=flat-square&labelColor=27272A)](package.json)
+[![Tests](https://img.shields.io/badge/tests-607_passing-0284C7?style=flat-square&labelColor=27272A)](package.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-B45309?style=flat-square&labelColor=27272A)](LICENSE)
 
 [インストール](#インストール) · [仕組み](#仕組み) · [枠バランス](#枠バランスquota-balance) · [コマンド](#コマンド) · [pstack for OMP](https://github.com/junkaleb-hash/pstack-omp)
@@ -139,6 +139,36 @@ OMP はデフォルトで `task.perCallModel` がオフのため、各エージ�
 3. **[`config/jev-subagent-pools.json`](config/jev-subagent-pools.json)** を自分のエージェント・モデル・`allowedOmpProfiles` に合わせて編集。
 4. **OMP を再起動**して `/jev-router status` を実行。API キーは OMP のモデルレジストリから読み込まれ、リポジトリに秘密情報は一切含まれません。
 
+## 単体で使う提案コマンド：`pick` と `mode`
+
+`jev-route` は OMP なしで動作し、Node 22.18 以降が必要です。judge の設定は `~/.config/jev/config.json` から読み込みます（`jev-route init-config` でサンプルを生成）。`pick` は渡した候補から 1 つを、`mode` はタスクの進め方を提案します。どちらも Profile を読まず、Worker も起動しません。
+
+```sh
+ln -s "$PWD/bin/jev-route.mjs" ~/.local/bin/jev-route
+
+jev-route pick --brief "Add CSV export to the settings page" --json --seats '[
+  {"agent":"claude","model":"claude-opus-5-5","effort":"high"},
+  {"agent":"antigravity","model":"gemini-4-neon"}
+]'
+jev-route mode --brief "Sort these notes into one table" --json
+```
+
+`effort` は省略できます。モデルを自分で指定した場合はそのまま使い、`pick` は不要です。
+
+| 出力 | 呼び出し側の対応 |
+| :--- | :--- |
+| `{"index":1}` | その候補を使う。番号は 0 始まりで、渡した順序に対応する。 |
+| `{"index":null,"reason":"quota_exhausted"}` | 停止して報告する。すべての候補が枯渇またはクールダウン中。 |
+| `{"index":null,"reason":"no_judgement","detail":"timeout"}` | 先頭の候補を使う。 |
+| `{"mode":"direct","reason":"..."}` または `{"mode":"poteto","reason":"..."}` | Worker 1 つに直接任せる、または選択済みの Profile で Poteto を使う。 |
+| `{"mode":"unknown","reason":"no_judgement","detail":"..."}` | 自分で決めるか確認する。 |
+| コマンドがない、または終了コードが 0 以外 | 判定なしとして扱う。 |
+
+- **順序：** 判定がなければ先頭の候補を使います。先頭の枯渇が分かっている場合、`pick` は次に使える候補を返します。
+- **再試行：** 起動に失敗した候補を除き、同じリストの残りで `pick` を再実行します。新しい番号は短くなったリストに対応します。
+- **残枠：** `pick` は Orca が管理する全アカウントを読み取ります。初回は 10 秒を超えることがあります。残枠を読めない候補は利用可能とみなします。
+- **プライバシー：** タスクの説明は設定した judge サービスに送信されます。秘密情報や個人情報は事前に除いてください。候補リストは送信されません。
+
 ## コマンド
 
 | コマンド / ツール | 用途 |
@@ -163,9 +193,10 @@ OMP はデフォルトで `task.perCallModel` がオフのため、各エージ�
 
 ```sh
 bun test
+npm run test:node
 ```
 
-ネットワーク通信なしで **12 ファイル・267 テスト**を実行し、設定パース・リクエスト構築・モック judge ルーティング・優先順・枠ペースと下限・レビュー作者回避・フォールバック・静的エスカレーション・起動マッチング・コンテキストトリムを検証します。
+ネットワーク通信なしで **34 ファイル・607 テスト**（`bun test`）と **327 件の単体 Node テスト**（`npm run test:node`）を実行し、設定パース・リクエスト構築・モック judge ルーティング・単体 `pick` / `mode` 提案・優先順・枠ペースと下限・レビュー作者回避・フォールバック・静的エスカレーション・起動マッチング・コンテキストトリムを検証します。
 
 ### オフライン監査スクリプトのプライバシー注意（`audit-history.ts`）
 
