@@ -1,0 +1,582 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { mock, test } from "node:test";
+import { runCli } from "./cli.ts";
+import {
+  adviseMode, aggregateAccountSnapshots, createJevRouter, createStaticQuotaAdapter, pickSeat,
+} from "./index.ts";
+import type { PickSeat, QuotaSnapshot } from "./index.ts";
+import { choice, endpoint, fixtureDir, mockFetch } from "./test-fixtures.ts";
+
+const baseOptions = {
+  env: { HOME: process.cwd(), XDG_CONFIG_HOME: join(process.cwd(), ".jev-fixture-absent") },
+  judges: [endpoint],
+  maxRetries: 0,
+};
+
+const responder = (answers: Record<string, unknown>) => mockFetch(() => Response.json({ answers }));
+
+const now = Date.UTC(2026, 5, 1, 12, 0, 0);
+const DAY = 24 * 60 * 60_000;
+
+function snapshot(remaining: number, extra: Partial<QuotaSnapshot> = {}): QuotaSnapshot {
+  return {
+    fetchedAt: now,
+    windows: [{ id: "weekly", remaining, durationMs: 7 * DAY, resetsAt: now + 6 * DAY }],
+    ...extra,
+  };
+}
+
+function cooldownSnapshot(retryAfterAt: number): QuotaSnapshot {
+  return {
+    fetchedAt: now,
+    windows: [{ id: "cooldown", remaining: 0, resetsAt: retryAfterAt }],
+    retryAfterAt,
+  };
+}
+
+function writeQuotaCache(stateDir: string, byPool: Record<string, QuotaSnapshot>): void {
+  const dir = join(stateDir, "jev");
+  mkdirSync(dir, { recursive: true });
+  const entries = Object.fromEntries(
+    Object.entries(byPool).map(([pool, snap]) => [pool, { snapshot: snap, adapterId: "static" }]),
+  );
+  writeFileSync(join(dir, "quota-accounts.json"), JSON.stringify({ version: 1, byPool: entries }));
+}
+
+const opusSeat: PickSeat = { agent: "claude", model: "claude-opus-5-5", effort: "high" };
+const neonSeat: PickSeat = { agent: "antigravity", model: "gemini-4-neon", effort: "xhigh" };
+const solSeat: PickSeat = { agent: "codex", model: "gpt-6.2-sol" };
+
+test("pickSeat preserves caller order and returns 0-based indices for normal, reversed, and duplicate seats", async () => {
+  const quotaAdapters = [createStaticQuotaAdapter({
+    anthropic: snapshot(0.8),
+    "antigravity-cli": snapshot(0.8),
+    "openai-codex": snapshot(0.8),
+  })];
+  const debugRouter = createJevRouter({ ...baseOptions, quotaAdapters, fetchImpl: responder({ kind: choice("debug") }) });
+  // Opus has debug=4, Neon has debug=5, so Neon wins regardless of order.
+  assert.deepEqual(await pickSeat(debugRouter, [opusSeat, neonSeat], { brief: "Isolate crash", now }), { index: 1 });
+  assert.deepEqual(await pickSeat(debugRouter, [neonSeat, opusSeat], { brief: "Isolate crash", now }), { index: 0 });
+  assert.deepEqual(await pickSeat(debugRouter, [opusSeat, solSeat, neonSeat], { brief: "Isolate crash", now }), { index: 1 });
+
+  // Frontend favors Opus (5) over Neon (4) and Sol (3).
+  const frontendRouter = createJevRouter({ ...baseOptions, quotaAdapters, fetchImpl: responder({ kind: choice("frontend") }) });
+  assert.deepEqual(await pickSeat(frontendRouter, [solSeat, neonSeat, opusSeat], { brief: "Build form UI", now }), { index: 2 });
+
+  // Duplicate agent/model entries with distinct efforts remain uniquely addressable by index.
+  const dupSeats: PickSeat[] = [
+    { agent: "claude", model: "claude-opus-5-5", effort: "high" },
+    { agent: "claude", model: "claude-opus-5-5", effort: "xhigh" },
+  ];
+  assert.deepEqual(await pickSeat(frontendRouter, dupSeats, { brief: "Build form UI", now }), { index: 0 });
+});
+
+test("pickSeat accepts omitted, null, empty, or string effort and rejects invalid non-string effort or bad inputs", async () => {
+  const router = createJevRouter({ ...baseOptions, quotaAdapters: [], fetchImpl: responder({ kind: choice("frontend") }) });
+  const validSeats: PickSeat[] = [
+    { agent: "claude", model: "claude-opus-5-5" },
+    { agent: "antigravity", model: "gemini-4-neon", effort: null },
+    { agent: "codex", model: "gpt-6.2-sol", effort: "   " },
+  ];
+  assert.deepEqual(await pickSeat(router, validSeats, { brief: "Redesign settings layout", now }), { index: 0 });
+
+  for (const badEffort of [123, true, ["high"], { level: "high" }]) {
+    await assert.rejects(
+      pickSeat(router, [{ agent: "claude", model: "claude-opus-5-5", effort: badEffort as unknown as string }], { brief: "Task", now }),
+      /Seat effort must be a string\./,
+    );
+  }
+  await assert.rejects(pickSeat(router, [], { brief: "Task", now }), /At least one seat is required\./);
+  await assert.rejects(
+    pickSeat(router, [{ agent: "", model: "claude-opus-5-5" }], { brief: "Task", now }),
+    /Each seat needs an agent and a model\./,
+  );
+  await assert.rejects(
+    pickSeat(router, [opusSeat], { brief: 42 as unknown as string, now }),
+    /The task brief must be a string\./,
+  );
+});
+
+test("non-subscription agents do not inherit vendor subscription quota unless model has a slash prefix", async () => {
+  const exhausted = {
+    anthropic: snapshot(0),
+    "openai-codex": snapshot(0),
+    "antigravity-cli": snapshot(0),
+    "opencode-go": snapshot(0),
+  };
+  const router = createJevRouter({
+    ...baseOptions,
+    quotaAdapters: [createStaticQuotaAdapter(exhausted)],
+    fetchImpl: responder({ kind: choice("frontend") }),
+  });
+
+  // Cursor running a bare claude-* model uses the `cursor` quota pool (unknown = available), not exhausted `anthropic`.
+  assert.deepEqual(
+    await pickSeat(router, [{ agent: "cursor", model: "claude-opus-5-5" }], { brief: "Edit UI", now }),
+    { index: 0 },
+  );
+  assert.deepEqual(
+    await pickSeat(router, [opusSeat, { agent: "cursor", model: "claude-opus-5-5" }], { brief: "Edit UI", now }),
+    { index: 1 },
+  );
+
+  // Slash-prefixed models keep their provider prefix pool.
+  assert.deepEqual(
+    await pickSeat(router, [{ agent: "pi", model: "anthropic/claude-opus-5-5" }], { brief: "Edit UI", now }),
+    { index: null, reason: "quota_exhausted" },
+  );
+  assert.deepEqual(
+    await pickSeat(router, [{ agent: "pi", model: "opencode-go/deepseek-v4.1-flash" }], { brief: "Edit UI", now }),
+    { index: null, reason: "quota_exhausted" },
+  );
+  assert.deepEqual(
+    await pickSeat(router, [{ agent: "pi", model: "openrouter/claude-opus-5-5" }], { brief: "Edit UI", now }),
+    { index: 0 },
+  );
+
+  // Every subscription agent alias still maps to its vendor pool.
+  for (const agent of ["claude", "codex", "antigravity", "antigravity-cli", "agy"]) {
+    const model = agent === "claude" ? "claude-opus-5-5" : agent === "codex" ? "gpt-6.2-sol" : "gemini-4-neon";
+    assert.deepEqual(
+      await pickSeat(router, [{ agent, model }], { brief: "Edit UI", now }),
+      { index: null, reason: "quota_exhausted" },
+    );
+  }
+});
+
+test("partial quota exhaustion skips exhausted seats, preserves indices, and falls back to first open seat when seat 0 is spent", async () => {
+  let judgeCalls = 0;
+  const countingFetch = mockFetch(() => {
+    judgeCalls++;
+    return Response.json({ answers: { kind: choice("frontend") } });
+  });
+
+  // 2 seats, seat 0 exhausted -> picks seat 1 without calling the judge.
+  const twoSeatRouter = createJevRouter({
+    ...baseOptions,
+    quotaAdapters: [createStaticQuotaAdapter({ anthropic: snapshot(0.02), "antigravity-cli": snapshot(0.9) })],
+    fetchImpl: countingFetch,
+  });
+  assert.deepEqual(await pickSeat(twoSeatRouter, [opusSeat, neonSeat], { brief: "Build UI", now }), { index: 1 });
+  assert.equal(judgeCalls, 0);
+
+  // 3 seats, seat 1 exhausted, seats 0 and 2 open -> skips seat 1 and maps back to original index 2.
+  const middleSpentRouter = createJevRouter({
+    ...baseOptions,
+    quotaAdapters: [createStaticQuotaAdapter({
+      anthropic: snapshot(0.9),
+      "antigravity-cli": snapshot(0),
+      "openai-codex": snapshot(0.9),
+    })],
+    fetchImpl: responder({ kind: choice("backend") }),
+  });
+  // Backend: Opus=4, Sol=5 -> picks Sol at original index 2 (skipping Neon at index 1).
+  assert.deepEqual(await pickSeat(middleSpentRouter, [opusSeat, neonSeat, solSeat], { brief: "Add migration", now }), { index: 2 });
+
+  // 3 seats, seat 0 exhausted, seats 1 and 2 open, judge picks index 2.
+  const firstSpentJudgeRouter = createJevRouter({
+    ...baseOptions,
+    quotaAdapters: [createStaticQuotaAdapter({
+      anthropic: snapshot(0),
+      "antigravity-cli": snapshot(0.9),
+      "openai-codex": snapshot(0.9),
+    })],
+    fetchImpl: responder({ kind: choice("backend") }),
+  });
+  assert.deepEqual(await pickSeat(firstSpentJudgeRouter, [opusSeat, neonSeat, solSeat], { brief: "Add migration", now }), { index: 2 });
+
+  // 3 seats, seat 0 exhausted, seats 1 and 2 open, judge times out / unconfigured / throws -> returns first open seat (index 1).
+  for (const router of [
+    createJevRouter({
+      ...baseOptions,
+      quotaAdapters: [createStaticQuotaAdapter({ anthropic: snapshot(0), "antigravity-cli": snapshot(0.9), "openai-codex": snapshot(0.9) })],
+      fetchImpl: mockFetch(() => new Promise(() => {})),
+    }),
+    createJevRouter({
+      ...baseOptions, judges: [],
+      quotaAdapters: [createStaticQuotaAdapter({ anthropic: snapshot(0), "antigravity-cli": snapshot(0.9), "openai-codex": snapshot(0.9) })],
+    }),
+    createJevRouter({
+      ...baseOptions,
+      quotaAdapters: [createStaticQuotaAdapter({ anthropic: snapshot(0), "antigravity-cli": snapshot(0.9), "openai-codex": snapshot(0.9) })],
+      fetchImpl: responder({ kind: choice("debug") }),
+      ledger: { pick() { throw new Error("Turn ledger is busy."); } },
+    }),
+  ]) {
+    assert.deepEqual(
+      await pickSeat(router, [opusSeat, neonSeat, solSeat], { brief: "Debug failure", timeoutMs: 25, now }),
+      { index: 1 },
+    );
+  }
+
+  // Active cooldown treats seat 0 as exhausted; once cooldown expires, seat 0 is open again.
+  let clock = now;
+  const cooldownRouter = createJevRouter({
+    ...baseOptions,
+    quotaStoreOptions: { now: () => clock },
+    quotaAdapters: [createStaticQuotaAdapter({ anthropic: cooldownSnapshot(now + 60_000), "antigravity-cli": snapshot(0.9) })],
+    fetchImpl: responder({ kind: choice("frontend") }),
+  });
+  assert.deepEqual(await pickSeat(cooldownRouter, [opusSeat, neonSeat], { brief: "UI polish", now: clock }), { index: 1 });
+  clock = now + 61_000;
+  assert.deepEqual(await pickSeat(cooldownRouter, [opusSeat, neonSeat], { brief: "UI polish", now: clock }), { index: 0 });
+});
+
+test("full quota exhaustion returns quota_exhausted without calling the judge and handles multi-account snapshots", async () => {
+  let judgeCalls = 0;
+  const router = createJevRouter({
+    ...baseOptions,
+    quotaAdapters: [createStaticQuotaAdapter({
+      anthropic: snapshot(0.05),
+      "antigravity-cli": cooldownSnapshot(now + 120_000),
+    })],
+    fetchImpl: mockFetch(() => {
+      judgeCalls++;
+      return Response.json({ answers: { kind: choice("debug") } });
+    }),
+  });
+  assert.deepEqual(await pickSeat(router, [opusSeat, neonSeat], { brief: "Fix bug", now }), {
+    index: null, reason: "quota_exhausted",
+  });
+  assert.equal(judgeCalls, 0);
+
+  // Multi-account snapshot: if one account is exhausted and another is healthy, the pool stays open.
+  const partialMulti = aggregateAccountSnapshots("anthropic", [snapshot(0), snapshot(0.85)], undefined, now)!;
+  const allSpentMulti = aggregateAccountSnapshots("anthropic", [snapshot(0), snapshot(0.04)], undefined, now)!;
+  const openMultiRouter = createJevRouter({
+    ...baseOptions, quotaAdapters: [createStaticQuotaAdapter({ anthropic: partialMulti })],
+    fetchImpl: responder({ kind: choice("frontend") }),
+  });
+  assert.deepEqual(await pickSeat(openMultiRouter, [opusSeat], { brief: "UI", now }), { index: 0 });
+
+  const spentMultiRouter = createJevRouter({
+    ...baseOptions, quotaAdapters: [createStaticQuotaAdapter({ anthropic: allSpentMulti })],
+    fetchImpl: responder({ kind: choice("frontend") }),
+  });
+  assert.deepEqual(await pickSeat(spentMultiRouter, [opusSeat], { brief: "UI", now }), {
+    index: null, reason: "quota_exhausted",
+  });
+});
+
+test("judge degradation returns no_judgement with detail when seat 0 is open, distinct from quota_exhausted", async () => {
+  const openQuota = [createStaticQuotaAdapter({ anthropic: snapshot(0.9), "antigravity-cli": snapshot(0.9) })];
+  const flat = choice("debug", { debug: 0.22, backend: 0.19, frontend: 0.17, review: 0.16, research: 0.14, writing: 0.12 });
+
+  const cases = [
+    ["no_judge_configured", createJevRouter({ ...baseOptions, judges: [], quotaAdapters: openQuota })],
+    ["missing_api_key", createJevRouter({ ...baseOptions, judges: [{ ...endpoint, apiKey: "" }], quotaAdapters: openQuota })],
+    ["timeout", createJevRouter({ ...baseOptions, quotaAdapters: openQuota, fetchImpl: mockFetch(() => new Promise(() => {})) })],
+    ["http_error", createJevRouter({ ...baseOptions, quotaAdapters: openQuota, fetchImpl: mockFetch(() => new Response("err", { status: 503 })) })],
+    ["network_error", createJevRouter({ ...baseOptions, quotaAdapters: openQuota, fetchImpl: mockFetch(() => { throw new Error("offline"); }) })],
+    ["low_signal", createJevRouter({ ...baseOptions, quotaAdapters: openQuota, fetchImpl: responder({ kind: flat }) })],
+    ["malformed_answer", createJevRouter({ ...baseOptions, quotaAdapters: openQuota, fetchImpl: responder({}) })],
+    ["router_error", createJevRouter({
+      ...baseOptions, quotaAdapters: openQuota, fetchImpl: responder({ kind: choice("backend") }),
+      ledger: { pick() { throw new Error("Turn ledger is busy."); } },
+    })],
+  ] as const;
+
+  for (const [detail, router] of cases) {
+    const result = await pickSeat(router, [opusSeat, neonSeat], { brief: "Implement feature", timeoutMs: 25, now });
+    assert.deepEqual(result, { index: null, reason: "no_judgement", detail });
+  }
+});
+
+test("pickSeat never borrows models outside --seats and never sends candidate seats to the judge", async () => {
+  const payloads: string[] = [];
+  const router = createJevRouter({
+    ...baseOptions,
+    seatFallbacks: {
+      "0": { agent: "codex", model: "gpt-6.2-sol" },
+      "claude:claude-opus-5-5": { agent: "codex", model: "gpt-6.2-sol" },
+    },
+    quotaAdapters: [createStaticQuotaAdapter({
+      anthropic: snapshot(0.08),
+      "antigravity-cli": snapshot(0.9),
+      "openai-codex": snapshot(0.95),
+    })],
+    fetchImpl: mockFetch((_url, init) => {
+      payloads.push(String(init?.body ?? ""));
+      return Response.json({ answers: { kind: choice("backend") } });
+    }),
+  });
+
+  // Even with seatFallbacks configured on the router, pickSeat stays inside the passed seats.
+  const picked = await pickSeat(router, [opusSeat, neonSeat], { brief: "Add CSV export", now });
+  assert.ok(picked.index === 0 || picked.index === 1);
+
+  // Even when all passed seats are exhausted and a fallback seat is healthy, pickSeat reports quota_exhausted.
+  const allSpentRouter = createJevRouter({
+    ...baseOptions,
+    seatFallbacks: { "0": { agent: "codex", model: "gpt-6.2-sol" } },
+    quotaAdapters: [createStaticQuotaAdapter({ anthropic: snapshot(0), "openai-codex": snapshot(0.95) })],
+    fetchImpl: responder({ kind: choice("backend") }),
+  });
+  assert.deepEqual(await pickSeat(allSpentRouter, [opusSeat], { brief: "Add CSV export", now }), {
+    index: null, reason: "quota_exhausted",
+  });
+
+  // Verify the judge payload receives the brief and criteria only, never candidate seat names or models.
+  const openRouter = createJevRouter({
+    ...baseOptions,
+    quotaAdapters: [createStaticQuotaAdapter({ anthropic: snapshot(0.9), "antigravity-cli": snapshot(0.9) })],
+    fetchImpl: mockFetch((_url, init) => {
+      payloads.push(String(init?.body ?? ""));
+      return Response.json({ answers: { kind: choice("frontend") } });
+    }),
+  });
+  payloads.length = 0;
+  assert.deepEqual(await pickSeat(openRouter, [opusSeat, neonSeat], { brief: "Adjust button spacing", now }), { index: 0 });
+  assert.equal(payloads.length, 1);
+  assert.doesNotMatch(payloads[0], /claude-opus-5-5|gemini-4-neon|antigravity/);
+  assert.match(payloads[0], /Adjust button spacing/);
+});
+
+test("adviseMode classifies direct, poteto, and degraded unknown outcomes without touching quota or ledger", async () => {
+  let quotaCalled = false;
+  let ledgerCalled = false;
+  const sideEffectGuards = {
+    quotaAdapters: [{
+      id: "guard", providers: ["anthropic", "antigravity-cli", "openai-codex"], standard: "custom" as const,
+      fetch() { quotaCalled = true; return {}; },
+    }],
+    ledger: { pick() { ledgerCalled = true; return ""; } },
+  };
+
+  const directRouter = createJevRouter({ ...baseOptions, ...sideEffectGuards, fetchImpl: responder({ mode: choice("direct") }) });
+  const direct = await adviseMode(directRouter, { brief: "Sort these notes into one table" });
+  assert.equal(direct.mode, "direct");
+  assert.ok(direct.reason.length > 0);
+
+  const potetoRouter = createJevRouter({ ...baseOptions, ...sideEffectGuards, fetchImpl: responder({ mode: choice("poteto") }) });
+  const poteto = await adviseMode(potetoRouter, { brief: "Refactor auth middleware and add integration tests" });
+  assert.equal(poteto.mode, "poteto");
+  assert.ok(poteto.reason.length > 0);
+
+  assert.equal(quotaCalled, false);
+  assert.equal(ledgerCalled, false);
+
+  const split = choice("direct", { direct: 0.52, poteto: 0.48 }, 0.04);
+  for (const [detail, router] of [
+    ["low_signal", createJevRouter({ ...baseOptions, fetchImpl: responder({ mode: split }) })],
+    ["no_judge_configured", createJevRouter({ ...baseOptions, judges: [] })],
+    ["missing_api_key", createJevRouter({ ...baseOptions, judges: [{ ...endpoint, apiKey: "" }] })],
+    ["timeout", createJevRouter({ ...baseOptions, fetchImpl: mockFetch(() => new Promise(() => {})) })],
+    ["http_error", createJevRouter({ ...baseOptions, fetchImpl: mockFetch(() => new Response("down", { status: 502 })) })],
+    ["network_error", createJevRouter({ ...baseOptions, fetchImpl: mockFetch(() => { throw new Error("reset"); }) })],
+    ["malformed_answer", createJevRouter({ ...baseOptions, fetchImpl: responder({}) })],
+  ] as const) {
+    assert.deepEqual(
+      await adviseMode(router, { brief: "Handle task", timeoutMs: 25 }),
+      { mode: "unknown", reason: "no_judgement", detail },
+    );
+  }
+
+  await assert.rejects(
+    adviseMode(directRouter, { brief: null as unknown as string }),
+    /The task brief must be a string\./,
+  );
+});
+
+test("CLI pick and mode support JSON, text, --brief-file, --seats file, --timeout-ms, and clean validation errors", async (t) => {
+  const dir = fixtureDir(t);
+  const stateDir = join(dir, "state");
+  const configPath = join(dir, "config.json");
+  const briefPath = join(dir, "brief.txt");
+  const seatsPath = join(dir, "seats.json");
+  const badSeatsPath = join(dir, "bad-seats.json");
+  const env = { HOME: dir, XDG_CONFIG_HOME: join(dir, "config"), XDG_STATE_HOME: stateDir };
+
+  writeFileSync(configPath, JSON.stringify({ judges: [endpoint] }));
+  writeFileSync(briefPath, "Build responsive settings page");
+  writeFileSync(seatsPath, JSON.stringify([opusSeat, neonSeat]));
+  writeFileSync(badSeatsPath, JSON.stringify({ agent: "claude", model: "claude-opus-5-5" }));
+  writeQuotaCache(stateDir, {
+    anthropic: { fetchedAt: Date.now(), windows: [{ id: "weekly", remaining: 0.9, durationMs: 7 * DAY, resetsAt: Date.now() + 3 * DAY }] },
+    "antigravity-cli": { fetchedAt: Date.now(), windows: [{ id: "weekly", remaining: 0.9, durationMs: 7 * DAY, resetsAt: Date.now() + 3 * DAY }] },
+  });
+
+  const run = async (args: string[]) => {
+    const out: string[] = [];
+    const errors: string[] = [];
+    const code = await runCli(args, {
+      env,
+      stdout: (text) => out.push(text),
+      stderr: (text) => errors.push(text),
+    });
+    return { code, out, errors };
+  };
+
+  // --help lists pick and mode.
+  const help = await run(["--help"]);
+  assert.equal(help.code, 0);
+  assert.match(help.out[0], /jev-route pick /);
+  assert.match(help.out[0], /jev-route mode /);
+
+  // Mock fetch for live CLI calls.
+  let modeReply: unknown = choice("poteto");
+  let kindReply: unknown = choice("debug");
+  let hangJudge = false;
+  const fetchMock = mock.method(globalThis, "fetch", async (_url: unknown, init?: RequestInit) => {
+    if (hangJudge) {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new Error("aborted")), { once: true });
+      });
+    }
+    const body = JSON.parse(String(init?.body ?? "{}"));
+    if (body.questions?.mode) return Response.json({ answers: { mode: modeReply } });
+    return Response.json({ answers: { kind: kindReply } });
+  });
+  t.after(() => fetchMock.mock.restore());
+
+  // pick --json and text output with --brief-file and --seats <file>
+  const pickJson = await run(["pick", "--brief-file", briefPath, "--seats", seatsPath, "--config", configPath, "--timeout-ms", "2000", "--json"]);
+  assert.equal(pickJson.code, 0, pickJson.errors.join("\n"));
+  assert.deepEqual(JSON.parse(pickJson.out[0]), { index: 1 });
+  assert.equal(existsSync(join(stateDir, "jev", "quota.json")), false);
+
+  const pickText = await run(["pick", "--brief", "Debug issue", "--seats", JSON.stringify([opusSeat, neonSeat]), "--config", configPath]);
+  assert.equal(pickText.code, 0);
+  assert.equal(pickText.out[0], "Seat 1");
+
+  // mode --json and text output
+  const modeJson = await run(["mode", "--brief", "Refactor routing layer", "--config", configPath, "--timeout-ms", "2000", "--json"]);
+  assert.equal(modeJson.code, 0, modeJson.errors.join("\n"));
+  assert.equal(JSON.parse(modeJson.out[0]).mode, "poteto");
+
+  modeReply = choice("direct");
+  const modeText = await run(["mode", "--brief-file", briefPath, "--config", configPath]);
+  assert.equal(modeText.code, 0);
+  assert.match(modeText.out[0], /^direct: /);
+
+  // --timeout-ms is forwarded to the judge for both pick and mode.
+  hangJudge = true;
+  const pickTimeout = await run(["pick", "--brief", "Task", "--seats", seatsPath, "--config", configPath, "--timeout-ms", "500", "--json"]);
+  assert.equal(pickTimeout.code, 0);
+  assert.deepEqual(JSON.parse(pickTimeout.out[0]), { index: null, reason: "no_judgement", detail: "timeout" });
+
+  const modeTimeout = await run(["mode", "--brief", "Task", "--config", configPath, "--timeout-ms", "500", "--json"]);
+  assert.equal(modeTimeout.code, 0);
+  assert.deepEqual(JSON.parse(modeTimeout.out[0]), { mode: "unknown", reason: "no_judgement", detail: "timeout" });
+  hangJudge = false;
+
+  // mode and pick without API key or with explicit empty judges -> distinct no_judgement details
+  const emptyConfigPath = join(dir, "empty-config.json");
+  writeFileSync(emptyConfigPath, JSON.stringify({ judges: [] }));
+
+  const modeMissingKey = await run(["mode", "--brief", "Quick question", "--json"]);
+  assert.equal(modeMissingKey.code, 0);
+  assert.deepEqual(JSON.parse(modeMissingKey.out[0]), { mode: "unknown", reason: "no_judgement", detail: "missing_api_key" });
+
+  const modeNoJudge = await run(["mode", "--brief", "Quick question", "--config", emptyConfigPath, "--json"]);
+  assert.equal(modeNoJudge.code, 0);
+  assert.deepEqual(JSON.parse(modeNoJudge.out[0]), { mode: "unknown", reason: "no_judgement", detail: "no_judge_configured" });
+
+  const pickMissingKey = await run(["pick", "--brief", "Task", "--seats", JSON.stringify([opusSeat, neonSeat]), "--json"]);
+  assert.equal(pickMissingKey.code, 0);
+  assert.deepEqual(JSON.parse(pickMissingKey.out[0]), { index: null, reason: "no_judgement", detail: "missing_api_key" });
+
+  const pickNoJudge = await run(["pick", "--brief", "Task", "--seats", JSON.stringify([opusSeat, neonSeat]), "--config", emptyConfigPath, "--json"]);
+  assert.equal(pickNoJudge.code, 0);
+  assert.deepEqual(JSON.parse(pickNoJudge.out[0]), { index: null, reason: "no_judgement", detail: "no_judge_configured" });
+
+  const pickNoJudgeText = await run(["pick", "--brief", "Task", "--seats", JSON.stringify([opusSeat, neonSeat]), "--config", emptyConfigPath]);
+  assert.equal(pickNoJudgeText.code, 0);
+  assert.equal(pickNoJudgeText.out[0], "No pick: no_judgement");
+
+  // pick with all seats exhausted -> quota_exhausted JSON & text
+  writeQuotaCache(stateDir, {
+    anthropic: { fetchedAt: Date.now(), windows: [{ id: "weekly", remaining: 0, durationMs: 7 * DAY, resetsAt: Date.now() + 3 * DAY }] },
+    "antigravity-cli": { fetchedAt: Date.now(), windows: [{ id: "weekly", remaining: 0, durationMs: 7 * DAY, resetsAt: Date.now() + 3 * DAY }] },
+  });
+  const pickSpent = await run(["pick", "--brief", "Task", "--seats", JSON.stringify([opusSeat, neonSeat]), "--config", configPath, "--json"]);
+  assert.equal(pickSpent.code, 0);
+  assert.deepEqual(JSON.parse(pickSpent.out[0]), { index: null, reason: "quota_exhausted" });
+
+  const pickSpentText = await run(["pick", "--brief", "Task", "--seats", JSON.stringify([opusSeat, neonSeat]), "--config", configPath]);
+  assert.equal(pickSpentText.code, 0);
+  assert.equal(pickSpentText.out[0], "No pick: quota_exhausted");
+
+  // Validation and malformed input errors
+  for (const [args, pattern] of [
+    [["pick", "--brief", "Task"], /--seats is required\./],
+    [["pick", "--brief", "Task", "--seats", "{bad"], /--seats must contain a JSON array/],
+    [["pick", "--brief", "Task", "--seats", badSeatsPath], /--seats must contain a JSON array\./],
+    [["pick", "--brief", "Task", "--seats", "[]"], /At least one seat is required\./],
+    [["pick", "--brief", "Task", "--seats", JSON.stringify([{ agent: "claude" }])], /Each seat needs an agent and a model\./],
+    [["pick", "--brief", "Task", "--seats", JSON.stringify([{ agent: "claude", model: "claude-opus-5-5", effort: 9 }])], /Seat effort must be a string\./],
+    [["pick", "--brief", "Task", "--seats", seatsPath, "--timeout-ms", "0"], /--timeout-ms must be a positive number\./],
+    [["mode", "--brief", "Task", "--timeout-ms", "-5"], /--timeout-ms must be a positive number\./],
+    [["mode", "--brief", "Task", "--timeout-ms", "abc"], /--timeout-ms must be a positive number\./],
+    [["mode", "--brief", "Task", "--seats", "[]"], /Unknown option\./],
+    [["mode"], /--brief or --brief-file is required\./],
+    [["mode", "--brief", "a", "--brief-file", briefPath], /Pass either --brief or --brief-file\./],
+  ] as const) {
+    const res = await run([...args]);
+    assert.equal(res.code, 1);
+    assert.deepEqual(res.out, []);
+    assert.match(res.errors[0] ?? "", pattern);
+    assert.doesNotMatch(res.errors.join("\n"), /fixture-judge-secret/);
+  }
+});
+
+test("package ./advice export and a clean installed release directory without test files run via symlink", (t) => {
+  const dir = fixtureDir(t);
+  const home = join(dir, "home");
+  const release = join(dir, "release");
+  const binDir = join(dir, "bin");
+  mkdirSync(home, { recursive: true });
+  mkdirSync(join(release, "bin"), { recursive: true });
+  mkdirSync(join(release, "lib", "jev-router", "quota"), { recursive: true });
+  mkdirSync(binDir, { recursive: true });
+
+  const isRuntimeTs = (name: string) =>
+    name.endsWith(".ts") && !name.endsWith(".test.ts") && name !== "test-fixtures.ts";
+
+  copyFileSync("package.json", join(release, "package.json"));
+  copyFileSync("bin/jev-route.mjs", join(release, "bin", "jev-route.mjs"));
+  for (const name of readdirSync("lib/jev-router").filter(isRuntimeTs)) {
+    copyFileSync(join("lib/jev-router", name), join(release, "lib", "jev-router", name));
+  }
+  for (const name of readdirSync("lib/jev-router/quota").filter(isRuntimeTs)) {
+    copyFileSync(join("lib/jev-router/quota", name), join(release, "lib", "jev-router", "quota", name));
+  }
+  assert.equal(existsSync(join(release, "lib", "jev-router", "test-fixtures.ts")), false);
+
+  const link = join(binDir, "jev-route");
+  symlinkSync(join(release, "bin", "jev-route.mjs"), link);
+
+  const env = { HOME: home, PATH: process.env.PATH };
+
+  // Verify the ./advice package export from the repository checkout.
+  const exported = spawnSync(
+    process.execPath,
+    ["-e", 'import("jev-omp/advice").then(m => console.log(typeof m.pickSeat, typeof m.adviseMode))'],
+    { env, encoding: "utf8" },
+  );
+  assert.equal(exported.status, 0, exported.stderr);
+  assert.equal(exported.stdout.trim(), "function function");
+
+  // Verify running the staged release through a symlink with Node (via shebang).
+  const help = spawnSync(link, ["--help"], { env, encoding: "utf8" });
+  assert.equal(help.status, 0, help.stderr);
+  assert.match(help.stdout, /jev-route pick /);
+  assert.match(help.stdout, /jev-route mode /);
+
+  const mode = spawnSync(link, ["mode", "--brief", "Sort these notes", "--json"], { env, encoding: "utf8" });
+  assert.equal(mode.status, 0, mode.stderr);
+  assert.deepEqual(JSON.parse(mode.stdout), { mode: "unknown", reason: "no_judgement", detail: "missing_api_key" });
+
+  // Non-subscription agent runs without spawning external provider CLIs.
+  const pick = spawnSync(
+    link,
+    ["pick", "--brief", "Fix layout", "--seats", JSON.stringify([{ agent: "custom", model: "model-a" }]), "--json"],
+    { env, encoding: "utf8" },
+  );
+  assert.equal(pick.status, 0, pick.stderr);
+  assert.deepEqual(JSON.parse(pick.stdout), { index: 0 });
+  assert.equal(existsSync(join(home, ".omp")), false);
+});

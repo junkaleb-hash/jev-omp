@@ -1,7 +1,7 @@
 import { DEFAULT_CATALOG, mergeCatalog, normalizeSeat, validateSeat } from "./catalog.ts";
-import { DEFAULT_CLASSIFICATION_POLICY, buildClassificationQuestions, evaluateChoiceAnswer, pickEffortFromOutcome } from "./classifier.ts";
+import { DEFAULT_CLASSIFICATION_POLICY, buildClassificationQuestions, choiceOutcome, pickEffortFromOutcome } from "./classifier.ts";
 import { ChainJudgeClient } from "./client.ts";
-import type { ClientOptions, JudgeCall, JudgeClient } from "./client.ts";
+import type { ChoiceQuestion, ClientOptions, JudgeCall, JudgeClient } from "./client.ts";
 import { publicJudgeUrl, redactSecrets, resolveJudgeConfig } from "./config.ts";
 import type { JudgeConfigOptions, ResolvedJudgeConfig } from "./config.ts";
 import { fixedTierAudit } from "./copy-zh.ts";
@@ -244,17 +244,8 @@ export class JevRouter {
 
   private async assess(request: RouteRequest, questions: ReturnType<typeof buildClassificationQuestions>): Promise<TierAssessment> {
     const call = await this.classify(request, questions);
-    const outcome = (name: string) => {
-      const answer = Object.hasOwn(call.answers, name) ? call.answers[name] : undefined;
-      const failure = call.questionErrors?.[name];
-      return evaluateChoiceAnswer(answer, Object.keys(questions[name]?.criteria ?? {}), this.classificationPolicy, {
-        asked: Object.hasOwn(questions, name), required: Object.hasOwn(questions, name), questionName: name,
-        callError: failure?.message ?? (answer ? undefined : call.error),
-        callErrorCode: failure?.code ?? (answer ? undefined : call.errorCode),
-      });
-    };
-    const kind = outcome("kind");
-    const difficulty = outcome("difficulty");
+    const kind = choiceOutcome(call, questions, "kind", this.classificationPolicy);
+    const difficulty = choiceOutcome(call, questions, "difficulty", this.classificationPolicy);
     const primary = kind.degradedReason ?? difficulty.degradedReason;
     const anySucceeded = (kind.asked && !kind.degradedReason) || (difficulty.asked && !difficulty.degradedReason);
     const state: DecisionState = primary ? {
@@ -270,7 +261,10 @@ export class JevRouter {
     };
   }
 
-  private async classify(request: RouteRequest, questions: ReturnType<typeof buildClassificationQuestions>): Promise<JudgeCall> {
+  /** Asks the configured judges. A missing or failing judge comes back as an error code and never throws. */
+  async classify(
+    request: Pick<RouteRequest, "brief" | "timeoutMs" | "signal">, questions: Record<string, ChoiceQuestion>,
+  ): Promise<JudgeCall> {
     if (!this.customJudge && !this.#config.activeJudges.length) {
       const missingKey = this.#config.unconfiguredJudges.some((judge) => judge.reason === "Missing API key.");
       return {

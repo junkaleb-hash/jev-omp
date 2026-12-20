@@ -1,5 +1,5 @@
 import { normalizeChoiceAnswer } from "./client.ts";
-import type { ChoiceQuestion } from "./client.ts";
+import type { ChoiceQuestion, JudgeCall } from "./client.ts";
 import type { Catalog, ClassificationPolicy, DegradedCode, QuestionOutcome } from "./types.ts";
 
 export const DEFAULT_CLASSIFICATION_POLICY: ClassificationPolicy = {
@@ -70,6 +70,19 @@ export function evaluateChoiceAnswer(
     normalizedEntropy: entropy, probabilities: totalMass > 1.01 ? normalized : probabilities,
     degradedReason: clear || mixed ? null : { code: "low_signal", question: questionName, message: "Judge probabilities did not meet the usability thresholds." },
   };
+}
+
+/** Reads one question of a judge call. A question that was not asked counts as skipped. */
+export function choiceOutcome(
+  call: JudgeCall, questions: Record<string, ChoiceQuestion>, name: string, policy: ClassificationPolicy,
+): QuestionOutcome {
+  const answer = Object.hasOwn(call.answers, name) ? call.answers[name] : undefined;
+  const failure = call.questionErrors && Object.hasOwn(call.questionErrors, name) ? call.questionErrors[name] : undefined;
+  return evaluateChoiceAnswer(answer, Object.keys(questions[name]?.criteria ?? {}), policy, {
+    asked: Object.hasOwn(questions, name), required: Object.hasOwn(questions, name), questionName: name,
+    callError: failure?.message ?? (answer ? undefined : call.error),
+    callErrorCode: failure?.code ?? (answer ? undefined : call.errorCode),
+  });
 }
 
 export function pickEffortFromOutcome(efforts: readonly string[], difficulty: QuestionOutcome | undefined, catalog: Catalog): string | null {

@@ -13,6 +13,7 @@
   "exports": {
     ".": "./lib/jev-router/index.ts",
     "./router": "./lib/jev-router/router.ts",
+    "./advice": "./lib/jev-router/advice.ts",
     "./quota": "./lib/jev-router/quota/index.ts",
     "./client": "./lib/jev-router/client.ts",
     "./cli": "./lib/jev-router/cli.ts",
