@@ -1,6 +1,8 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { adviseMode, pickSeat } from "./advice.ts";
+import type { PickSeat } from "./advice.ts";
 import { runJudgeReceiptCommand } from "./cli-judge-receipt.ts";
 import { defaultConfigPath, writeSampleConfig } from "./config.ts";
 import type { Env } from "./config.ts";
@@ -10,6 +12,8 @@ import type { JevMode, SeatSpec } from "./types.ts";
 
 const usage = [
   "jev-route route --brief <text> [--brief-file <path>] --seats <json|file> [--role <name>] [--effort <level>] [--exclude-seat <key,...>] [--exclude-vendor <vendor,...>] [--timeout-ms <ms>] [--jev <on|off|shadow>] [--config <path>] [--no-live-quota] [--no-log] [--json]",
+  "jev-route pick --brief <text> [--brief-file <path>] --seats <json|file> [--timeout-ms <ms>] [--config <path>] [--json]",
+  "jev-route mode --brief <text> [--brief-file <path>] [--timeout-ms <ms>] [--config <path>] [--json]",
   "jev-route judge-receipt [--input <path|->] [--config <path>] [--timeout-ms <ms>]",
   "jev-route quota [--providers <comma-separated>] [--refresh] [--json]",
   "jev-route health [--config <path>] [--json]",
@@ -18,6 +22,8 @@ const usage = [
 
 const flagSets: Record<string, { value: string[]; boolean: string[] }> = {
   route: { value: ["brief", "brief-file", "seats", "role", "effort", "exclude-seat", "exclude-vendor", "timeout-ms", "jev", "config"], boolean: ["no-live-quota", "no-log", "json"] },
+  pick: { value: ["brief", "brief-file", "seats", "timeout-ms", "config"], boolean: ["json"] },
+  mode: { value: ["brief", "brief-file", "timeout-ms", "config"], boolean: ["json"] },
   "judge-receipt": { value: ["input", "config", "timeout-ms"], boolean: [] },
   quota: { value: ["providers"], boolean: ["refresh", "json"] },
   health: { value: ["config"], boolean: ["json"] },
@@ -67,6 +73,15 @@ function readBrief(input: string | undefined, file: string | undefined): string 
   throw new Error("--brief or --brief-file is required.");
 }
 
+const inputErrors = new Set([
+  "At least one seat is required.", "Each seat needs an agent and a model.", "Seat keys must be unique.",
+  "Optional seat labels and identifiers must be non-empty strings.", "Unsupported seat mode.",
+  "Unsupported seat billing model.", "Seat efforts must be an array of non-empty strings.",
+  "Seat effort must be a string.",
+  "Requested effort is not allowed by any seat.", "Requested effort is not allowed by any eligible seat.",
+  "Turn ledger is busy.",
+]);
+
 export interface CliIO {
   env?: Env;
   stdin?: () => Promise<string>;
@@ -102,6 +117,36 @@ export async function runCli(args: readonly string[], io: CliIO = {}): Promise<n
     }
   }
   const stateDir = join(env.XDG_STATE_HOME || join(env.HOME || homedir(), ".local", "state"), "jev");
+  if (command === "pick" || command === "mode") {
+    const timeoutMs = values["timeout-ms"] === undefined ? undefined : Number(values["timeout-ms"]);
+    let brief: string;
+    let seats: PickSeat[] = [];
+    try {
+      if (timeoutMs !== undefined && (!Number.isFinite(timeoutMs) || timeoutMs <= 0)) throw new Error("--timeout-ms must be a positive number.");
+      brief = readBrief(values.brief, values["brief-file"]);
+      if (command === "pick") seats = readSeats(values.seats) as PickSeat[];
+    } catch (error) {
+      err((error as Error).message);
+      return 1;
+    }
+    try {
+      // The all-accounts readings get their own cache file, so `route` keeps its single-account ones.
+      const router = createJevRouter({
+        env, configPath: values.config, quotaStoreOptions: { cachePath: join(stateDir, "quota-accounts.json") },
+        defaultQuotaOptions: { orcaAccounts: true }, ledger: new FileLedger(join(stateDir, "turns.json")),
+      });
+      const request = { brief, timeoutMs };
+      const advice = command === "pick" ? await pickSeat(router, seats, request) : await adviseMode(router, request);
+      if (flags.has("json")) out(JSON.stringify(advice));
+      else if ("mode" in advice) out(`${advice.mode}: ${advice.reason}`);
+      else out(advice.index === null ? `No pick: ${advice.reason}` : `Seat ${advice.index}`);
+      return 0;
+    } catch (error) {
+      const message = (error as Error).message;
+      err(inputErrors.has(message) ? message : "Jev command failed.");
+      return 1;
+    }
+  }
   let input: { brief: string; seats: SeatSpec[]; jevMode: JevMode } | undefined;
   if (command === "route") {
     try {
@@ -153,13 +198,6 @@ export async function runCli(args: readonly string[], io: CliIO = {}): Promise<n
     return 0;
   } catch (error) {
     const message = (error as Error).message;
-    const inputErrors = new Set([
-      "At least one seat is required.", "Each seat needs an agent and a model.", "Seat keys must be unique.",
-      "Optional seat labels and identifiers must be non-empty strings.", "Unsupported seat mode.",
-      "Unsupported seat billing model.", "Seat efforts must be an array of non-empty strings.",
-      "Requested effort is not allowed by any seat.", "Requested effort is not allowed by any eligible seat.",
-      "Turn ledger is busy.",
-    ]);
     err(inputErrors.has(message) ? message : "Jev command failed.");
     return 1;
   }

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DEFAULT_CATALOG, DEFAULT_CLASSIFICATION_POLICY, buildClassificationQuestions, evaluateChoiceAnswer, pickEffortFromOutcome } from "./index.ts";
+import { DEFAULT_CATALOG, DEFAULT_CLASSIFICATION_POLICY, buildClassificationQuestions, choiceOutcome, evaluateChoiceAnswer, pickEffortFromOutcome } from "./index.ts";
+import type { ChoiceQuestion, JudgeCall } from "./index.ts";
 import { choice } from "./test-fixtures.ts";
 
 const evaluate = (answer: unknown, questionName: "kind" | "difficulty" = "kind") => evaluateChoiceAnswer(
@@ -64,4 +65,49 @@ test("flat high-confidence, unnormalized flat, and zero-confidence answers degra
   const bimodalOutcome = evaluate(sharpBimodal, "difficulty");
   assert.equal(bimodalOutcome.status, "mixed");
   assert.equal(bimodalOutcome.acceptedChoice, "substantial");
+});
+
+test("choiceOutcome handles skipped questions, per-question errors, call errors, and present answers", () => {
+  const questions: Record<string, ChoiceQuestion> = {
+    mode: { type: "choice", instructions: "Pick mode.", criteria: { direct: "Direct", poteto: "Multi-step" } },
+  };
+  const baseCall: JudgeCall = { answers: {}, attempts: [], ms: 10 };
+
+  const skipped = choiceOutcome(baseCall, questions, "kind", DEFAULT_CLASSIFICATION_POLICY);
+  assert.equal(skipped.asked, false);
+  assert.equal(skipped.status, "skipped");
+  assert.equal(skipped.acceptedChoice, null);
+  assert.equal(skipped.degradedReason, null);
+
+  const clear = choiceOutcome({ ...baseCall, answers: { mode: choice("direct") } }, questions, "mode", DEFAULT_CLASSIFICATION_POLICY);
+  assert.equal(clear.asked, true);
+  assert.equal(clear.status, "clear");
+  assert.equal(clear.acceptedChoice, "direct");
+  assert.equal(clear.degradedReason, null);
+
+  const questionErr = choiceOutcome({
+    ...baseCall,
+    answers: { mode: choice("direct") },
+    questionErrors: { mode: { code: "timeout", message: "Question timed out." } },
+  }, questions, "mode", DEFAULT_CLASSIFICATION_POLICY);
+  assert.equal(questionErr.status, "error");
+  assert.equal(questionErr.acceptedChoice, null);
+  assert.equal(questionErr.degradedReason?.code, "timeout");
+
+  const callErrMissing = choiceOutcome({
+    ...baseCall, errorCode: "http_error", error: "Judge returned 503.",
+  }, questions, "mode", DEFAULT_CLASSIFICATION_POLICY);
+  assert.equal(callErrMissing.status, "error");
+  assert.equal(callErrMissing.degradedReason?.code, "http_error");
+
+  const callErrWithAnswer = choiceOutcome({
+    ...baseCall, answers: { mode: choice("poteto") }, errorCode: "partial_answer", error: "Another question failed.",
+  }, questions, "mode", DEFAULT_CLASSIFICATION_POLICY);
+  assert.equal(callErrWithAnswer.status, "clear");
+  assert.equal(callErrWithAnswer.acceptedChoice, "poteto");
+  assert.equal(callErrWithAnswer.degradedReason, null);
+
+  const missingAnswer = choiceOutcome(baseCall, questions, "mode", DEFAULT_CLASSIFICATION_POLICY);
+  assert.equal(missingAnswer.status, "error");
+  assert.equal(missingAnswer.degradedReason?.code, "malformed_answer");
 });

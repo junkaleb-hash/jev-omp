@@ -12,7 +12,7 @@
 
 [![OMP Extensions](https://img.shields.io/badge/OMP-oh--my--pi-18181B?style=flat-square&labelColor=27272A)](https://github.com/can1357/oh-my-pi)
 [![TypeSafe Jev](https://img.shields.io/badge/classifier-jev--1.14.0-059669?style=flat-square&labelColor=27272A)](https://typesafe.ai)
-[![Tests](https://img.shields.io/badge/tests-257_passing-0284C7?style=flat-square&labelColor=27272A)](package.json)
+[![Tests](https://img.shields.io/badge/tests-607_passing-0284C7?style=flat-square&labelColor=27272A)](package.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-B45309?style=flat-square&labelColor=27272A)](LICENSE)
 
 [安装](#安装) · [工作原理](#工作原理) · [额度均衡](#额度均衡quota-balance) · [常用命令](#常用命令) · [pstack for OMP](https://github.com/junkaleb-hash/pstack-omp)
@@ -139,6 +139,36 @@ OMP 默认关闭 `task.perCallModel`，每个代理在 `/agents` 里只绑死一
 3. **按需修改 [`config/jev-subagent-pools.json`](config/jev-subagent-pools.json)** 里的代理映射、候选模型与 `allowedOmpProfiles`。
 4. **重启 OMP**，运行 `/jev-router status`。API key 全部走 OMP 模型注册表，仓库内不含任何密钥。
 
+## 独立选模建议：`pick` 与 `mode`
+
+`jev-route` 不依赖 OMP，需要 Node 22.18 或更高版本，从 `~/.config/jev/config.json` 读取 judge 配置（`jev-route init-config` 可生成样例）。`pick` 从你给的候选里推荐一个，`mode` 推荐这件事怎么做。两者都不读 Profile，也不启动 Worker。
+
+```sh
+ln -s "$PWD/bin/jev-route.mjs" ~/.local/bin/jev-route
+
+jev-route pick --brief "Add CSV export to the settings page" --json --seats '[
+  {"agent":"claude","model":"claude-opus-5-5","effort":"high"},
+  {"agent":"antigravity","model":"gemini-4-neon"}
+]'
+jev-route mode --brief "Sort these notes into one table" --json
+```
+
+`effort` 可以不填。你已经点名模型时直接用，不必调用 `pick`。
+
+| 返回 | 调用方怎么做 |
+| :--- | :--- |
+| `{"index":1}` | 用这一项。序号从 0 起，对应你传入的顺序。 |
+| `{"index":null,"reason":"quota_exhausted"}` | 停下并报告。列出的候选全部耗尽或在冷却中。 |
+| `{"index":null,"reason":"no_judgement","detail":"timeout"}` | 用你排在第一的候选。 |
+| `{"mode":"direct","reason":"..."}` 或 `{"mode":"poteto","reason":"..."}` | 直派一个 Worker，或沿用你已选的 Profile 走 Poteto。 |
+| `{"mode":"unknown","reason":"no_judgement","detail":"..."}` | 自行决定或询问。 |
+| 命令不存在，或退出码非 0 | 按无判断处理。 |
+
+- **顺序：** 没有判断时取第一项。已知第一项额度耗尽时，`pick` 会返回下一个可用的候选。
+- **重试：** 某一项启动失败后，把它去掉，用同一列表剩下的候选再调一次 `pick`。新序号对应缩短后的列表。
+- **额度：** `pick` 会读取 Orca 管理的全部账号，首次读取可能超过十秒。读不到额度的候选按可用处理。
+- **隐私：** 任务描述会发给你配置的 judge 服务，请先去掉密钥和隐私内容。候选列表不会外发。
+
 ## 常用命令
 
 | 命令 / 工具 | 作用 |
@@ -163,9 +193,10 @@ OMP 默认关闭 `task.perCallModel`，每个代理在 `/agents` 里只绑死一
 
 ```sh
 bun test
+npm run test:node
 ```
 
-共 **12 个文件、267 条测试**，全程不发任何网络请求——覆盖配置解析、请求拼装、假 judge 路由、先后顺序、额度节奏与底线、评审避开作者、兜底回退、静态升级、派活匹配与上下文裁剪。
+共 **34 个文件、607 条测试**（`bun test`）与 **327 条独立 Node 测试**（`npm run test:node`），全程不发任何网络请求——覆盖配置解析、请求拼装、假 judge 路由、独立 `pick`/`mode` 建议、先后顺序、额度节奏与底线、评审避开作者、兜底回退、静态升级、派活匹配与上下文裁剪。
 
 ### 离线审计脚本隐私说明（`audit-history.ts`）
 
