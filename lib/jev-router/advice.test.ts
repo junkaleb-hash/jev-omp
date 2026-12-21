@@ -626,6 +626,36 @@ test("CLI pick supports JSON, text, --brief-file, --seats file, --timeout-ms, an
   }
 });
 
+test("CLI quota and health read the same all-accounts cache that pick writes", async (t) => {
+  const dir = fixtureDir(t);
+  const stateDir = join(dir, "state");
+  const configPath = join(dir, "config.json");
+  const env = { HOME: dir, XDG_CONFIG_HOME: join(dir, "config"), XDG_STATE_HOME: stateDir, PATH: "" };
+  // A Command Code judge also names a Command Code quota account.
+  writeFileSync(configPath, JSON.stringify({ judges: [{ ...endpoint, name: "commandcode", url: "https://api.commandcode.ai/provider/v1/systemone" }] }));
+  const run = async (...args: string[]) => {
+    const out: string[] = [];
+    const code = await runCli(args, { env, stdout: (text) => out.push(text), stderr: (text) => assert.fail(text) });
+    assert.equal(code, 0);
+    return out;
+  };
+
+  assert.deepEqual(await run("quota"), ["No quota readings are cached."]);
+  const weekly = { fetchedAt: Date.now(), windows: [{ id: "weekly", remaining: 0.42, durationMs: 7 * DAY, resetsAt: Date.now() + DAY }] };
+  writeQuotaCache(stateDir, { anthropic: weekly });
+  assert.deepEqual(JSON.parse((await run("quota", "--json")).join("\n")).anthropic.snapshot.windows[0].remaining, 0.42);
+  assert.deepEqual(await run("quota", "--providers", "anthropic"), ["anthropic — weekly 42% remaining"]);
+  assert.equal(existsSync(join(stateDir, "jev", "quota.json")), false);
+
+  const health = JSON.parse((await run("health", "--config", configPath, "--json")).join("\n"));
+  assert.equal(health.status, "ready");
+  assert.deepEqual(health.quotaAdapters.map(({ id }: { id: string }) => id), ["orca-accounts-fallback", "opencode-go-usage", "commandcode-usage"]);
+  assert.deepEqual(health.quotaAdapters.map(({ providers }: { providers: string[] }) => providers), [
+    ["anthropic", "openai-codex", "antigravity-cli"], ["opencode-go"], ["commandcode"],
+  ]);
+  assert.ok(!JSON.stringify(health).includes(endpoint.apiKey));
+});
+
 test("CLI tier and pick --tiers keep the pick inside one tier, report a spent tier, and reject malformed tier input", async (t) => {
   const dir = fixtureDir(t);
   const stateDir = join(dir, "state");

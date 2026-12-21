@@ -91,6 +91,18 @@ const inputErrors = new Set([
   "The requested tier must name one of the tiers.", "Tiers need explore and complex seats unless a tier is requested.",
 ]);
 
+/**
+ * Every command reads quota the same way: every account Orca manages, then each provider's own CLI or credentials,
+ * cached in one file, so `quota` shows exactly what `pick` sees.
+ */
+function cliRouter(env: Env, configPath: string | undefined) {
+  const stateDir = join(env.XDG_STATE_HOME || join(env.HOME || homedir(), ".local", "state"), "jev");
+  return createJevRouter({
+    env, configPath, quotaStoreOptions: { cachePath: join(stateDir, "quota-accounts.json") },
+    defaultQuotaOptions: { orcaAccounts: true }, ledger: new FileLedger(join(stateDir, "turns.json")),
+  });
+}
+
 export interface CliIO {
   env?: Env;
   stdin?: () => Promise<string>;
@@ -126,7 +138,6 @@ export async function runCli(args: readonly string[], io: CliIO = {}): Promise<n
       return 1;
     }
   }
-  const stateDir = join(env.XDG_STATE_HOME || join(env.HOME || homedir(), ".local", "state"), "jev");
   if (command === "pick" || command === "tier") {
     const timeoutMs = values["timeout-ms"] === undefined ? undefined : Number(values["timeout-ms"]);
     let brief: string;
@@ -147,11 +158,7 @@ export async function runCli(args: readonly string[], io: CliIO = {}): Promise<n
       return 1;
     }
     try {
-      // The all-accounts readings get their own cache file, so `quota` and `health` keep their single-account ones.
-      const router = createJevRouter({
-        env, configPath: values.config, quotaStoreOptions: { cachePath: join(stateDir, "quota-accounts.json") },
-        defaultQuotaOptions: { orcaAccounts: true }, ledger: new FileLedger(join(stateDir, "turns.json")),
-      });
+      const router = cliRouter(env, values.config);
       const request = { brief, timeoutMs };
       const advice = command === "tier" ? await adviseTier(router, request)
         : tiers ? await pickTierSeat(router, tiers, { ...request, tier: values.tier })
@@ -169,10 +176,7 @@ export async function runCli(args: readonly string[], io: CliIO = {}): Promise<n
       return 1;
     }
   }
-  const router = createJevRouter({
-    env, configPath: values.config, quotaStoreOptions: { cachePath: join(stateDir, "quota.json") },
-    ledger: new FileLedger(join(stateDir, "turns.json")),
-  });
+  const router = cliRouter(env, values.config);
   const json = (data: unknown) => out(JSON.stringify(data, null, 2));
   try {
     if (command === "health") {
