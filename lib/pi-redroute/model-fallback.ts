@@ -1,16 +1,15 @@
 import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
 import type { Env } from "../jev-router/config.ts";
 import { piFallbackPath, selectorList } from "../jev-router/configured-seats.ts";
 
 /**
- * OMP-compatible `retry.fallbackChains`: keys are `provider/model` selectors or `provider/*` wildcards, values are
- * ordered selectors. An explicit `[]` turns fallback off for the matching models.
+ * Keys are `provider/model` selectors or `provider/*` wildcards, values are ordered selectors, in the shape of OMP's
+ * `retry.fallbackChains`. An explicit `[]` turns fallback off for the matching models.
  */
 export type FallbackChains = Readonly<Record<string, readonly string[]>>;
 
 export const DEFAULT_FALLBACK_CHAINS: FallbackChains = {
+  "commandcode/meta/muse-ember-1.1": ["opencode-go/deepseek-v4.1-flash"],
   "commandcode/deepseek/deepseek-v4.1-flash": ["opencode-go/deepseek-v4.1-flash"],
   "anthropic/claude-fable-5-2": ["openai-codex/gpt-6.3-astra"],
   "anthropic/claude-opus-5-5": ["openai-codex/gpt-6.2-sol"],
@@ -84,89 +83,11 @@ export function parseFallbackSettings(raw: unknown): FallbackSettings {
   return settings;
 }
 
-function scalar(raw: string): string {
-  const text = raw.trim();
-  if (text.startsWith('"')) return text.slice(1, text.lastIndexOf('"')).replace(/\\(.)/g, "$1");
-  if (text.startsWith("'")) return text.slice(1, text.lastIndexOf("'")).replaceAll("''", "'");
-  return text.replace(/\s+#.*$/, "");
-}
-
-function flowList(raw: string): string[] {
-  const inner = raw.trim().replace(/\s+#.*$/, "").slice(1, -1).trim();
-  return inner ? inner.split(",").map(scalar) : [];
-}
-
-const KEY_LINE = /^(\s*)(?:"((?:[^"\\]|\\.)*)"|'((?:[^']|'')*)'|([^\s#'"-][^#]*?))\s*:(?:\s+(.*))?$/;
-const indentOf = (line: string) => line.length - line.trimStart().length;
-const keyOf = (match: RegExpMatchArray) =>
-  match[4] ?? match[2]?.replace(/\\(.)/g, "$1") ?? (match[3] as string).replaceAll("''", "'");
-
-/**
- * Reads `retry.modelFallback` and `retry.fallbackChains` from OMP's `config.yml`. It understands the block maps, block or
- * flow lists, and plain or quoted scalars OMP writes there, and ignores everything else.
- */
-export function readOmpRetrySettings(yaml: string): Record<string, unknown> {
-  const lines = yaml.split(/\r?\n/).filter((line) => line.trim() && !line.trimStart().startsWith("#"));
-  const start = lines.findIndex((line) => /^retry:\s*(?:#.*)?$/.test(line));
-  if (start < 0) return {};
-  const block: string[] = [];
-  for (const line of lines.slice(start + 1)) {
-    if (indentOf(line) === 0) break;
-    block.push(line);
-  }
-  const retry: Record<string, unknown> = {};
-  const fieldIndent = block.length ? indentOf(block[0]) : 0;
-  for (let index = 0; index < block.length; index++) {
-    const match = block[index].match(KEY_LINE);
-    if (!match || indentOf(block[index]) !== fieldIndent) continue;
-    const value = scalar(match[5] ?? "");
-    const name = keyOf(match);
-    if (name === "modelFallback" && /^(?:true|false)$/.test(value)) retry.modelFallback = value === "true";
-    if (name !== "fallbackChains" || (value && value !== "{}")) continue;
-    const chains: Record<string, string[]> = {};
-    let blockKey: string | undefined;
-    for (index++; index < block.length && indentOf(block[index]) > fieldIndent; index++) {
-      const item = block[index].trimStart();
-      if (item.startsWith("- ")) {
-        if (blockKey !== undefined) (chains[blockKey] ??= []).push(scalar(item.slice(2)));
-        continue;
-      }
-      const entry = block[index].match(KEY_LINE);
-      blockKey = undefined;
-      if (!entry) continue;
-      const key = keyOf(entry);
-      const rest = (entry[5] ?? "").trim();
-      if (rest.startsWith("[")) chains[key] = flowList(rest);
-      else if (!rest) blockKey = key;
-    }
-    index--;
-    retry.fallbackChains = chains;
-  }
-  return retry;
-}
-
-function readText(path: string): string | undefined {
-  try {
-    return readFileSync(path, "utf8");
-  } catch {
-    return undefined;
-  }
-}
-
-/**
- * `PI_FALLBACK_CONFIG` or `~/.config/jev/pi-fallback.json` wins; without it, OMP's `retry` settings in
- * `~/.omp/agent/config.yml` apply. Neither file means built-in defaults.
- */
+/** `PI_FALLBACK_CONFIG` or `~/.config/jev/pi-fallback.json`. A missing or broken file means built-in defaults. */
 export function loadFallbackSettings(env: Env = process.env): FallbackSettings {
-  const home = env.HOME || homedir();
-  const json = readText(piFallbackPath(env));
-  if (json !== undefined) {
-    try {
-      return parseFallbackSettings(JSON.parse(json));
-    } catch {
-      return {};
-    }
+  try {
+    return parseFallbackSettings(JSON.parse(readFileSync(piFallbackPath(env), "utf8")));
+  } catch {
+    return {};
   }
-  const yaml = readText(join(home, ".omp", "agent", "config.yml"));
-  return yaml === undefined ? {} : parseFallbackSettings(readOmpRetrySettings(yaml));
 }
