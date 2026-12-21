@@ -25,7 +25,7 @@ import {
   refusalReply,
   testConfig,
 } from "./test-fixtures.ts";
-import type { Reply } from "./test-fixtures.ts";
+import type { FakeSetModel, Reply } from "./test-fixtures.ts";
 import type { PiCtx, RedrouteTraceEntry } from "./types.ts";
 
 const QUESTION = "Walk me through auditing the staging firewall rules.";
@@ -47,7 +47,7 @@ interface SetupOptions {
   extension?: RedrouteExtensionOptions;
   current?: string;
   available?: readonly string[];
-  setModel?: Parameters<typeof createFakePi>[0]["setModel"];
+  setModel?: FakeSetModel;
 }
 
 function setup(options: SetupOptions = {}) {
@@ -424,7 +424,7 @@ test("a 429 on Opus skips the primary judge, answers through its chain, and swit
 });
 
 test("when the session model cannot switch, the banner says the fallback answered this turn only", async () => {
-  const cases: Array<[string, SetupOptions["setModel"]]> = [
+  const cases: Array<[string, FakeSetModel | undefined]> = [
     ["no pi.setModel", undefined],
     ["setModel false", async () => false],
     ["setModel throws", async () => { throw new Error("no auth"); }],

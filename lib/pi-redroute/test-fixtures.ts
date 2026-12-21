@@ -107,8 +107,10 @@ export function ctxFor(registry: PiModelRegistry, current: string | null = OPUS,
 
 type Handler = (event: unknown, ctx: PiCtx) => unknown;
 
+export type FakeSetModel = (model: PiModelLike) => Promise<boolean>;
+
 /** `setModel` mirrors Pi's `pi.setModel`; leave it out to model a host without it. */
-export function createFakePi(options: { setModel?: (model: PiModelLike) => Promise<boolean> } = {}) {
+export function createFakePi(options: { setModel?: FakeSetModel } = {}) {
   const handlers = new Map<string, Handler[]>();
   const tools: PiToolDefinition[] = [];
   const commands = new Map<string, { description?: string; handler(args: string, ctx: PiCtx): Promise<void> }>();
