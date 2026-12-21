@@ -3,11 +3,10 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Standalone Jev routing module with pluggable quota adapters, plus optional OMP extensions.",
+  "description": "Standalone Jev seat advice, failover planning, and quota reading, plus the Pi redroute extension.",
   "license": "MIT",
   "scripts": {
     "test": "bun test",
-    "link": "bin/link",
     "test:node": "node --test lib/jev-router/*.node-test.mjs lib/pi-redroute/*.node-test.mjs"
   },
   "exports": {
