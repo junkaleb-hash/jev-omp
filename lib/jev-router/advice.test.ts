@@ -5,9 +5,9 @@ import { join } from "node:path";
 import { mock, test } from "node:test";
 import { runCli } from "./cli.ts";
 import {
-  adviseMode, aggregateAccountSnapshots, createJevRouter, createStaticQuotaAdapter, pickSeat,
+  adviseMode, adviseTier, aggregateAccountSnapshots, createJevRouter, createStaticQuotaAdapter, pickSeat, pickTierSeat,
 } from "./index.ts";
-import type { PickSeat, QuotaSnapshot } from "./index.ts";
+import type { PickSeat, QuotaSnapshot, QuotaSourceAdapter, TierSeats } from "./index.ts";
 import { choice, endpoint, fixtureDir, mockFetch } from "./test-fixtures.ts";
 
 const baseOptions = {
@@ -49,6 +49,27 @@ function writeQuotaCache(stateDir: string, byPool: Record<string, QuotaSnapshot>
 const opusSeat: PickSeat = { agent: "claude", model: "claude-opus-5-5", effort: "high" };
 const neonSeat: PickSeat = { agent: "antigravity", model: "gemini-4-neon", effort: "xhigh" };
 const solSeat: PickSeat = { agent: "codex", model: "gpt-6.2-sol" };
+const emberSeat: PickSeat = { agent: "pi", model: "commandcode/meta/muse-ember-1.1", effort: "high" };
+const flashSeat: PickSeat = { agent: "pi", model: "commandcode/deepseek/deepseek-v4.1-flash", effort: "high" };
+const directTiers: TierSeats = { explore: [emberSeat, flashSeat], complex: [neonSeat, opusSeat] };
+
+/** Answers only the questions asked and records their names, so a test can see which judgements were requested. */
+function judge(answers: Record<string, unknown>, asked: string[] = []) {
+  return mockFetch((_url, init) => {
+    const questions = Object.keys(JSON.parse(String(init?.body)).questions);
+    asked.push(...questions);
+    return Response.json({ answers: Object.fromEntries(questions.filter((name) => name in answers).map((name) => [name, answers[name]])) });
+  });
+}
+
+/** A static quota source that records every pool it is asked to read. */
+function meteredQuota(byPool: Record<string, QuotaSnapshot>, read: string[]): QuotaSourceAdapter {
+  const source = createStaticQuotaAdapter(byPool);
+  return { ...source, fetch: (context) => {
+    read.push(...context!.providers);
+    return source.fetch(context);
+  } };
+}
 
 test("pickSeat preserves caller order and returns 0-based indices for normal, reversed, and duplicate seats", async () => {
   const quotaAdapters = [createStaticQuotaAdapter({
@@ -357,9 +378,134 @@ test("a router built from a Jev config reads Command Code quota, so pickSeat doe
 
   assert.deepEqual(await pickSeat(router, [ember], { brief: "Survey the repo" }), { index: null, reason: "quota_exhausted" });
   assert.deepEqual([...authorizations], ["Bearer fixture-cc-key"]);
+  assert.deepEqual(await pickTierSeat(router, { explore: [ember], complex: [neonSeat] }, { brief: "Survey the repo", tier: "explore" }), {
+    tier: "explore", index: null, reason: "quota_exhausted",
+  });
   left = 30;
   await router.refreshQuota(["commandcode"]);
   assert.deepEqual(await pickSeat(router, [ember], { brief: "Survey the repo" }), { index: 0 });
+});
+
+test("pickTierSeat with a requested tier picks only from that tier and reads only that tier's quota", async () => {
+  const read: string[] = [];
+  const asked: string[] = [];
+  const router = createJevRouter({
+    ...baseOptions,
+    quotaAdapters: [meteredQuota({ commandcode: snapshot(0.6), anthropic: snapshot(1), "antigravity-cli": snapshot(1) }, read)],
+    fetchImpl: judge({ kind: choice("research") }, asked),
+  });
+  const brief = "Find where quota adapters are registered";
+
+  const explore = await pickTierSeat(router, directTiers, { brief, tier: "explore", now });
+  assert.equal(explore.tier, "explore");
+  assert.ok(explore.index !== null && [emberSeat, flashSeat].includes(directTiers.explore[explore.index]), JSON.stringify(explore));
+  assert.deepEqual(read.splice(0), ["commandcode"]);
+
+  const complex = await pickTierSeat(router, directTiers, { brief, tier: "complex", now });
+  assert.equal(complex.tier, "complex");
+  assert.ok(complex.index !== null && [neonSeat, opusSeat].includes(directTiers.complex[complex.index]), JSON.stringify(complex));
+  assert.deepEqual(read.splice(0).sort(), ["anthropic", "antigravity-cli"]);
+  assert.deepEqual(asked, ["kind", "kind"]);
+});
+
+test("a flat four-model list picks Neon or Opus for exploration, while pickTierSeat keeps the brief in the explore tier", async () => {
+  const asked: string[] = [];
+  const router = createJevRouter({
+    ...baseOptions,
+    quotaAdapters: [createStaticQuotaAdapter({ commandcode: snapshot(0.6), anthropic: snapshot(1), "antigravity-cli": snapshot(1) })],
+    fetchImpl: judge({ tier: choice("explore"), kind: choice("research") }, asked),
+  });
+  const brief = "Survey the repo and summarize how quota is read";
+  const flat = [emberSeat, flashSeat, neonSeat, opusSeat];
+
+  const mixed = await pickSeat(router, flat, { brief, now });
+  assert.ok(mixed.index !== null && [neonSeat, opusSeat].includes(flat[mixed.index]), JSON.stringify(mixed));
+
+  const tiered = await pickTierSeat(router, directTiers, { brief, now });
+  assert.equal(tiered.tier, "explore");
+  assert.ok(tiered.index !== null && [emberSeat, flashSeat].includes(directTiers.explore[tiered.index]), JSON.stringify(tiered));
+  assert.deepEqual(asked, ["kind", "tier", "kind"]);
+});
+
+test("pickTierSeat without a tier uses the judged tier, and reports no_judgement with a null tier when the judge fails", async () => {
+  const quota = [createStaticQuotaAdapter({ commandcode: snapshot(0.6), anthropic: snapshot(1), "antigravity-cli": snapshot(1) })];
+  const complexRouter = createJevRouter({ ...baseOptions, quotaAdapters: quota, fetchImpl: judge({ tier: choice("complex"), kind: choice("backend") }) });
+  const complex = await pickTierSeat(complexRouter, directTiers, { brief: "Add a --tiers flag to the CLI", now });
+  assert.equal(complex.tier, "complex");
+  assert.ok(complex.index !== null && [neonSeat, opusSeat].includes(directTiers.complex[complex.index]), JSON.stringify(complex));
+
+  const read: string[] = [];
+  for (const [detail, router] of [
+    ["no_judge_configured", createJevRouter({ ...baseOptions, judges: [], quotaAdapters: [meteredQuota({}, read)] })],
+    ["timeout", createJevRouter({ ...baseOptions, quotaAdapters: [meteredQuota({}, read)], fetchImpl: mockFetch(() => new Promise(() => {})) })],
+    ["malformed_answer", createJevRouter({ ...baseOptions, quotaAdapters: [meteredQuota({}, read)], fetchImpl: judge({ tier: choice("review") }) })],
+  ] as const) {
+    assert.deepEqual(await pickTierSeat(router, directTiers, { brief: "Handle task", timeoutMs: 25, now }), {
+      tier: null, index: null, reason: "no_judgement", detail,
+    });
+  }
+  assert.deepEqual(read, []);
+});
+
+test("a spent tier reports quota_exhausted and never borrows a seat from the other tier", async () => {
+  const exploreSpent = { commandcode: snapshot(0), anthropic: snapshot(1), "antigravity-cli": snapshot(1) };
+  const complexSpent = { commandcode: snapshot(1), anthropic: snapshot(0), "antigravity-cli": snapshot(0) };
+  for (const [tier, byPool] of [["explore", exploreSpent], ["complex", complexSpent]] as const) {
+    const router = createJevRouter({
+      ...baseOptions, quotaAdapters: [createStaticQuotaAdapter(byPool)], fetchImpl: judge({ tier: choice(tier), kind: choice("research") }),
+    });
+    const spent = { tier, index: null, reason: "quota_exhausted" };
+    assert.deepEqual(await pickTierSeat(router, directTiers, { brief: "Task", tier, now }), spent);
+    assert.deepEqual(await pickTierSeat(router, directTiers, { brief: "Task", now }), spent);
+  }
+});
+
+test("adviseTier classifies explore and complex and degrades to unknown without touching quota", async () => {
+  const read: string[] = [];
+  const options = { ...baseOptions, quotaAdapters: [meteredQuota({}, read)] };
+  const explore = await adviseTier(createJevRouter({ ...options, fetchImpl: judge({ tier: choice("explore") }) }), { brief: "Read the docs" });
+  assert.deepEqual(explore, { tier: "explore", reason: explore.reason });
+  assert.match(explore.reason, /Read-only/);
+  const complex = await adviseTier(createJevRouter({ ...options, fetchImpl: judge({ tier: choice("complex") }) }), { brief: "Fix the bug" });
+  assert.equal(complex.tier, "complex");
+  assert.match(complex.reason, /edits files/);
+
+  const split = choice("explore", { explore: 0.52, complex: 0.48 }, 0.04);
+  for (const [detail, router] of [
+    ["low_signal", createJevRouter({ ...options, fetchImpl: judge({ tier: split }) })],
+    ["missing_api_key", createJevRouter({ ...options, judges: [{ ...endpoint, apiKey: "" }] })],
+    ["http_error", createJevRouter({ ...options, fetchImpl: mockFetch(() => new Response("down", { status: 502 })) })],
+  ] as const) {
+    assert.deepEqual(await adviseTier(router, { brief: "Handle task", timeoutMs: 25 }), { tier: "unknown", reason: "no_judgement", detail });
+  }
+  assert.deepEqual(read, []);
+  await assert.rejects(adviseTier(createJevRouter(options), { brief: 7 as unknown as string }), /The task brief must be a string\./);
+});
+
+test("pickTierSeat rejects malformed tiers and unknown tiers before reading quota or asking the judge", async () => {
+  const read: string[] = [];
+  const asked: string[] = [];
+  const router = createJevRouter({
+    ...baseOptions, quotaAdapters: [meteredQuota({}, read)], fetchImpl: judge({ tier: choice("explore"), kind: choice("research") }, asked),
+  });
+  const reject = (tiers: unknown, request: { tier?: unknown }, pattern: RegExp) =>
+    assert.rejects(pickTierSeat(router, tiers as TierSeats, { brief: "Task", now, ...request } as { brief: string; tier?: string }), pattern);
+
+  for (const tiers of [null, [], [emberSeat], "explore", 5, {}]) {
+    await reject(tiers, {}, /Tiers must be an object that maps tier names to seat lists\./);
+  }
+  for (const empty of [[], "ember", null]) {
+    await reject({ ...directTiers, complex: empty }, { tier: "explore" }, /Each tier needs at least one seat\./);
+  }
+  await reject({ ...directTiers, complex: [{ agent: "claude" }] }, { tier: "explore" }, /Each seat needs an agent and a model\./);
+  await reject({ ...directTiers, complex: [{ ...opusSeat, effort: 5 }] }, { tier: "explore" }, /Seat effort must be a string\./);
+  for (const tier of ["review", "", "toString", 1, null]) {
+    await reject(directTiers, { tier }, /The requested tier must name one of the tiers\./);
+  }
+  for (const tiers of [{ explore: [emberSeat] }, { complex: [opusSeat] }, { fast: [emberSeat], slow: [opusSeat] }]) {
+    await reject(tiers, {}, /Tiers need explore and complex seats unless a tier is requested\./);
+  }
+  assert.deepEqual([read, asked], [[], []]);
 });
 
 test("adviseMode classifies direct, poteto, and degraded unknown outcomes without touching quota or ledger", async () => {
