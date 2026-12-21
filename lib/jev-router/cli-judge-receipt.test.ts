@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { mock, test } from "node:test";
 import { runCli } from "./cli.ts";
@@ -10,10 +10,17 @@ const privateBody = "Private worker reply: reviewed the two migrations and found
 const sol = "codex:gpt-6.2-sol";
 const neon = "antigravity:gemini-4-neon";
 
-test("stdin envelope returns JSON with the receipt judgement and planner output", async () => {
+test("stdin envelope returns JSON with the receipt judgement and planner output", async (t) => {
+  const home = fixtureDir(t);
+  const profiles = join(home, ".config", "orca-worker-profile", "profiles.json");
+  mkdirSync(join(profiles, ".."), { recursive: true });
+  writeFileSync(profiles, JSON.stringify({ profiles: [{ name: "only", workers: [
+    { agent: "antigravity", model: "gemini-4-neon" }, { agent: "claude", model: "claude-opus-5-5" },
+  ] }] }));
   const output: string[] = [];
   const errors: string[] = [];
   const status = await runCli(["judge-receipt"], {
+    env: { HOME: home },
     stdin: async () => JSON.stringify({
       receipt: { body: privateBody, error: "ECONNRESET" }, tried: [sol], pureBackend: true, unavailable: [neon],
     }),
@@ -28,6 +35,7 @@ test("stdin envelope returns JSON with the receipt judgement and planner output"
   assert.deepEqual(result.nextHop, {
     action: "failover_cloud", hop: 1,
     route: { excludeSeat: [sol, neon], excludeVendor: [], failover: true }, chain: ["claude:claude-opus-5-5"],
+    seatSource: { cloud: "profile", profile: { profile: "only", list: "workers" }, uncensored: "default" },
   });
   assert.ok(!output[0].includes(privateBody));
 });
@@ -62,9 +70,10 @@ test("file receipt and explicit judge config emit neither the fixture secret nor
   assert.ok(!output[0].includes(privateBody));
 });
 
-test("standalone CLI defaults to process stdin and accepts --input -", () => {
+test("standalone CLI defaults to process stdin and accepts --input -", (t) => {
   const result = spawnSync(process.execPath, ["bin/jev-route.mjs", "judge-receipt", "--input", "-"], {
     input: JSON.stringify({ body: privateBody, outcome: "succeeded", diffFiles: 1 }), encoding: "utf8",
+    env: { PATH: process.env.PATH, HOME: fixtureDir(t) },
   });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stderr, "");

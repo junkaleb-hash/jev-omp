@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Env } from "../jev-router/config.ts";
+import { piFallbackPath, selectorList } from "../jev-router/configured-seats.ts";
 
 /**
  * OMP-compatible `retry.fallbackChains`: keys are `provider/model` selectors or `provider/*` wildcards, values are
@@ -64,11 +65,6 @@ export interface FallbackSettings {
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
-
-function selectorList(value: unknown): string[] | undefined {
-  if (!Array.isArray(value) || value.some((item) => typeof item !== "string")) return undefined;
-  return value.map((item: string) => item.trim()).filter(Boolean);
-}
 
 /** Keeps only well-formed fields, so a hand-edited file can never break the extension. */
 export function parseFallbackSettings(raw: unknown): FallbackSettings {
@@ -163,8 +159,7 @@ function readText(path: string): string | undefined {
  */
 export function loadFallbackSettings(env: Env = process.env): FallbackSettings {
   const home = env.HOME || homedir();
-  const jsonPath = env.PI_FALLBACK_CONFIG || join(env.XDG_CONFIG_HOME || join(home, ".config"), "jev", "pi-fallback.json");
-  const json = readText(jsonPath);
+  const json = readText(piFallbackPath(env));
   if (json !== undefined) {
     try {
       return parseFallbackSettings(JSON.parse(json));

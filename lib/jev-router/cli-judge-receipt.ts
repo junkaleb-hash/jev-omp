@@ -1,8 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { text } from "node:stream/consumers";
-import { parseHopOptions } from "./cli-failover-plan.ts";
+import { parseHopOptions, planWithSource } from "./cli-failover-plan.ts";
 import type { CliIO } from "./cli.ts";
-import { planFailoverHop } from "./failover-plan.ts";
 import { judgeReceipt } from "./receipt-judge.ts";
 import type { ReceiptInput } from "./receipt-judge.ts";
 
@@ -39,10 +38,10 @@ export async function runJudgeReceiptCommand(
   }
   try {
     const envelope = isRecord(input) && Object.hasOwn(input, "receipt") ? input : undefined;
-    const hopOptions = envelope && Object.hasOwn(envelope, "tried") ? parseHopOptions(envelope) : undefined;
+    const hopOptions = envelope && Object.hasOwn(envelope, "tried") ? parseHopOptions(envelope, io.env ?? process.env) : undefined;
     const receipt = (envelope ? envelope.receipt : input) as ReceiptInput;
     const judgement = await judgeReceipt(receipt, { env: io.env, configPath: values.config, timeoutMs });
-    const nextHop = hopOptions ? planFailoverHop({ ...hopOptions, verdict: judgement.verdict }) : null;
+    const nextHop = hopOptions ? planWithSource(hopOptions, judgement.verdict) : null;
     out(JSON.stringify({ judgement, nextHop }));
     return 0;
   } catch {

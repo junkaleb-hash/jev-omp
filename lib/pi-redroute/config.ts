@@ -1,9 +1,10 @@
 import { expandEnvIndirection, redactSecrets, resolveJudgeConfig } from "../jev-router/config.ts";
 import type { Env, JudgeConfigOptions } from "../jev-router/config.ts";
+import { DEFAULT_LOCAL_SEATS } from "../jev-router/configured-seats.ts";
 import { DEFAULT_FALLBACK_CHAINS, loadFallbackSettings } from "./model-fallback.ts";
 import type { RedrouteConfig, RedrouteTraceEntry } from "./types.ts";
 
-export const DEFAULT_LOCAL_CHAIN: readonly string[] = ["server123/qwen4-35b-uncensored", "colab-g4/qwen3.8-27b-uncensored"];
+export const DEFAULT_LOCAL_CHAIN: readonly string[] = DEFAULT_LOCAL_SEATS.map(({ model }) => model);
 export const DEFAULT_POWER_MODEL = "commandcode/deepseek/deepseek-v4-pro";
 export const DEFAULT_REFUSAL_THRESHOLD = 0.65;
 export const QUESTION_MAX_CHARS = 400;
