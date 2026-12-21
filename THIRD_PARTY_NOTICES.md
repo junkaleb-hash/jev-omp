@@ -6,8 +6,8 @@ This repository's own code is released under the MIT License (see `LICENSE`).
 
 `jev-route` and the Pi redroute extension call TypeSafe's hosted Jev classifier
 (`api.typesafe.ai`, or a compatible gateway such as Command Code) with the user's own
-API key. The key is resolved at runtime from the user's Jev config or environment;
-no key, token or endpoint credential ships in this repository. Use of the
+API key. The key is resolved at runtime from the user's Jev config, environment, or a
+key command; no key, token or endpoint credential ships in this repository. Use of the
 service is subject to TypeSafe's own terms. TypeSafe and Jev are names of their
 respective owners; this project is not affiliated with TypeSafe.
 

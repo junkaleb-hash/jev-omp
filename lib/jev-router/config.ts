@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -31,6 +32,30 @@ export function normalizeSystemOneUrl(baseUrl: string): string {
 
 export function expandEnvIndirection(value: string, env: Env = process.env): string {
   return value.replace(/\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*)/g, (_, braced, bare) => env[braced ?? bare] ?? "");
+}
+
+const commandKeys = new Map<string, string>();
+
+/**
+ * A judge key as written in the config: `${VAR}` or `$VAR` reads the environment, and a leading `!` runs the rest as a
+ * shell command and uses its output, as Pi does, so the key can stay in a keychain or another tool's credential file.
+ * A command's key is kept for the life of the process. A failing command yields no key and never surfaces its output.
+ */
+export function resolveApiKey(value: string | undefined, env: Env = process.env): string {
+  const raw = value ?? "";
+  if (!raw.startsWith("!")) return expandEnvIndirection(raw, env).trim();
+  const command = raw.slice(1).trim();
+  const known = commandKeys.get(command);
+  if (!command || known !== undefined) return known ?? "";
+  try {
+    const key = execFileSync("/bin/sh", ["-c", command], {
+      env, encoding: "utf8", timeout: 5000, maxBuffer: 65_536, stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (key) commandKeys.set(command, key);
+    return key;
+  } catch {
+    return "";
+  }
 }
 
 export function redactSecrets(text: string, secrets: readonly string[]): string {
@@ -105,13 +130,14 @@ export function resolveJudgeConfig(options: JudgeConfigOptions = {}): ResolvedJu
     }
   }
   const configured = judges ?? envJudges(env);
-  const secrets = configured.filter(isJudgeConfig).map((judge) => expandEnvIndirection(judge.apiKey ?? "", env).trim()).filter(Boolean);
+  const keys = new Map(configured.filter(isJudgeConfig).map((judge) => [judge, resolveApiKey(judge.apiKey, env)]));
+  const secrets = [...keys.values()].filter(Boolean);
   for (const input of configured) {
     if (!isJudgeConfig(input)) {
       result.configError = "Judge config contains an invalid endpoint.";
       continue;
     }
-    const apiKey = expandEnvIndirection(input.apiKey ?? "", env).trim();
+    const apiKey = keys.get(input) ?? "";
     const name = redactSecrets(input.name, secrets);
     const label = redactSecrets(input.label ?? input.name, secrets);
     const model = expandEnvIndirection(input.model, env).trim();

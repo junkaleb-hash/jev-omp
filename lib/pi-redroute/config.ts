@@ -1,4 +1,4 @@
-import { expandEnvIndirection, redactSecrets, resolveJudgeConfig } from "../jev-router/config.ts";
+import { redactSecrets, resolveApiKey, resolveJudgeConfig } from "../jev-router/config.ts";
 import type { Env, JudgeConfigOptions } from "../jev-router/config.ts";
 import { DEFAULT_LOCAL_SEATS } from "../jev-router/configured-seats.ts";
 import { DEFAULT_FALLBACK_CHAINS, loadFallbackSettings } from "./model-fallback.ts";
@@ -55,7 +55,7 @@ export function collectRedactionSecrets(options: JudgeConfigOptions = {}): strin
   } catch {
   }
   for (const judge of options.judges ?? []) {
-    if (typeof judge?.apiKey === "string") secrets.push(expandEnvIndirection(judge.apiKey, env));
+    if (typeof judge?.apiKey === "string") secrets.push(resolveApiKey(judge.apiKey, env));
   }
   return [...new Set(secrets.map((secret) => secret.trim()).filter((secret) => secret.length >= MIN_EXACT_REDACTION_SECRET_LENGTH))];
 }
