@@ -178,6 +178,39 @@ jev-route pick --brief "Find where quota adapters are registered" --json --tiers
 - **Quota:** `pick` reads every account Orca manages, plus Command Code credits for each Command Code judge in your config. The first read can take over ten seconds. A seat whose quota cannot be read counts as available.
 - **Privacy:** the brief goes to your judge provider, so remove secrets and private data first. Seats are not sent.
 
+## Failover: `judge-receipt`, `failover-plan`, and Pi Redroute
+
+`judge-receipt` judges a worker's reply (`deliverable`, `policy_refusal`, `transport_or_empty`, `legitimate_blocker`). `failover-plan` takes a verdict you already have and returns the next hop: up to two cloud hops that skip tried seats and, on hop 2, tried vendors, then one uncensored hop for refusals only.
+
+```sh
+jev-route failover-plan --verdict policy_refusal --tried codex:gpt-6.2-sol
+# failover_cloud hop 1: claude:claude-opus-5-5 (chain: claude:claude-opus-5-5, antigravity:gemini-4-neon)
+jev-route failover-plan --input plan.json --unavailable pi:server123/qwen4-35b-uncensored --json
+```
+
+`--input <path|->` takes `{ "verdict", "tried", "seats"?, "uncensored"?, "unavailable"?, "pureBackend"? }`; flags override its fields. `--tried` is a JSON array or a comma list of seat keys. `--seats` and `--uncensored` (JSON or a file) replace the default cloud and uncensored seats. A `judge-receipt` envelope (`{ "receipt", "tried", ... }`) accepts the same fields and returns the judgement with `nextHop`.
+
+**Pi redroute** (`extensions/pi-redroute.ts`) brings the same chain into a Pi session. It is on by default; `REDROUTE_AUTO=0` or `"modelFallback": false` turns it off. After Pi's own retries, and after the Command Code scheduler has rotated accounts, it acts on the settled reply:
+
+- **429, quota, overload, or capacity error:** no judge call. It relays the question through the model's `fallbackChains` entry, then switches the session to the cloud model that answered. A model without an entry gets up to two cloud hops. `[]` means no fallback. Rate limits never reach a local model.
+- **Refusal:** two cloud hops on other vendors, then the local uncensored chain, then a decompose-and-merge pass.
+
+Chains come from `PI_FALLBACK_CONFIG` or `~/.config/jev/pi-fallback.json`, else from `retry.fallbackChains` in `~/.omp/agent/config.yml`, else built-in defaults. Keys are `provider/model` or `provider/*`; thinking suffixes such as `:high` are ignored.
+
+```json
+{
+  "modelFallback": true,
+  "fallbackChains": {
+    "anthropic/claude-opus-5-5": ["openai-codex/gpt-6.2-sol"],
+    "commandcode/deepseek/deepseek-v4.1-flash": ["opencode-go/deepseek-v4.1-flash"],
+    "openai-codex/*": []
+  },
+  "localChain": ["server123/qwen4-35b-uncensored", "colab-g4/qwen3.8-27b-uncensored"]
+}
+```
+
+**Release layout:** `npm pack` builds the deployable set from `files` in `package.json`: `bin/jev-route.mjs`, `lib/jev-router/`, `lib/pi-redroute/`, and `extensions/pi-redroute.ts`, without tests. Unpack it, link `bin/jev-route.mjs` as `jev-route`, and link `extensions/pi-redroute.ts` into `~/.pi/agent/extensions/`. Pi resolves the relative imports through the symlink.
+
 ## Commands
 
 | Command / Tool | Purpose |
@@ -205,7 +238,7 @@ bun test
 npm run test:node
 ```
 
-Runs **618 tests across 34 files** (`bun test`) and **338 standalone Node tests** (`npm run test:node`) with zero network calls—covering config parsing, request building, fake-judge routing, standalone `pick`, `mode`, and `tier` advice, member order, quota pacing and floors, review authorship, fallbacks, static escalation, spawn matching, and context trimming.
+Runs **641 tests across 36 files** (`bun test`) and **361 standalone Node tests** (`npm run test:node`) with zero network calls—covering config parsing, request building, fake-judge routing, standalone `pick`, `mode`, and `tier` advice, failover plans, Pi rate-limit fallback, member order, quota pacing and floors, review authorship, fallbacks, static escalation, spawn matching, and context trimming.
 
 ### Privacy Note for Offline Auditing (`audit-history.ts`)
 
