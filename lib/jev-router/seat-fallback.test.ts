@@ -1,13 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  DEFAULT_CATALOG, DEFAULT_QUOTA_POLICY, DEFAULT_SEAT_FALLBACK_THRESHOLD, DEFAULT_TIER_POLICY, QuotaStore,
-  applyTierSeatFallbacks, createJevRouter, inferBillingModel, normalizeSeat, parseSeatFallbacks, parseTierPolicy,
-  routeTask, seatExhaustion, seatKey,
+  DEFAULT_CATALOG, DEFAULT_QUOTA_POLICY, DEFAULT_SEAT_FALLBACK_THRESHOLD, QuotaStore,
+  createJevRouter, inferBillingModel, normalizeSeat, parseSeatFallbacks, routeTask, seatExhaustion, seatKey,
 } from "./index.ts";
 import { choice } from "./test-fixtures.ts";
 import type {
-  DecisionDetails, JevRouterOptions, QuotaSnapshot, RouteRequest, SeatFallbackMap, SeatSpec, TierPolicy,
+  DecisionDetails, JevRouterOptions, QuotaSnapshot, RouteRequest, SeatFallbackMap, SeatSpec,
 } from "./index.ts";
 
 const now = 2_000_000;
@@ -148,21 +147,18 @@ test("a stale cooldown on a standby uses the next chain entry or returns to the 
   const live = liveStore(reading(0));
   live.store.recordCooldown(ultraPool, now + 100, 0);
   const router = createJevRouter({ ...options(), quotaStore: live.store });
-  for (const tierPolicy of [undefined, DEFAULT_TIER_POLICY]) {
-    const input = { ...request, seats: [neon, opus], tierPolicy };
-    const chain = await router.route({ ...input, seatFallbacks: { [neonKey]: [ultra, other] }, excludeVendor: "anthropic" });
-    assert.equal(chain.seat.key, otherKey);
-    assertHidden(chain, ultraKey);
-    assert.equal(chain.quota.byPool[ultraPool]?.retryAfterAt, now + 100);
-    const blocked = await router.route(input);
-    assert.equal(blocked.seat.key, opusKey);
-    assert.equal(blocked.steps[0].status, "skipped");
-    assertHidden(blocked, ultraKey);
-    live.store.clearCooldown(ultraPool);
-    const released = await router.route({ ...input, excludeVendor: "anthropic" });
-    assert.equal(released.seat.key, ultraKey);
-    live.store.recordCooldown(ultraPool, now + 100, 0);
-  }
+  const input = { ...request, seats: [neon, opus] };
+  const chain = await router.route({ ...input, seatFallbacks: { [neonKey]: [ultra, other] }, excludeVendor: "anthropic" });
+  assert.equal(chain.seat.key, otherKey);
+  assertHidden(chain, ultraKey);
+  assert.equal(chain.quota.byPool[ultraPool]?.retryAfterAt, now + 100);
+  const blocked = await router.route(input);
+  assert.equal(blocked.seat.key, opusKey);
+  assert.equal(blocked.steps[0].status, "skipped");
+  assertHidden(blocked, ultraKey);
+  live.store.clearCooldown(ultraPool);
+  const released = await router.route({ ...input, excludeVendor: "anthropic" });
+  assert.equal(released.seat.key, ultraKey);
 });
 
 test("a standby may be excluded by key, vendor, effort, duplicate key, or its own exhaustion", async () => {
@@ -189,19 +185,17 @@ test("a standby may be excluded by key, vendor, effort, duplicate key, or its ow
   assert.equal((await router.route(base)).seat.key, ultraKey);
 });
 
-test("review skips a standby from the same vendor as an unrelated wave author in both routing modes", async () => {
+test("review skips a standby from the same vendor as an unrelated wave author", async () => {
   const router = createJevRouter(options());
   const input = {
     ...request, role: "review", seats: [neon, opus], quotaSnapshots: { [agyPool]: reading(0) },
     seatFallbacks: { [neonKey]: [ultra, { ...other, vendor: "alternate" }] },
   };
-  for (const tierPolicy of [undefined, DEFAULT_TIER_POLICY]) {
-    const authored = await router.route({ ...input, tierPolicy, waveAuthors: ["antigravity:gemini-4-carbon"] });
-    assert.deepEqual(authored.seatFallbacks?.map(({ to }) => to), [otherKey]);
-    assertHidden(authored, ultraKey);
-    const clear = await router.route({ ...input, tierPolicy, waveAuthors: ["codex:gpt-6.2-sol"] });
-    assert.deepEqual(clear.seatFallbacks?.map(({ to }) => to), [ultraKey]);
-  }
+  const authored = await router.route({ ...input, waveAuthors: ["antigravity:gemini-4-carbon"] });
+  assert.deepEqual(authored.seatFallbacks?.map(({ to }) => to), [otherKey]);
+  assertHidden(authored, ultraKey);
+  const clear = await router.route({ ...input, waveAuthors: ["codex:gpt-6.2-sol"] });
+  assert.deepEqual(clear.seatFallbacks?.map(({ to }) => to), [ultraKey]);
 });
 
 for (const customKeys of [false, true]) {
@@ -227,18 +221,16 @@ for (const customKeys of [false, true]) {
 
 test("a stand-in that runs another model does not make its primary a wave author", async () => {
   const solStandIn = { ...sol, key: "sol-stand-in" };
-  for (const tierPolicy of [undefined, { mainTier: { primary: [neon, opus] } }]) {
-    const router = createJevRouter(options());
-    const input = {
-      ...request, role: "review", tierPolicy, seats: [neon, opus], quotaSnapshots: {}, waveAuthors: [opusKey],
-      seatFallbacks: { [neonKey]: [ultra, opus, solStandIn] },
-    };
-    for (let turn = 0; turn < 4; turn++) assert.equal((await router.route(input)).seat.key, neonKey);
-    const swapped = await router.route({
-      ...input, quotaSnapshots: { [agyPool]: reading(0), [ultraPool]: reading(0) },
-    });
-    assert.equal(swapped.seat.key, solStandIn.key);
-  }
+  const router = createJevRouter(options());
+  const input = {
+    ...request, role: "review", seats: [neon, opus], quotaSnapshots: {}, waveAuthors: [opusKey],
+    seatFallbacks: { [neonKey]: [ultra, opus, solStandIn] },
+  };
+  for (let turn = 0; turn < 4; turn++) assert.equal((await router.route(input)).seat.key, neonKey);
+  const swapped = await router.route({
+    ...input, quotaSnapshots: { [agyPool]: reading(0), [ultraPool]: reading(0) },
+  });
+  assert.equal(swapped.seat.key, solStandIn.key);
 });
 
 test("an author on another channel of the same model cannot review through a stand-in", async () => {
@@ -334,115 +326,32 @@ test("one parser rejects invalid fallback config at construction and per request
 });
 
 test("off and disabled live quota skip reads while shadow swaps only its live choice", async () => {
-  for (const tierPolicy of [undefined, { mainTier: { primary: [neon] } }]) {
-    const live = liveStore(cooling);
-    const router = createJevRouter({ ...options(), quotaStore: live.store });
-    const input = { ...request, tierPolicy };
-    const off = await router.route({ ...input, jevMode: "off" });
-    const disabled = await router.route({ ...input, liveQuota: false });
-    assert.equal(off.seat.key, neonKey);
-    assert.equal(disabled.seat.key, neonKey);
-    assert.equal(live.calls(), 0);
-    assert.ok(off.steps.every(({ name }) => name !== "seat-fallback"));
-    assert.equal(disabled.steps[0].status, "skipped");
-    const provided = await router.route({ ...input, liveQuota: false, quotaSnapshots: { [agyPool]: cooling } });
-    assert.equal(provided.quota.source, "provided");
-    assert.equal(provided.seat.key, ultraKey);
-    assert.equal(live.calls(), 0);
-    const shadow = await router.route({ ...input, jevMode: "shadow" });
-    assert.equal(live.calls(), 1);
-    assert.equal(shadow.seat.key, neonKey);
-    assert.equal(shadow.shadowChoice?.seat.key, ultraKey);
-    assert.equal(shadow.shadowChoice?.rule, "seat-fallback");
-    assert.equal(shadow.shadowChoice?.steps[0].status, "applied");
-    assertHidden(shadow, ultraKey);
-    live.store.recordCooldown(ultraPool, now + 100);
-    const unconfigured = createJevRouter({ ...options(), quotaStore: live.store, seatFallbacks: undefined });
-    assert.deepEqual(await router.route({ ...input, jevMode: "off" }), await unconfigured.route({ ...input, jevMode: "off" }));
-  }
-});
-
-test("fixed-tier audit starts with the chosen fallback cause", async () => {
-  const decision = await routeTask({
-    ...request, role: "custom", tierPolicy: DEFAULT_TIER_POLICY, quotaSnapshots: { [agyPool]: reading(0.03) },
-  }, options());
-  assert.equal(decision.tierUsed, "fixed");
-  assert.ok(decision.reason?.startsWith(`降级补位（${neonKey} 剩余 3% → ${ultraKey}）`));
-});
-
-test("two-tier swaps primary, backend fallback and backend primary in place", async () => {
-  const input = { ...request, tierPolicy: DEFAULT_TIER_POLICY, quotaSnapshots: { [agyPool]: cooling }, excludeSeat: opusKey };
-  const main = await routeTask(input, options("frontend"));
-  assert.deepEqual([main.tierUsed, main.seat.key], ["main", ultraKey]);
-  assert.ok(main.reason?.startsWith(`降级补位（${neonKey} 冷却中 → ${ultraKey}）`));
-
-  const backend = await routeTask({
-    ...input, quotaSnapshots: { ...input.quotaSnapshots, "openai-codex": reading(0.2) }, excludeSeat: undefined,
-  }, options("backend"));
-  assert.deepEqual([backend.rule, backend.seat.key], ["backend-fallback", ultraKey]);
-  assert.deepEqual(backend.seatFallbacks?.map(({ from }) => from), [neonKey]);
-  assert.equal(backend.candidates.filter(({ seat }) => seat.key === ultraKey).length, 1);
-
-  const solStandby = { agent: "pi", model: "alternate/gpt-6.2-sol" };
-  const replaced = await routeTask({
-    ...input, excludeSeat: undefined, quotaSnapshots: { "openai-codex": reading(0.05) },
-    seatFallbacks: { [solKey]: solStandby },
-  }, options("backend"));
-  assert.deepEqual([replaced.rule, replaced.seat.key], ["pure-backend", seatKey(solStandby)]);
-});
-
-test("light slots swap and main slots have first claim on a shared standby", async () => {
-  const tierPolicy: TierPolicy = {
-    mainTier: { primary: [neon, opus], backendFallback: neon },
-    lightTier: [hydrogen], uncensoredFallback: [other],
-  };
-  const input = {
-    ...request, role: "feature", tierPolicy, quotaSnapshots: { [agyPool]: reading(0.05) },
-    seatFallbacks: { [neonKey]: ultra, [hydrogenKey]: [ultra, ultraHydrogen], [otherKey]: ultra },
-  };
-  const decision = await routeTask(input, options("frontend", "scoped"));
-  assert.deepEqual([decision.tierUsed, decision.seat.key], ["light", ultraHydrogenKey]);
-  assert.deepEqual(decision.seatFallbacks?.map(({ from, to }) => [from, to]), [
-    [neonKey, ultraKey], [hydrogenKey, ultraHydrogenKey],
-  ]);
-  assert.equal(decision.seatFallback?.from, hydrogenKey);
-  assert.ok(decision.summary.includes(ultraKey) && decision.summary.includes(ultraHydrogenKey));
-  const policy = parseTierPolicy(tierPolicy, DEFAULT_CATALOG);
-  const result = applyTierSeatFallbacks(policy, {
-    config: parseSeatFallbacks(input.seatFallbacks), catalog: DEFAULT_CATALOG, quotaPolicy: DEFAULT_QUOTA_POLICY,
-    quota: decision.quota, now, request: input,
-  });
-  assert.strictEqual(result.policy.primary[0], result.policy.backendFallback);
-  assert.strictEqual(result.policy.uncensored, policy.uncensored);
+  const live = liveStore(cooling);
+  const router = createJevRouter({ ...options(), quotaStore: live.store });
+  const off = await router.route({ ...request, jevMode: "off" });
+  const disabled = await router.route({ ...request, liveQuota: false });
+  assert.equal(off.seat.key, neonKey);
+  assert.equal(disabled.seat.key, neonKey);
+  assert.equal(live.calls(), 0);
+  assert.ok(off.steps.every(({ name }) => name !== "seat-fallback"));
+  assert.equal(disabled.steps[0].status, "skipped");
+  const provided = await router.route({ ...request, liveQuota: false, quotaSnapshots: { [agyPool]: cooling } });
+  assert.equal(provided.quota.source, "provided");
+  assert.equal(provided.seat.key, ultraKey);
+  assert.equal(live.calls(), 0);
+  const shadow = await router.route({ ...request, jevMode: "shadow" });
+  assert.equal(live.calls(), 1);
+  assert.equal(shadow.seat.key, neonKey);
+  assert.equal(shadow.shadowChoice?.seat.key, ultraKey);
+  assert.equal(shadow.shadowChoice?.rule, "seat-fallback");
+  assert.equal(shadow.shadowChoice?.steps[0].status, "applied");
+  assertHidden(shadow, ultraKey);
+  live.store.recordCooldown(ultraPool, now + 100);
+  const unconfigured = createJevRouter({ ...options(), quotaStore: live.store, seatFallbacks: undefined });
+  assert.deepEqual(await router.route({ ...request, jevMode: "off" }), await unconfigured.route({ ...request, jevMode: "off" }));
 });
 
 test("Ultra seats infer a subscription even when there is no catalog entry", () => {
   assert.equal(inferBillingModel(ultra), "subscription");
   assert.equal(inferBillingModel({ ...ultra, model: "unknown-provider/unknown-model" }), "payg");
-});
-
-test("tier review recognizes custom standby authors after the primary recovers", async () => {
-  const primary = { ...neon, key: "primary" };
-  const standby = { ...ultra, key: "standby" };
-  const router = createJevRouter({ ...options(), seatFallbacks: { [primary.key]: standby } });
-  const input = {
-    ...request, role: "review", tierPolicy: { mainTier: { primary: [primary, opus] } },
-    quotaSnapshots: { [agyPool]: reading(1) },
-  } satisfies RouteRequest;
-  const decision = await router.route({ ...input, waveAuthors: [standby.key] });
-  assert.equal(decision.seat.key, opusKey);
-  assert.deepEqual(decision.steps.find(({ name }) => name === "avoid-wave-authors")?.removed, [primary.key]);
-  assertHidden(decision, standby.key);
-  const control = await router.route({ ...input, waveAuthors: [opusKey] });
-  assert.equal(control.seat.key, primary.key);
-});
-
-test("a swap outside the picked tier slot is recorded without attributing it to the winner", async () => {
-  const decision = await routeTask({
-    ...request, tierPolicy: DEFAULT_TIER_POLICY, quotaSnapshots: { [agyPool]: reading(0.05), "openai-codex": reading(1) },
-  }, options("backend"));
-  assert.equal(decision.seat.key, solKey);
-  assert.equal(decision.seatFallback, null);
-  assert.deepEqual(decision.seatFallbacks?.map(({ to }) => to), [ultraKey]);
-  assert.equal(decision.steps[0].status, "applied");
 });

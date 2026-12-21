@@ -2,8 +2,6 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { DEFAULT_CATALOG } from "./catalog.ts";
 import { planFailoverHop } from "./failover-plan.ts";
-import { createJevRouter } from "./router.ts";
-import { choice } from "./test-fixtures.ts";
 import { DEFAULT_TIER_POLICY, parseTierPolicy } from "./tier-policy.ts";
 
 const policy = parseTierPolicy(DEFAULT_TIER_POLICY, DEFAULT_CATALOG);
@@ -62,28 +60,6 @@ test("a non-backend cloud hop includes a backend fallback outside primary", () =
     chain: [neon],
   });
 });
-
-for (const [label, role, kind, plan] of [
-  ["review hop one", "review", "review", planFailoverHop({ ...refusal, tried: [neon] })],
-  ["unavailable Neon", "feature", "backend", planFailoverHop({
-    ...refusal, tried: [sol], pureBackend: true, unavailable: [neon],
-  })],
-] as const) {
-  test(`routing the cloud plan for ${label} picks the first remaining seat`, async () => {
-    assert.equal(plan.action, "failover_cloud");
-    assert.equal(plan.chain[0], opus);
-    const router = createJevRouter({
-      judges: [], quotaAdapters: [],
-      judgeClient: { async decide() {
-        return { answers: { kind: choice(kind), difficulty: choice("substantial") }, ms: 1, attempts: [] };
-      } },
-    });
-    const decision = await router.route({
-      brief: "Continue the task", role, tierPolicy: DEFAULT_TIER_POLICY, quotaSnapshots: {}, ...plan.route,
-    });
-    assert.equal(decision.seat.key, opus);
-  });
-}
 
 test("cloud hop two stably prefers new vendors and keeps remaining tried vendors in the chain", () => {
   const alternateOpenAI = { key: "openai-backup", agent: "codex", model: "gpt-6.3-astra" };

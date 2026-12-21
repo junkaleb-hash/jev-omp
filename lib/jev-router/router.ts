@@ -4,22 +4,16 @@ import { ChainJudgeClient } from "./client.ts";
 import type { ChoiceQuestion, ClientOptions, JudgeCall, JudgeClient } from "./client.ts";
 import { publicJudgeUrl, redactSecrets, resolveJudgeConfig } from "./config.ts";
 import type { JudgeConfigOptions, ResolvedJudgeConfig } from "./config.ts";
-import { fixedTierAudit } from "./copy-zh.ts";
 import { MemoryLedger } from "./ledger.ts";
 import type { TurnLedger } from "./ledger.ts";
 import { DEFAULT_QUOTA_POLICY, QuotaStore, copyQuotaSnapshot, createDefaultQuotaAdapters, isQuotaSnapshot } from "./quota/index.ts";
 import type { DefaultQuotaAdapterOptions, QuotaPolicy, QuotaSourceAdapter, QuotaStoreOptions, RateLimitHeaderAdapter } from "./quota/index.ts";
 import { DEFAULT_RANKING_POLICY, filterCandidates, rankCandidates } from "./ranker.ts";
 import type { RankOptions } from "./ranker.ts";
-import {
-  applySeatFallbacks, applyTierSeatFallbacks, fallbackQuotaPools, parseSeatFallbacks, withSeatFallbackTrace,
-} from "./seat-fallback.ts";
-import { parseTierPolicy } from "./tier-policy.ts";
-import { finishTierSelection, selectTier, tierUniverse } from "./tier-select.ts";
-import type { TierAssessment } from "./tier-select.ts";
+import { applySeatFallbacks, fallbackQuotaPools, parseSeatFallbacks, withSeatFallbackTrace } from "./seat-fallback.ts";
 import type {
-  Catalog, ClassificationPolicy, DecisionDetails, DecisionState, JevMode, NormalizedSeat, RankingPolicy, ResolvedTierPolicy,
-  RouteDecision, RouteRequest, RouteRule, RouterHealth, SeatFallbackMap, SeatSpec, ShadowChoice,
+  Catalog, ClassificationPolicy, DecisionDetails, DecisionState, JevMode, NormalizedSeat, RankingPolicy,
+  RouteDecision, RouteRequest, RouteRule, RouterHealth, SeatFallbackMap, ShadowChoice,
 } from "./types.ts";
 
 export interface JevRouterOptions extends JudgeConfigOptions, ClientOptions {
@@ -39,6 +33,7 @@ export interface JevRouterOptions extends JudgeConfigOptions, ClientOptions {
 }
 
 type FallbackConfig = ReturnType<typeof parseSeatFallbacks>;
+type Assessment = Pick<DecisionDetails, "kind" | "kindDistribution" | "difficulty" | "classification"> & DecisionState;
 
 function routeMode(request: RouteRequest): JevMode {
   const mode = request.jevMode ?? "on";
@@ -110,18 +105,7 @@ export class JevRouter {
 
   async route(request: RouteRequest): Promise<RouteDecision> {
     if (typeof request.brief !== "string") throw new Error("The task brief must be a string.");
-    const config = this.fallbackConfig(request);
-    const policy = request.tierPolicy === undefined ? undefined : parseTierPolicy(request.tierPolicy, this.catalog);
-    if (policy && request.role !== undefined && policy.tierRoles.has(request.role)) return this.routeTier(request, policy, config);
-    const decision = await this.routeClassic(request, config);
-    if (!policy) return decision;
-    const { seat, effort, seatFallbacks, shadowChoice } = decision;
-    return {
-      ...decision, ...fixedTierAudit(seat, effort, seatFallbacks),
-      shadowChoice: shadowChoice && {
-        ...shadowChoice, ...fixedTierAudit(shadowChoice.seat, shadowChoice.effort, shadowChoice.seatFallbacks),
-      },
-    };
+    return this.routeClassic(request, this.fallbackConfig(request));
   }
 
   private fallbackConfig(request: RouteRequest): FallbackConfig {
@@ -130,40 +114,6 @@ export class JevRouter {
     if (seatFallbacks === undefined && seatFallbackThreshold === undefined) return defaults;
     const parsed = parseSeatFallbacks(seatFallbacks, seatFallbackThreshold === undefined ? defaults.threshold : seatFallbackThreshold);
     return seatFallbacks === undefined ? { ...parsed, chains: defaults.chains } : parsed;
-  }
-
-  private async routeTier(request: RouteRequest, policy: ResolvedTierPolicy, config: FallbackConfig): Promise<RouteDecision> {
-    const seats = tierUniverse(policy);
-    const { effort } = request;
-    if (effort !== undefined && !seats.some((seat) => seat.efforts.includes(effort))) throw new Error("Requested effort is not allowed by any seat.");
-    const jevMode = routeMode(request);
-    const fallbackPools = jevMode === "off" ? [] : fallbackQuotaPools(seats, config);
-    const quota = await this.routeQuota(request, [...seats.map(({ quotaPool }) => quotaPool), ...fallbackPools], jevMode !== "off");
-    const now = request.now ?? Date.now();
-    const choose = (assessment: TierAssessment, fallback?: ReturnType<typeof applyTierSeatFallbacks>) => {
-      const selection = selectTier({
-        policy: fallback?.policy ?? policy, request: fallback ? { ...request, waveAuthors: fallback.waveAuthors } : request,
-        quota, now, assessment, catalog: this.catalog, quotaPolicy: this.quotaPolicy, authorSeats: fallback?.authorSeats,
-      });
-      const picked = selection.rule === "quota" ? this.ledger.pick(
-        `${request.ledgerKey ?? "tier"}:${selection.tierUsed}`, selection.finalists.map(({ seat }) => seat.key),
-        selection.finalists.map(({ quota }) => quota.pace), { persist: jevMode === "on" && request.persist !== false },
-      ) : undefined;
-      const choice = finishTierSelection(selection, picked, fallback?.applications);
-      return fallback ? withSeatFallbackTrace(choice, tierUniverse(fallback.policy), fallback.applications) : choice;
-    };
-    const staticChoice = jevMode === "on" ? null : choose({
-      source: jevMode === "shadow" ? "shadow" : "static", degraded: false, degradedReasons: [],
-      kind: null, kindDistribution: null, difficulty: null,
-      classification: { judgeUsed: null, judgeModel: null, latencyMs: 0, attempts: [] },
-    });
-    if (staticChoice && jevMode === "off") return { ...staticChoice, jevMode, shadowChoice: null };
-    const fallback = fallbackPools.length ? applyTierSeatFallbacks(policy, {
-      config, catalog: this.catalog, quotaPolicy: this.quotaPolicy, quota, now, request,
-    }) : undefined;
-    const questions = buildClassificationQuestions({ needKind: true, needDifficulty: true, catalog: this.catalog });
-    const live = choose(await this.assess(request, questions), fallback);
-    return staticChoice ? { ...staticChoice, jevMode, shadowChoice: live } : { ...live, jevMode, shadowChoice: null };
   }
 
   private async routeClassic(request: RouteRequest, config: FallbackConfig): Promise<RouteDecision> {
@@ -245,7 +195,7 @@ export class JevRouter {
     return { source: "store", byPool: snapshots };
   }
 
-  private async assess(request: RouteRequest, questions: ReturnType<typeof buildClassificationQuestions>): Promise<TierAssessment> {
+  private async assess(request: RouteRequest, questions: ReturnType<typeof buildClassificationQuestions>): Promise<Assessment> {
     const call = await this.classify(request, questions);
     const kind = choiceOutcome(call, questions, "kind", this.classificationPolicy);
     const difficulty = choiceOutcome(call, questions, "difficulty", this.classificationPolicy);

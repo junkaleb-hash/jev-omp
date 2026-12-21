@@ -108,30 +108,25 @@ export interface RankingPolicy {
 
 export type JevMode = "on" | "off" | "shadow";
 
-export type TierName = "light" | "main" | "uncensored-fallback" | "fixed";
-
+/** The seat order `failover-plan` walks: cloud hops through the main tier, then the uncensored seats. */
 export interface TierPolicy {
   mainTier: {
-    /** Seats in the main tier's default quota-balancing group. */
+    /** Cloud seats in failover order. */
     primary: readonly SeatSpec[];
-    /** Preferred main-tier seat for pure backend work. Tight quota defers to an eligible replacement. */
+    /** Tried first when the work is pure backend. */
     backendPrimary?: SeatSpec;
-    /** Tried before the primary list when the preferred pure backend seat is bypassed. */
+    /** Tried right after the backend primary when the work is pure backend. */
     backendFallback?: SeatSpec;
   };
-  /** Seats available to eligible roles for trivial or scoped work. */
+  /** Extra seats whose vendors are known to the second hop. They are never offered as a hop. */
   lightTier?: readonly SeatSpec[];
   /** Seats considered in order on the third retry after a refusal. */
   uncensoredFallback?: readonly SeatSpec[];
-  /** A fresh quota window at or below this remaining share makes the pool tight. Defaults to 0.15. */
+  /** Accepted for older policies and checked, but unused. */
   reservationFloor?: number;
-  /**
-   * Minimum share for pure backend routing. Defaults to 0.80.
-   * Requires backend as the accepted kind, except that bugfixes may use the combined backend and debug share.
-   * A frontend share of 0.15 or more disqualifies either path.
-   */
+  /** Accepted for older policies and checked, but unused. */
   pureBackendThreshold?: number;
-  // Roles that inherit the tier logic. Default DEFAULT_TIER_ROLES.
+  /** Accepted for older policies and checked, but unused. */
   tierRoles?: readonly string[];
 }
 
@@ -141,27 +136,13 @@ export interface ResolvedTierPolicy {
   backendFallback: NormalizedSeat | null;
   light: readonly NormalizedSeat[];
   uncensored: readonly NormalizedSeat[];
-  reservationFloor: number;
-  pureBackendThreshold: number;
-  tierRoles: ReadonlySet<string>;
-}
-
-// Audit fields a tier-aware decision carries. Absent when the request had no tier policy.
-export interface TierAudit {
-  tierUsed: TierName;
-  pureBackend: boolean;
-  solTightFallback: boolean;
-  // One plain Chinese line that explains the pick.
-  reason: string;
 }
 
 export interface RouteRequest {
   brief: string;
-  /** At least one seat is required unless the role is listed in the supplied tier policy. */
+  /** At least one seat is required. */
   seats?: readonly SeatSpec[];
   role?: string;
-  /** Enables tiered routing for the roles listed in the policy. Other requests use the caller's seats. */
-  tierPolicy?: TierPolicy;
   jevMode?: JevMode;
   seatFallbacks?: SeatFallbackMap;
   seatFallbackThreshold?: number;
@@ -169,9 +150,9 @@ export interface RouteRequest {
   excludeVendor?: string | readonly string[];
   crossVendorJudge?: boolean;
   failover?: boolean;
-  /** Soft preference for seat-list routing: avoids these model families unless only they remain. Tiered roles ignore it. */
+  /** Soft preference: avoids these model families unless only they remain. */
   avoidModelFamily?: string | readonly string[];
-  /** Soft preference for seat-list routing: rotates across model families between calls. Tiered roles ignore it. */
+  /** Soft preference: rotates across model families between calls. */
   diversifyFamily?: boolean;
   waveAuthors?: readonly string[];
   effort?: string;
@@ -227,11 +208,7 @@ export type RouteRule =
   | "price"
   | "model-family"
   | "quota"
-  | "order"
-  | "hard-unavailable"
-  | "pure-backend"
-  | "backend-fallback"
-  | "highest-remaining";
+  | "order";
 export interface RouteClassification {
   kind?: QuestionOutcome;
   difficulty?: QuestionOutcome;
@@ -242,7 +219,7 @@ export interface RouteClassification {
   cost?: number;
 }
 
-export interface DecisionDetails extends Partial<TierAudit> {
+export interface DecisionDetails {
   seat: NormalizedSeat;
   effort: string | null;
   allowedEfforts: readonly string[];
