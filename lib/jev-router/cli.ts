@@ -1,8 +1,8 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { adviseMode, pickSeat } from "./advice.ts";
-import type { PickSeat } from "./advice.ts";
+import { adviseMode, adviseTier, pickSeat, pickTierSeat } from "./advice.ts";
+import type { PickSeat, TierSeats } from "./advice.ts";
 import { runJudgeReceiptCommand } from "./cli-judge-receipt.ts";
 import { defaultConfigPath, writeSampleConfig } from "./config.ts";
 import type { Env } from "./config.ts";
@@ -12,8 +12,9 @@ import type { JevMode, SeatSpec } from "./types.ts";
 
 const usage = [
   "jev-route route --brief <text> [--brief-file <path>] --seats <json|file> [--role <name>] [--effort <level>] [--exclude-seat <key,...>] [--exclude-vendor <vendor,...>] [--timeout-ms <ms>] [--jev <on|off|shadow>] [--config <path>] [--no-live-quota] [--no-log] [--json]",
-  "jev-route pick --brief <text> [--brief-file <path>] --seats <json|file> [--timeout-ms <ms>] [--config <path>] [--json]",
+  "jev-route pick --brief <text> [--brief-file <path>] (--seats <json|file> | --tiers <json|file> [--tier <name>]) [--timeout-ms <ms>] [--config <path>] [--json]",
   "jev-route mode --brief <text> [--brief-file <path>] [--timeout-ms <ms>] [--config <path>] [--json]",
+  "jev-route tier --brief <text> [--brief-file <path>] [--timeout-ms <ms>] [--config <path>] [--json]",
   "jev-route judge-receipt [--input <path|->] [--config <path>] [--timeout-ms <ms>]",
   "jev-route quota [--providers <comma-separated>] [--refresh] [--json]",
   "jev-route health [--config <path>] [--json]",
@@ -22,8 +23,9 @@ const usage = [
 
 const flagSets: Record<string, { value: string[]; boolean: string[] }> = {
   route: { value: ["brief", "brief-file", "seats", "role", "effort", "exclude-seat", "exclude-vendor", "timeout-ms", "jev", "config"], boolean: ["no-live-quota", "no-log", "json"] },
-  pick: { value: ["brief", "brief-file", "seats", "timeout-ms", "config"], boolean: ["json"] },
+  pick: { value: ["brief", "brief-file", "seats", "tiers", "tier", "timeout-ms", "config"], boolean: ["json"] },
   mode: { value: ["brief", "brief-file", "timeout-ms", "config"], boolean: ["json"] },
+  tier: { value: ["brief", "brief-file", "timeout-ms", "config"], boolean: ["json"] },
   "judge-receipt": { value: ["input", "config", "timeout-ms"], boolean: [] },
   quota: { value: ["providers"], boolean: ["refresh", "json"] },
   health: { value: ["config"], boolean: ["json"] },
@@ -52,14 +54,17 @@ function parseFlags(command: string, args: readonly string[]): { values: Record<
   return { values, flags };
 }
 
+function readJsonFlag(name: string, input: string, opener: string, shape: string): unknown {
+  try {
+    return JSON.parse(input.trimStart().startsWith(opener) ? input : readFileSync(input, "utf8"));
+  } catch {
+    throw new Error(`--${name} must contain ${shape} or name a readable JSON file.`);
+  }
+}
+
 function readSeats(input: string | undefined): SeatSpec[] {
   if (!input) throw new Error("--seats is required.");
-  let data;
-  try {
-    data = JSON.parse(input.trimStart().startsWith("[") ? input : readFileSync(input, "utf8"));
-  } catch {
-    throw new Error("--seats must contain a JSON array or name a readable JSON file.");
-  }
+  const data = readJsonFlag("seats", input, "[", "a JSON array");
   if (!Array.isArray(data)) throw new Error("--seats must contain a JSON array.");
   return data;
 }
@@ -80,6 +85,8 @@ const inputErrors = new Set([
   "Seat effort must be a string.",
   "Requested effort is not allowed by any seat.", "Requested effort is not allowed by any eligible seat.",
   "Turn ledger is busy.",
+  "Tiers must be an object that maps tier names to seat lists.", "Each tier needs at least one seat.",
+  "The requested tier must name one of the tiers.", "Tiers need explore and complex seats unless a tier is requested.",
 ]);
 
 export interface CliIO {
@@ -117,14 +124,21 @@ export async function runCli(args: readonly string[], io: CliIO = {}): Promise<n
     }
   }
   const stateDir = join(env.XDG_STATE_HOME || join(env.HOME || homedir(), ".local", "state"), "jev");
-  if (command === "pick" || command === "mode") {
+  if (command === "pick" || command === "mode" || command === "tier") {
     const timeoutMs = values["timeout-ms"] === undefined ? undefined : Number(values["timeout-ms"]);
     let brief: string;
     let seats: PickSeat[] = [];
+    let tiers: TierSeats | undefined;
     try {
       if (timeoutMs !== undefined && (!Number.isFinite(timeoutMs) || timeoutMs <= 0)) throw new Error("--timeout-ms must be a positive number.");
       brief = readBrief(values.brief, values["brief-file"]);
-      if (command === "pick") seats = readSeats(values.seats) as PickSeat[];
+      if (command === "pick") {
+        if (values.seats !== undefined && values.tiers !== undefined) throw new Error("Pass either --seats or --tiers.");
+        if (values.tier !== undefined && values.tiers === undefined) throw new Error("--tier requires --tiers.");
+        if (values.tiers !== undefined) tiers = readJsonFlag("tiers", values.tiers, "{", "a JSON object") as TierSeats;
+        else if (values.seats !== undefined) seats = readSeats(values.seats) as PickSeat[];
+        else throw new Error("--seats or --tiers is required.");
+      }
     } catch (error) {
       err((error as Error).message);
       return 1;
@@ -136,10 +150,17 @@ export async function runCli(args: readonly string[], io: CliIO = {}): Promise<n
         defaultQuotaOptions: { orcaAccounts: true }, ledger: new FileLedger(join(stateDir, "turns.json")),
       });
       const request = { brief, timeoutMs };
-      const advice = command === "pick" ? await pickSeat(router, seats, request) : await adviseMode(router, request);
+      const advice = command === "mode" ? await adviseMode(router, request)
+        : command === "tier" ? await adviseTier(router, request)
+        : tiers ? await pickTierSeat(router, tiers, { ...request, tier: values.tier })
+        : await pickSeat(router, seats, request);
       if (flags.has("json")) out(JSON.stringify(advice));
       else if ("mode" in advice) out(`${advice.mode}: ${advice.reason}`);
-      else out(advice.index === null ? `No pick: ${advice.reason}` : `Seat ${advice.index}`);
+      else if (!("index" in advice)) out(`${advice.tier}: ${advice.reason}`);
+      else {
+        const tier = "tier" in advice && advice.tier !== null ? ` (${advice.tier})` : "";
+        out(advice.index === null ? `No pick${tier}: ${advice.reason}` : `Seat ${advice.index}${tier}`);
+      }
       return 0;
     } catch (error) {
       const message = (error as Error).message;

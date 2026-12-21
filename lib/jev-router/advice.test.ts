@@ -675,7 +675,7 @@ test("CLI pick and mode support JSON, text, --brief-file, --seats file, --timeou
 
   // Validation and malformed input errors
   for (const [args, pattern] of [
-    [["pick", "--brief", "Task"], /--seats is required\./],
+    [["pick", "--brief", "Task"], /--seats or --tiers is required\./],
     [["pick", "--brief", "Task", "--seats", "{bad"], /--seats must contain a JSON array/],
     [["pick", "--brief", "Task", "--seats", badSeatsPath], /--seats must contain a JSON array\./],
     [["pick", "--brief", "Task", "--seats", "[]"], /At least one seat is required\./],
@@ -693,6 +693,89 @@ test("CLI pick and mode support JSON, text, --brief-file, --seats file, --timeou
     assert.deepEqual(res.out, []);
     assert.match(res.errors[0] ?? "", pattern);
     assert.doesNotMatch(res.errors.join("\n"), /fixture-judge-secret/);
+  }
+});
+
+test("CLI tier and pick --tiers keep the pick inside one tier, report a spent tier, and reject malformed tier input", async (t) => {
+  const dir = fixtureDir(t);
+  const stateDir = join(dir, "state");
+  const configPath = join(dir, "config.json");
+  const tiersPath = join(dir, "tiers.json");
+  const arrayPath = join(dir, "array.json");
+  const env = { HOME: dir, XDG_CONFIG_HOME: join(dir, "config"), XDG_STATE_HOME: stateDir };
+  writeFileSync(configPath, JSON.stringify({ judges: [endpoint] }));
+  writeFileSync(tiersPath, JSON.stringify(directTiers));
+  writeFileSync(arrayPath, JSON.stringify([emberSeat]));
+  const weekly = (remaining: number): QuotaSnapshot =>
+    ({ fetchedAt: Date.now(), windows: [{ id: "weekly", remaining, durationMs: 7 * DAY, resetsAt: Date.now() + 3 * DAY }] });
+  writeQuotaCache(stateDir, { commandcode: weekly(0.6), anthropic: weekly(1), "antigravity-cli": weekly(1) });
+
+  let tierReply = choice("explore");
+  const fetchMock = mock.method(globalThis, "fetch", async (_url: unknown, init?: RequestInit) => {
+    const { questions } = JSON.parse(String(init?.body ?? "{}"));
+    return Response.json({ answers: questions.tier ? { tier: tierReply } : { kind: choice("research") } });
+  });
+  t.after(() => fetchMock.mock.restore());
+  const run = async (...args: string[]) => {
+    const out: string[] = [];
+    const errors: string[] = [];
+    const code = await runCli(args, { env, stdout: (text) => out.push(text), stderr: (text) => errors.push(text) });
+    return { code, out, errors };
+  };
+  const json = async (...args: string[]) => {
+    const result = await run(...args, "--config", configPath, "--json");
+    assert.equal(result.code, 0, result.errors.join("\n"));
+    return JSON.parse(result.out[0]);
+  };
+
+  assert.match((await run("--help")).out[0], /jev-route tier --brief/);
+
+  assert.equal((await json("tier", "--brief", "Survey the repo")).tier, "explore");
+  tierReply = choice("complex");
+  assert.equal((await json("tier", "--brief", "Fix the parser")).tier, "complex");
+  assert.match((await run("tier", "--brief", "Fix the parser", "--config", configPath)).out[0], /^complex: /);
+  const missingKey = await run("tier", "--brief", "Anything", "--json");
+  assert.deepEqual(JSON.parse(missingKey.out[0]), { tier: "unknown", reason: "no_judgement", detail: "missing_api_key" });
+
+  // The judge says complex, but a requested tier wins and the pick stays inside it.
+  const explore = await json("pick", "--brief", "Fix the parser", "--tiers", tiersPath, "--tier", "explore");
+  assert.ok(explore.tier === "explore" && [0, 1].includes(explore.index), JSON.stringify(explore));
+  const complex = await json("pick", "--brief", "Survey the repo", "--tiers", JSON.stringify(directTiers), "--tier", "complex");
+  assert.ok(complex.tier === "complex" && [0, 1].includes(complex.index), JSON.stringify(complex));
+  tierReply = choice("explore");
+  const judged = await json("pick", "--brief", "Survey the repo", "--tiers", tiersPath);
+  assert.ok(judged.tier === "explore" && [0, 1].includes(judged.index), JSON.stringify(judged));
+  assert.match((await run("pick", "--brief", "Survey the repo", "--tiers", tiersPath, "--config", configPath)).out[0], /^Seat [01] \(explore\)$/);
+
+  // Command Code is spent while Neon and Opus are full: the explore tier still reports quota_exhausted.
+  writeQuotaCache(stateDir, { commandcode: weekly(0), anthropic: weekly(1), "antigravity-cli": weekly(1) });
+  const spent = { tier: "explore", index: null, reason: "quota_exhausted" };
+  assert.deepEqual(await json("pick", "--brief", "Survey the repo", "--tiers", tiersPath, "--tier", "explore"), spent);
+  assert.deepEqual(await json("pick", "--brief", "Survey the repo", "--tiers", tiersPath), spent);
+  assert.equal((await run("pick", "--brief", "Survey", "--tiers", tiersPath, "--tier", "explore", "--config", configPath)).out[0],
+    "No pick (explore): quota_exhausted");
+
+  const seatsJson = JSON.stringify([opusSeat]);
+  for (const [args, pattern] of [
+    [["pick", "--brief", "Task", "--seats", seatsJson, "--tiers", tiersPath], /Pass either --seats or --tiers\./],
+    [["pick", "--brief", "Task", "--seats", seatsJson, "--tier", "explore"], /--tier requires --tiers\./],
+    [["pick", "--brief", "Task", "--tier", "explore"], /--tier requires --tiers\./],
+    [["pick", "--brief", "Task", "--tiers", "{bad"], /--tiers must contain a JSON object or name a readable JSON file\./],
+    [["pick", "--brief", "Task", "--tiers", "[]"], /--tiers must contain a JSON object or name a readable JSON file\./],
+    [["pick", "--brief", "Task", "--tiers", arrayPath], /Tiers must be an object that maps tier names to seat lists\./],
+    [["pick", "--brief", "Task", "--tiers", "{}"], /Tiers must be an object that maps tier names to seat lists\./],
+    [["pick", "--brief", "Task", "--tiers", JSON.stringify({ ...directTiers, complex: [] }), "--tier", "explore"], /Each tier needs at least one seat\./],
+    [["pick", "--brief", "Task", "--tiers", tiersPath, "--tier", "review"], /The requested tier must name one of the tiers\./],
+    [["pick", "--brief", "Task", "--tiers", tiersPath, "--tier", ""], /The requested tier must name one of the tiers\./],
+    [["pick", "--brief", "Task", "--tiers", JSON.stringify({ explore: directTiers.explore })], /Tiers need explore and complex seats unless a tier is requested\./],
+    [["tier", "--brief", "Task", "--tiers", tiersPath], /Unknown option\./],
+    [["tier"], /--brief or --brief-file is required\./],
+  ] as const) {
+    const result = await run(...args, "--config", configPath);
+    assert.equal(result.code, 1, args.join(" "));
+    assert.deepEqual(result.out, []);
+    assert.match(result.errors[0] ?? "", pattern);
+    assert.doesNotMatch(result.errors.join("\n"), /fixture-judge-secret/);
   }
 });
 
