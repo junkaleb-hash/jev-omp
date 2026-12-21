@@ -450,6 +450,15 @@ test("the commandcode scheduler's exhausted-pool error falls back to opencode-go
   assert.deepEqual(h.providers, []);
 });
 
+test("a 429 on the Muse Ember seat hot-switches to opencode-go without a custom pi-fallback.json", async () => {
+  const ember = "commandcode/meta/muse-ember-1.1";
+  const h = setup({ current: ember, available: [...AVAILABLE, ember, GO_FLASH], replies: { [GO_FLASH]: answerReply("go") }, setModel: async () => true });
+  await runTurn(h, RATE_LIMITED);
+  assert.deepEqual(h.mock.refs(), [GO_FLASH]);
+  assert.deepEqual(h.switched, [{ provider: "opencode-go", id: "deepseek-v4.1-flash" }]);
+  assert.equal(traceOf(h)[0].data.switchedTo, GO_FLASH);
+});
+
 test("an explicit empty chain stops silently with only a trace entry", async () => {
   const h = setup({ current: SOL, setModel: async () => true });
   await runTurn(h, { body: "", outcome: "failed", error: "Codex usage limit reached, resets in 2h" });
