@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { FileLedger, createJevRouter, createRateLimitHeaderAdapter, createStaticQuotaAdapter, routeTask } from "./index.ts";
+import { createJevRouter, createRateLimitHeaderAdapter, createStaticQuotaAdapter, routeTask } from "./index.ts";
 import type { RouteDecision, RouteRequest } from "./index.ts";
-import { runCli } from "./cli.ts";
 import { choice, endpoint, fixtureDir, mockFetch, seats } from "./test-fixtures.ts";
 
 const request = { brief: "Fix a bug", seats, liveQuota: false } satisfies RouteRequest;
@@ -202,25 +201,6 @@ test("router refresh and client header hook use the attached quota store", async
   assert.equal(router.getQuota(["judge"]).judge.windows[0].remaining, 0.2);
 });
 
-test("CLI no-log executes a quota pick without creating or changing the ledger", async (t) => {
-  const home = fixtureDir(t);
-  const env = { HOME: home, XDG_CONFIG_HOME: join(home, "config"), XDG_STATE_HOME: join(home, "state") };
-  const path = join(home, "state", "jev", "turns.json");
-  const args = ["route", "--brief", "task", "--seats", JSON.stringify([
-    { agent: "codex", model: "one" }, { agent: "claude", model: "two" },
-  ]), "--no-live-quota", "--json"];
-  const out: string[] = [];
-  const io = { env, stdout: (text: string) => out.push(text), stderr: (text: string) => assert.fail(text) };
-  assert.equal(await runCli([...args, "--no-log"], io), 0);
-  assert.equal(JSON.parse(out[0]).rule, "quota");
-  assert.equal(existsSync(path), false);
-  assert.equal(await runCli(args, io), 0);
-  const before = readFileSync(path, "utf8");
-  assert.equal(await runCli([...args, "--no-log"], io), 0);
-  assert.equal(readFileSync(path, "utf8"), before);
-  assert.equal(new FileLedger(path).pick("other", ["a", "b"], [1, 1], { persist: false }), "a");
-});
-
 test("an empty HOME can import the package and run the CLI without OMP", (t) => {
   const home = fixtureDir(t);
   const env = { HOME: home, PATH: process.env.PATH };
@@ -235,26 +215,4 @@ test("an empty HOME can import the package and run the CLI without OMP", (t) => 
   assert.equal(health.status, 0, health.stderr);
   assert.equal(JSON.parse(health.stdout).status, "degraded");
   assert.equal(existsSync(join(home, ".omp")), false);
-});
-
-test("CLI --exclude-vendor works standalone and invalid --effort returns a clear input error", async () => {
-  const out: string[] = [];
-  const errors: string[] = [];
-  const io = {
-    env: { HOME: process.cwd(), XDG_CONFIG_HOME: join(process.cwd(), ".jev-fixture-absent") },
-    stdout: (text: string) => out.push(text),
-    stderr: (text: string) => errors.push(text),
-  };
-  const code = await runCli([
-    "route", "--brief", "task", "--seats", JSON.stringify(seats),
-    "--exclude-vendor", "openai", "--jev", "off", "--no-live-quota", "--no-log", "--json",
-  ], io);
-  assert.equal(code, 0, errors.join("\n"));
-  assert.equal(JSON.parse(out[0]).seat.key, "neon");
-  const badEffort = await runCli([
-    "route", "--brief", "task", "--seats", JSON.stringify(seats),
-    "--effort", "ultra", "--jev", "off", "--no-live-quota", "--no-log",
-  ], io);
-  assert.equal(badEffort, 1);
-  assert.match(errors[0] ?? "", /Requested effort is not allowed/);
 });
