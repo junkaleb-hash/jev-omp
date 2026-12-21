@@ -1,4 +1,5 @@
 import { resolveJudgeConfig } from "../config.ts";
+import type { JudgeConfigOptions } from "../config.ts";
 import { DAY, HOUR, getJson, liveReset, onHttpsHost, providerSignal, quotaError, reading, resolveKey, timeMs } from "./provider-io.ts";
 import type { KeyOptions } from "./provider-io.ts";
 import type { QuotaFetchContext, QuotaFetchError, QuotaSnapshot, QuotaSourceAdapter, QuotaWindow } from "./types.ts";
@@ -12,10 +13,9 @@ export interface CommandCodeAccountConfig {
   monthlyCap?: number;
 }
 
-export interface CommandCodeQuotaOptions extends KeyOptions {
+export interface CommandCodeQuotaOptions extends KeyOptions, JudgeConfigOptions {
   /** Accounts by quota pool name. Omit to use the Command Code judges from the Jev config. */
   accounts?: Readonly<Record<string, CommandCodeAccountConfig>>;
-  configPath?: string;
 }
 
 interface Account {
@@ -32,7 +32,7 @@ function accountsOf(options: CommandCodeQuotaOptions): Map<string, Account> {
         ?? (apiKeyCommand ? resolveKey(options, `!${apiKeyCommand.replace(/^!/, "")}`, signal) : undefined),
     }]));
   }
-  const { activeJudges } = resolveJudgeConfig({ configPath: options.configPath, env: options.env });
+  const { activeJudges } = resolveJudgeConfig(options);
   return new Map(activeJudges.filter(({ url }) => onHttpsHost(url, "commandcode.ai"))
     .map(({ name, url, apiKey }) => [name, { baseUrl: url, key: async () => apiKey }]));
 }

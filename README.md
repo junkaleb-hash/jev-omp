@@ -12,7 +12,7 @@
 
 [![OMP Extensions](https://img.shields.io/badge/OMP-oh--my--pi-18181B?style=flat-square&labelColor=27272A)](https://github.com/can1357/oh-my-pi)
 [![TypeSafe Jev](https://img.shields.io/badge/classifier-jev--1.14.0-059669?style=flat-square&labelColor=27272A)](https://typesafe.ai)
-[![Tests](https://img.shields.io/badge/tests-607_passing-0284C7?style=flat-square&labelColor=27272A)](package.json)
+[![Tests](https://img.shields.io/badge/tests-618_passing-0284C7?style=flat-square&labelColor=27272A)](package.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-B45309?style=flat-square&labelColor=27272A)](LICENSE)
 
 [Install](#install) · [How It Works](#how-it-works) · [Quota Balance](#quota-balance) · [Commands](#commands) · [pstack for OMP](https://github.com/junkaleb-hash/pstack-omp)
@@ -139,9 +139,9 @@ Requirements: **OMP**, **Bun**, and a configured provider serving Jev *(I call T
 3. **Adapt [`config/jev-subagent-pools.json`](config/jev-subagent-pools.json)** to your agents, models, and `allowedOmpProfiles`.
 4. **Restart OMP** and run `/jev-router status`. API keys come from OMP's model registry—no secrets live in this repository.
 
-## Standalone Advice: `pick` and `mode`
+## Standalone Advice: `pick`, `mode`, and `tier`
 
-`jev-route` works without OMP on Node 22.18 or later. It reads judges from `~/.config/jev/config.json` (`jev-route init-config` writes a sample). `pick` recommends one seat from your list and `mode` recommends how to run the task. Neither reads a profile or starts a worker.
+`jev-route` works without OMP on Node 22.18 or later. It reads judges from `~/.config/jev/config.json` (`jev-route init-config` writes a sample). `pick` recommends one seat from your list, `mode` recommends how to run the task, and `tier` says whether a direct worker only reads (`explore`) or also changes things (`complex`). None of them reads a profile or starts a worker.
 
 ```sh
 ln -s "$PWD/bin/jev-route.mjs" ~/.local/bin/jev-route
@@ -151,6 +151,11 @@ jev-route pick --brief "Add CSV export to the settings page" --json --seats '[
   {"agent":"antigravity","model":"gemini-4-neon"}
 ]'
 jev-route mode --brief "Sort these notes into one table" --json
+jev-route tier --brief "Find where quota adapters are registered" --json
+jev-route pick --brief "Find where quota adapters are registered" --json --tiers '{
+  "explore": [{"agent":"pi","model":"commandcode/meta/muse-ember-1.1"}, {"agent":"pi","model":"commandcode/deepseek/deepseek-v4.1-flash"}],
+  "complex": [{"agent":"antigravity","model":"gemini-4-neon"}, {"agent":"claude","model":"claude-opus-5-5"}]
+}'
 ```
 
 `effort` is optional. If you name a model yourself, use it and skip `pick`.
@@ -160,13 +165,17 @@ jev-route mode --brief "Sort these notes into one table" --json
 | `{"index":1}` | Use that seat. The index starts at 0 and follows the order you passed. |
 | `{"index":null,"reason":"quota_exhausted"}` | Stop and report. Every listed seat is spent or cooling down. |
 | `{"index":null,"reason":"no_judgement","detail":"timeout"}` | Use your first seat. |
+| `{"tier":"explore","index":1}` and other `pick --tiers` results | Same as the rows above, within that tier's list. On `quota_exhausted`, stop and report instead of switching tiers. |
+| `{"tier":null,"index":null,"reason":"no_judgement","detail":"..."}` | No tier was judged. Choose one and call `pick` again with `--tier`. |
 | `{"mode":"direct","reason":"..."}` or `{"mode":"poteto","reason":"..."}` | Run it with one worker, or through Poteto with the profile you already chose. |
-| `{"mode":"unknown","reason":"no_judgement","detail":"..."}` | Decide yourself or ask. |
+| `{"tier":"explore","reason":"..."}` or `{"tier":"complex","reason":"..."}` | Use your read-only seats, or your seats for work that changes things. |
+| `{"mode":"unknown",...}` or `{"tier":"unknown",...}` | Decide yourself or ask. |
 | Command missing, or a non-zero exit | Treat it as no judgement. |
 
 - **Order:** without a judgement, the first seat wins unless its quota is known to be spent. `pick` then returns the next open seat.
 - **Retries:** if a seat fails at launch, remove it and call `pick` again with the rest of the same list. The new index refers to the shorter list.
-- **Quota:** `pick` reads every account Orca manages. The first read can take over ten seconds. A seat whose quota cannot be read counts as available.
+- **Tiers:** `--tiers` replaces `--seats` with seat lists by tier name. `--tier <name>` picks inside that tier. Without it, the judge first chooses `explore` or `complex`, so both lists must be present and the wait can reach twice `--timeout-ms`. Only the chosen tier's seats are read and ranked.
+- **Quota:** `pick` reads every account Orca manages, plus Command Code credits for each Command Code judge in your config. The first read can take over ten seconds. A seat whose quota cannot be read counts as available.
 - **Privacy:** the brief goes to your judge provider, so remove secrets and private data first. Seats are not sent.
 
 ## Commands
@@ -196,7 +205,7 @@ bun test
 npm run test:node
 ```
 
-Runs **607 tests across 34 files** (`bun test`) and **327 standalone Node tests** (`npm run test:node`) with zero network calls—covering config parsing, request building, fake-judge routing, standalone `pick` and `mode` advice, member order, quota pacing and floors, review authorship, fallbacks, static escalation, spawn matching, and context trimming.
+Runs **618 tests across 34 files** (`bun test`) and **338 standalone Node tests** (`npm run test:node`) with zero network calls—covering config parsing, request building, fake-judge routing, standalone `pick`, `mode`, and `tier` advice, member order, quota pacing and floors, review authorship, fallbacks, static escalation, spawn matching, and context trimming.
 
 ### Privacy Note for Offline Auditing (`audit-history.ts`)
 

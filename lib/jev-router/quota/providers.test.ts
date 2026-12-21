@@ -4,12 +4,13 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { execFile, spawn } from "node:child_process";
+import { createJevRouter } from "../router.ts";
 import { fixtureDir, mockFetch } from "../test-fixtures.ts";
 import {
   createAgyQuotaAdapter, createClaudeQuotaAdapter, createCodexQuotaAdapter, createCommandQuotaAdapter,
   createDefaultQuotaAdapters, createFallbackQuotaAdapter, createOpenCodeGoQuotaAdapter, createStaticQuotaAdapter, isQuotaSnapshot,
 } from "./index.ts";
-import type { OpenCodeGoQuotaOptions, QuotaFetchResult, QuotaSnapshot, QuotaSourceAdapter } from "./index.ts";
+import type { DefaultQuotaAdapterOptions, OpenCodeGoQuotaOptions, QuotaFetchResult, QuotaSnapshot, QuotaSourceAdapter } from "./index.ts";
 
 const now = 1_814_000_000_000;
 function from(result: QuotaFetchResult, provider: string): QuotaSnapshot {
@@ -205,7 +206,62 @@ test("command and fallback adapters select the first valid result for each provi
   const values = await fallback.fetch({ providers: ["a", "b"], now });
   assert.equal(from(values, "a").fetchedAt, now);
   assert.equal(from(values, "b").windows[0].remaining, 0.8);
-  assert.deepEqual(createDefaultQuotaAdapters().flatMap((adapter) => adapter.providers), ["anthropic", "openai-codex", "antigravity-cli", "opencode-go"]);
+  assert.deepEqual(createDefaultQuotaAdapters({ commandCode: { judges: [] } }).flatMap((adapter) => adapter.providers), ["anthropic", "openai-codex", "antigravity-cli", "opencode-go"]);
+});
+
+test("default adapters read Command Code quota for each Command Code judge in the Jev config", async (t) => {
+  const dir = fixtureDir(t);
+  const configPath = join(dir, "jev.json");
+  const judge = (name: string, url: string, apiKey: string) => ({ name, url, model: "typesafe/jev-1.14.0", apiKey });
+  writeFileSync(configPath, JSON.stringify({ judges: [
+    judge("commandcode", "https://api.commandcode.ai/provider/v1/systemone", "fixture-cc-1"),
+    judge("commandcode-2", "https://api.commandcode.ai/provider/v1/systemone", "fixture-cc-2"),
+    judge("typesafe", "https://api.typesafe.ai/v1/systemone", "fixture-ts"),
+  ] }));
+  const keys: Record<string, string> = { "Bearer fixture-cc-1": "commandcode", "Bearer fixture-cc-2": "commandcode-2" };
+  const left: Record<string, number> = { commandcode: 0, "commandcode-2": 21 };
+  const fetchImpl = mockFetch((url, init) => {
+    const pool = keys[new Headers(init?.headers).get("authorization") ?? ""];
+    const path = new URL(String(url)).pathname;
+    if (path === "/alpha/billing/credits") return Response.json({ credits: { monthlyCredits: left[pool] }, windowLimits: { limited: false } });
+    return Response.json(path === "/alpha/usage/summary" ? { totalMonthlyCredits: 35 - left[pool] } : {});
+  });
+  const adapters = (configured: boolean, extra: DefaultQuotaAdapterOptions = {}) => createDefaultQuotaAdapters({
+    env: { HOME: dir, XDG_CONFIG_HOME: join(dir, "absent") }, commandCode: { fetchImpl, configPath: configured ? configPath : undefined }, ...extra,
+  });
+  const ids = (configured: boolean, extra?: DefaultQuotaAdapterOptions) => adapters(configured, extra).map(({ id }) => id);
+  assert.deepEqual(ids(false), ["claude-usage", "codex-usage", "agy-usage", "opencode-go-usage"]);
+  assert.deepEqual(ids(true), ["claude-usage", "codex-usage", "agy-usage", "opencode-go-usage", "commandcode-usage"]);
+  assert.deepEqual(ids(true, { orcaAccounts: true }), ["orca-accounts-fallback", "opencode-go-usage", "commandcode-usage"]);
+
+  const commandCode = adapters(true).find(({ id }) => id === "commandcode-usage")!;
+  assert.deepEqual(commandCode.providers, ["commandcode", "commandcode-2"]);
+  const result = await commandCode.fetch({ providers: ["commandcode", "commandcode-2"], now });
+  assert.deepEqual([from(result, "commandcode"), from(result, "commandcode-2")].map(({ windows }) => windows[0].remaining), [0, 0.6]);
+});
+
+test("a router's Jev configDir finds Command Code judges without becoming the Claude credentials directory", async (t) => {
+  const home = fixtureDir(t);
+  const jevDir = join(home, "jev");
+  mkdirSync(join(home, ".claude"), { recursive: true });
+  mkdirSync(jevDir);
+  const credentials = (accessToken: string) => JSON.stringify({ claudeAiOauth: { accessToken } });
+  writeFileSync(join(home, ".claude", ".credentials.json"), credentials("fixture-claude"));
+  writeFileSync(join(jevDir, ".credentials.json"), credentials("fixture-from-jev-dir"));
+  writeFileSync(join(jevDir, "jev.json"), JSON.stringify({ judges: [
+    { name: "commandcode", url: "https://api.commandcode.ai/provider/v1/systemone", model: "typesafe/jev-1.14.0", apiKey: "fixture-cc" },
+  ] }));
+  const sent: string[] = [];
+  const router = createJevRouter({
+    env: { HOME: home, XDG_CONFIG_HOME: join(home, "absent") }, configDir: jevDir,
+    defaultQuotaOptions: { claude: { platform: "linux", orcaProfile: false, fetchImpl: mockFetch((_url, init) => {
+      sent.push(new Headers(init?.headers).get("authorization") ?? "");
+      return Response.json({ seven_day: { utilization: 30 } });
+    }) } },
+  });
+  assert.deepEqual(router.health().quotaAdapters.find(({ id }) => id === "commandcode-usage")?.providers, ["commandcode"]);
+  await router.refreshQuota(["anthropic"]);
+  assert.deepEqual(sent, ["Bearer fixture-claude"]);
 });
 
 test("Claude ignores unknown limit kinds and matches dated or verbose model scopes", async () => {

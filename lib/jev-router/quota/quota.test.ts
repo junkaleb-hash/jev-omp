@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, writeFileSync, utimesSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { DEFAULT_CATALOG, normalizeSeat } from "../catalog.ts";
+import { DEFAULT_CATALOG, catalogEntry, normalizeSeat } from "../catalog.ts";
 import { rankCandidates } from "../ranker.ts";
 import { createJevRouter } from "../router.ts";
 import { fixtureDir } from "../test-fixtures.ts";
@@ -505,6 +505,14 @@ test("Command Code subscriptions survive the price step next to a free model", (
   assert.deepEqual(steps.find(({ name }) => name === "price"), {
     name: "price", status: "skipped", kept: seats.map(({ key }) => key), removed: [], detail: "Subscription pools are balanced by quota.",
   });
+});
+
+test("Muse Ember 1.1 on Command Code is a known Meta model billed to the commandcode subscription", () => {
+  const seat = (model: string) => normalizeSeat({ agent: "pi", model }, DEFAULT_CATALOG);
+  const { vendor, quotaPool, billingModel, short } = seat("commandcode/meta/muse-ember-1.1");
+  assert.deepEqual({ vendor, quotaPool, billingModel, short }, { vendor: "meta", quotaPool: "commandcode", billingModel: "subscription", short: "ember" });
+  assert.deepEqual(catalogEntry(DEFAULT_CATALOG, "muse-ember-1.1-high"), DEFAULT_CATALOG.models["muse-ember-1.1"]);
+  assert.equal(seat("meta/muse-ember-1.1").billingModel, "payg");
 });
 
 for (const untilReset of [30_000, HOUR]) test(`a window that passes its reset ${untilReset / 1000} s after a read is read again at once`, async () => {

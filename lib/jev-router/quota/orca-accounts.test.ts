@@ -279,7 +279,7 @@ test("cooling accounts are skipped and the first to be released stands in when a
 
 test("Orca accounts are opt-in and fall back to the single-account adapters", async () => {
   const single = ["claude-usage", "codex-usage", "agy-usage", "opencode-go-usage"];
-  const ids = (orcaAccounts?: boolean) => createDefaultQuotaAdapters({ orcaAccounts }).map(({ id }) => id);
+  const ids = (orcaAccounts?: boolean) => createDefaultQuotaAdapters({ commandCode: { judges: [] }, orcaAccounts }).map(({ id }) => id);
   assert.deepEqual([ids(), ids(false)], [single, single]);
   assert.deepEqual(ids(true), ["orca-accounts-fallback", "opencode-go-usage"]);
 

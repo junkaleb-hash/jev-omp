@@ -29,14 +29,33 @@ const MODES = {
 };
 export type ModeAdvice = { mode: keyof typeof MODES; reason: string } | ({ mode: "unknown" } & NoJudgement);
 
+const DIRECT_TIERS = {
+  explore: "Read-only investigation without editing files: searching code, reading docs, looking up facts, surveying a repo, or summarizing findings.",
+  complex: "Work that edits files, writes or refactors code, fixes bugs, builds features, changes configs, runs migrations, or requires deep multi-step reasoning.",
+};
+export type DirectTier = keyof typeof DIRECT_TIERS;
+export type TierAdvice = { tier: DirectTier; reason: string } | ({ tier: "unknown" } & NoJudgement);
+
+/** Seat lists by tier name. Without a requested tier, `explore` and `complex` must both be present. */
+export type TierSeats = Readonly<Record<string, readonly PickSeat[]>>;
+/** `index` is the 0-based position in the chosen tier's list. `tier` is null only when no tier could be judged. */
+export type TierSeatPick =
+  | { tier: string; index: number }
+  | { tier: string; index: null; reason: "quota_exhausted" }
+  | ({ tier: string | null; index: null } & NoJudgement);
+
 export type AdviceRequest = Pick<RouteRequest, "brief" | "timeoutMs" | "signal" | "now">;
 
 const SUBSCRIPTION_AGENTS = ["claude", "codex", "antigravity", "antigravity-cli", "agy"];
 
-function toSeat(value: PickSeat, index: number, router: JevRouter): NormalizedSeat {
+function checkSeat(value: PickSeat): void {
   validateSeat(value);
+  if (value.effort != null && typeof value.effort !== "string") throw new Error("Seat effort must be a string.");
+}
+
+function toSeat(value: PickSeat, index: number, router: JevRouter): NormalizedSeat {
+  checkSeat(value);
   const { agent, model, effort } = value;
-  if (effort != null && typeof effort !== "string") throw new Error("Seat effort must be a string.");
   const trimmedEffort = effort?.trim();
   // An agent such as Cursor bills a bare `claude-*` model to its own plan, so the vendor's quota says nothing about it.
   const quotaPool = SUBSCRIPTION_AGENTS.includes(agent) || model.includes("/") ? undefined : agent;
@@ -65,18 +84,59 @@ export async function pickSeat(router: JevRouter, values: readonly PickSeat[], r
   return { index: null, reason: "no_judgement", detail: decision?.degradedReasons[0]?.code ?? "router_error" };
 }
 
+/**
+ * Recommends one of the chosen tier's seats. The other tiers never reach quota, ranking, or fallback,
+ * so a spent tier reports `quota_exhausted` rather than borrowing another tier's seat.
+ */
+export async function pickTierSeat(
+  router: JevRouter, tiers: TierSeats, request: AdviceRequest & { tier?: string },
+): Promise<TierSeatPick> {
+  if (!tiers || typeof tiers !== "object" || Array.isArray(tiers) || !Object.keys(tiers).length) {
+    throw new Error("Tiers must be an object that maps tier names to seat lists.");
+  }
+  for (const seats of Object.values(tiers)) {
+    if (!Array.isArray(seats) || !seats.length) throw new Error("Each tier needs at least one seat.");
+    seats.forEach(checkSeat);
+  }
+  const { tier: requested, ...rest } = request;
+  let tier: string;
+  if (requested !== undefined) {
+    if (typeof requested !== "string" || !requested || !Object.hasOwn(tiers, requested)) {
+      throw new Error("The requested tier must name one of the tiers.");
+    }
+    tier = requested;
+  } else {
+    if (!Object.hasOwn(tiers, "explore") || !Object.hasOwn(tiers, "complex")) {
+      throw new Error("Tiers need explore and complex seats unless a tier is requested.");
+    }
+    const advice = await adviseTier(router, rest);
+    if (advice.tier === "unknown") return { tier: null, index: null, reason: advice.reason, detail: advice.detail };
+    tier = advice.tier;
+  }
+  return { tier, ...(await pickSeat(router, tiers[tier], rest)) };
+}
+
+async function judgeChoice<K extends string>(
+  router: JevRouter, request: AdviceRequest, name: string, instructions: string, criteria: Record<K, string>,
+): Promise<{ choice: K; reason: string } | NoJudgement> {
+  if (typeof request.brief !== "string") throw new Error("The task brief must be a string.");
+  const questions: Record<string, ChoiceQuestion> = { [name]: { type: "choice", instructions, criteria } };
+  const { acceptedChoice, degradedReason } = choiceOutcome(
+    await router.classify(request, questions), questions, name, router.classificationPolicy,
+  );
+  if (!acceptedChoice) return { reason: "no_judgement", detail: degradedReason?.code ?? "malformed_answer" };
+  const choice = acceptedChoice as K;
+  return { choice, reason: criteria[choice] };
+}
+
 /** Recommends how to run a task. It neither chooses a Poteto profile nor starts anything. */
 export async function adviseMode(router: JevRouter, request: AdviceRequest): Promise<ModeAdvice> {
-  if (typeof request.brief !== "string") throw new Error("The task brief must be a string.");
-  const questions: Record<string, ChoiceQuestion> = {
-    mode: { type: "choice", instructions: "Choose how this task should be run.", criteria: MODES },
-  };
-  const { acceptedChoice, degradedReason } = choiceOutcome(
-    await router.classify(request, questions), questions, "mode", router.classificationPolicy,
-  );
-  if (!acceptedChoice) {
-    return { mode: "unknown", reason: "no_judgement", detail: degradedReason?.code ?? "malformed_answer" };
-  }
-  const mode = acceptedChoice as keyof typeof MODES;
-  return { mode, reason: MODES[mode] };
+  const advice = await judgeChoice(router, request, "mode", "Choose how this task should be run.", MODES);
+  return "choice" in advice ? { mode: advice.choice, reason: advice.reason } : { mode: "unknown", ...advice };
+}
+
+/** Recommends whether a direct worker only reads (`explore`) or also changes things (`complex`). It starts nothing. */
+export async function adviseTier(router: JevRouter, request: AdviceRequest): Promise<TierAdvice> {
+  const advice = await judgeChoice(router, request, "tier", "Choose the kind of work this task needs.", DIRECT_TIERS);
+  return "choice" in advice ? { tier: advice.choice, reason: advice.reason } : { tier: "unknown", ...advice };
 }

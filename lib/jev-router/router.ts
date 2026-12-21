@@ -65,7 +65,10 @@ export class JevRouter {
     this.classificationPolicy = { ...DEFAULT_CLASSIFICATION_POLICY, ...options.classificationPolicy };
     this.rankingPolicy = { ...DEFAULT_RANKING_POLICY, ...options.rankingPolicy };
     this.quotaPolicy = { ...DEFAULT_QUOTA_POLICY, ...options.quotaPolicy, providerReserve: { ...DEFAULT_QUOTA_POLICY.providerReserve, ...options.quotaPolicy?.providerReserve } };
-    const adapters = options.quotaAdapters ?? createDefaultQuotaAdapters({ env: options.env, ...options.defaultQuotaOptions });
+    const { env, judges, configPath, configDir, defaultQuotaOptions } = options;
+    const adapters = options.quotaAdapters ?? createDefaultQuotaAdapters({
+      env, ...defaultQuotaOptions, commandCode: { judges, configPath, configDir, ...defaultQuotaOptions?.commandCode },
+    });
     this.quotaStore = options.quotaStore ?? new QuotaStore({
       maxAgeMs: this.quotaPolicy.maxAgeMs, providerMaxAgeMs: this.quotaPolicy.providerMaxAgeMs, ...options.quotaStoreOptions, adapters,
     });
