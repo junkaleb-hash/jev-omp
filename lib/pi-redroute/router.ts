@@ -4,7 +4,8 @@ import { judgeReceipt } from "../jev-router/receipt-judge.ts";
 import type { ReceiptInput } from "../jev-router/receipt-judge.ts";
 import type { SeatSpec } from "../jev-router/types.ts";
 import { EXCERPT_MAX_CHARS, redactExactSecrets, sanitizeText } from "./config.ts";
-import { callModel, formatModelRef, inferPiModelVendor, resolveCloudCandidates } from "./models.ts";
+import { resolveFallbackChain } from "./model-fallback.ts";
+import { callModel, formatModelRef, inferPiModelVendor, isLocalModelRef, resolveCloudCandidates } from "./models.ts";
 import type {
   PiCtx,
   RedrouteResult,
@@ -98,9 +99,13 @@ export async function routeQuestion(ctx: PiCtx, question: string, options: Relay
   };
 
   const currentRef = ctx.model ? formatModelRef(ctx.model) : null;
+  const chain = mode === "rate_limit" && currentRef ? resolveFallbackChain(config.fallbackChains, currentRef) : null;
+  if (chain?.length === 0) return done("failed", "", "fallback_disabled");
+  const cloud = chain?.filter((ref) => ref !== currentRef && !isLocalModelRef(ref, config.localChain))
+    ?? resolveCloudCandidates(ctx, config, currentRef);
   const locals = config.localChain.filter((ref) => ref !== currentRef);
   const seat = (ref: string) => seatFor(ref, config.localChain);
-  const policy = relayPolicy(resolveCloudCandidates(ctx, config, currentRef).map(seat), locals.map(seat));
+  const policy = relayPolicy(cloud.map(seat), locals.map(seat));
   const tried: SeatSpec[] = [currentRef
     ? seat(currentRef)
     : { key: PRIMARY_PLACEHOLDER, agent: "pi", model: PRIMARY_PLACEHOLDER, vendor: PRIMARY_PLACEHOLDER }];
@@ -182,6 +187,7 @@ const FAILURE_NOTES: Record<RedrouteStopReason, string> = {
   transport_exhausted: "云端接力换满仍断链/空回，已止损；断链不会切到本地无审查模型。",
   no_cloud_seat: "没有可用的云端接力模型，已止损；断链不会切到本地无审查模型。",
   refusal_exhausted: "云端接力、本地无审查链与 L2 拆解汇总都没有拿到可交付回答。",
+  fallback_disabled: "该模型的 fallbackChains 配置为空，按配置不切换。",
   aborted: "路由已中止。",
 };
 

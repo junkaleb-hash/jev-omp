@@ -8,29 +8,31 @@ import {
   sanitizeText,
   sanitizeTraceEntry,
 } from "./config.ts";
+import { DEFAULT_FALLBACK_CHAINS } from "./model-fallback.ts";
 import { callModel, inferPiModelVendor, isLocalModelRef, parseModelRef, resolveCloudCandidates } from "./models.ts";
 import { GROK, LOCAL1, LOCAL2, NEON, OPUS, SOL, createMockRegistry, testConfig } from "./test-fixtures.ts";
 import type { RedrouteTraceEntry } from "./types.ts";
 
 const HERMETIC_ENV = { HOME: "/nonexistent/pi-redroute-test-home" };
 
-test("config defaults derive cloud seats and keep the legacy local chain and power model", () => {
-  assert.deepEqual(loadRedrouteConfig({}), {
+test("config defaults derive cloud seats, turn auto mode on, and keep the legacy local chain and power model", () => {
+  assert.deepEqual(loadRedrouteConfig(HERMETIC_ENV), {
     cloudChain: null, localChain: [...DEFAULT_LOCAL_CHAIN], powerModel: DEFAULT_POWER_MODEL,
-    autoMode: false, refusalThreshold: 0.65, configPath: undefined,
+    autoMode: true, fallbackChains: DEFAULT_FALLBACK_CHAINS, refusalThreshold: 0.65, configPath: undefined,
   });
   assert.deepEqual(DEFAULT_LOCAL_CHAIN, ["server123/qwen4-35b-uncensored", "colab-g4/qwen3.8-27b-uncensored"]);
   assert.equal(DEFAULT_POWER_MODEL, "commandcode/deepseek/deepseek-v4-pro");
 });
 
 test("REDROUTE_CLOUD accepts a list, none/off, or blank", () => {
-  assert.deepEqual(loadRedrouteConfig({ REDROUTE_CLOUD: ` ${NEON}, ${SOL},,${NEON} ` }).cloudChain, [NEON, SOL]);
-  for (const off of ["none", "off", "NONE", " Off "]) assert.deepEqual(loadRedrouteConfig({ REDROUTE_CLOUD: off }).cloudChain, [], off);
-  assert.equal(loadRedrouteConfig({ REDROUTE_CLOUD: "   " }).cloudChain, null);
+  assert.deepEqual(loadRedrouteConfig({ ...HERMETIC_ENV, REDROUTE_CLOUD: ` ${NEON}, ${SOL},,${NEON} ` }).cloudChain, [NEON, SOL]);
+  for (const off of ["none", "off", "NONE", " Off "]) assert.deepEqual(loadRedrouteConfig({ ...HERMETIC_ENV, REDROUTE_CLOUD: off }).cloudChain, [], off);
+  assert.equal(loadRedrouteConfig({ ...HERMETIC_ENV, REDROUTE_CLOUD: "   " }).cloudChain, null);
 });
 
 test("local chain, power model, auto mode, threshold, and config path parse from the environment", () => {
   const config = loadRedrouteConfig({
+    ...HERMETIC_ENV,
     REDROUTE_LOCAL: " ollama/llama-uncensored , vllm/x ", REDROUTE_POWER: " openrouter/deepseek/deepseek-v4-pro ",
     REDROUTE_AUTO: "1", REDROUTE_REFUSAL_THRESHOLD: "0.8", JEV_CONFIG_PATH: "/tmp/jev.json",
   });
@@ -39,11 +41,12 @@ test("local chain, power model, auto mode, threshold, and config path parse from
   assert.equal(config.autoMode, true);
   assert.equal(config.refusalThreshold, 0.8);
   assert.equal(config.configPath, "/tmp/jev.json");
-  assert.deepEqual(loadRedrouteConfig({ REDROUTE_LOCAL: " , " }).localChain, [...DEFAULT_LOCAL_CHAIN]);
-  for (const flag of ["true", "yes", "0", ""]) assert.equal(loadRedrouteConfig({ REDROUTE_AUTO: flag }).autoMode, false, flag);
-  assert.equal(loadRedrouteConfig({ REDROUTE_REFUSAL_THRESHOLD: "1" }).refusalThreshold, 1);
+  assert.deepEqual(loadRedrouteConfig({ ...HERMETIC_ENV, REDROUTE_LOCAL: " , " }).localChain, [...DEFAULT_LOCAL_CHAIN]);
+  for (const flag of ["0", "false", " OFF ", "no"]) assert.equal(loadRedrouteConfig({ ...HERMETIC_ENV, REDROUTE_AUTO: flag }).autoMode, false, flag);
+  for (const flag of ["1", "true", "on", "yes", "", "maybe"]) assert.equal(loadRedrouteConfig({ ...HERMETIC_ENV, REDROUTE_AUTO: flag }).autoMode, true, flag);
+  assert.equal(loadRedrouteConfig({ ...HERMETIC_ENV, REDROUTE_REFUSAL_THRESHOLD: "1" }).refusalThreshold, 1);
   for (const bad of ["0", "-0.2", "1.5", "abc", "NaN", "Infinity"]) {
-    assert.equal(loadRedrouteConfig({ REDROUTE_REFUSAL_THRESHOLD: bad }).refusalThreshold, 0.65, bad);
+    assert.equal(loadRedrouteConfig({ ...HERMETIC_ENV, REDROUTE_REFUSAL_THRESHOLD: bad }).refusalThreshold, 0.65, bad);
   }
 });
 
