@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { createJevRouter, defaultConfigPath, expandEnvIndirection, normalizeSystemOneUrl, redactSecrets, resolveJudgeConfig, writeSampleConfig } from "./index.ts";
+import {
+  createCommandCodeQuotaAdapter, createJevRouter, defaultConfigPath, expandEnvIndirection, normalizeSystemOneUrl, redactSecrets,
+  resolveApiKey, resolveJudgeConfig, writeSampleConfig,
+} from "./index.ts";
 import { fixtureDir } from "./test-fixtures.ts";
 
 test("judge resolution respects explicit, file, and environment precedence", (t) => {
@@ -59,4 +62,41 @@ test("config helpers normalize base paths, redact secrets, and protect sample fi
   assert.doesNotMatch(JSON.stringify(bad), /fixture-secret/);
   const router = createJevRouter({ env: {}, judges: [{ name: "test", url: "https://judge.example/v1?token=fixture-secret", apiKey: "fixture-secret", model: "fixture-secret" }] });
   assert.doesNotMatch(JSON.stringify(router.health()), /fixture-secret/);
+});
+
+test("a judge key can come from a key command, so the config needs no plaintext copy", async (t) => {
+  const home = fixtureDir(t);
+  const counter = join(home, "runs");
+  const judge = (name: string, apiKey: string) => ({ name, url: "https://api.commandcode.ai/provider/v1/systemone", model: "test", apiKey });
+  const command = `!echo run >> '${counter}'; printf ' fixture-command-key\\n'`;
+  const env = { HOME: home, PATH: process.env.PATH };
+  const resolved = resolveJudgeConfig({ judges: [judge("commandcode", command)], env });
+  assert.deepEqual(resolved.activeJudges.map(({ apiKey }) => apiKey), ["fixture-command-key"]);
+  // The key is read once per process, however many commands resolve the config.
+  assert.equal(resolveApiKey(command, env), "fixture-command-key");
+  assert.equal(readFileSync(counter, "utf8"), "run\n");
+
+  const failing = resolveJudgeConfig({
+    judges: [judge("fails", "!echo fixture-leak >&2; echo fixture-leak; exit 3"), judge("empty", "!true"), judge("blank", "!  ")],
+    env,
+  });
+  assert.deepEqual(failing.activeJudges, []);
+  assert.deepEqual(failing.unconfiguredJudges.map(({ name, reason }) => [name, reason]), [
+    ["fails", "Missing API key."], ["empty", "Missing API key."], ["blank", "Missing API key."],
+  ]);
+  assert.doesNotMatch(JSON.stringify(failing), /fixture-leak/);
+
+  // Health hides the key, and the Command Code quota reading sends it.
+  const router = createJevRouter({ env, judges: [judge("commandcode", command)], quotaAdapters: [] });
+  assert.doesNotMatch(JSON.stringify(router.health()), /fixture-command-key/);
+  const seen: string[] = [];
+  const adapter = createCommandCodeQuotaAdapter({
+    env, judges: [judge("commandcode", command)],
+    fetchImpl: (async (_url: unknown, init?: RequestInit) => {
+      seen.push(new Headers(init?.headers).get("authorization") ?? "");
+      return Response.json({});
+    }) as typeof fetch,
+  });
+  await adapter.fetch({ providers: ["commandcode"], now: Date.now() });
+  assert.ok(seen.length > 0 && seen.every((header) => header === "Bearer fixture-command-key"), JSON.stringify(seen));
 });

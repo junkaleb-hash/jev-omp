@@ -1,6 +1,6 @@
 import { DEFAULT_CATALOG, inferVendor, normalizeSeat, seatKey } from "./catalog.ts";
 import type { ReceiptVerdict } from "./receipt-judge.ts";
-import { DEFAULT_PURE_BACKEND_THRESHOLD, DEFAULT_RESERVATION_FLOOR, mainTierSeats } from "./tier-policy.ts";
+import { mainTierSeats } from "./tier-policy.ts";
 import type { NormalizedSeat, ResolvedTierPolicy, SeatSpec } from "./types.ts";
 
 export interface FailoverInput {
@@ -20,10 +20,7 @@ export type FailoverPlan =
 /** A policy whose cloud seats are exactly `cloud`, in order, with `uncensored` as the only third-hop seats. */
 export function relayPolicy(cloud: readonly SeatSpec[], uncensored: readonly SeatSpec[]): ResolvedTierPolicy {
   const normalize = (seat: SeatSpec) => normalizeSeat(seat, DEFAULT_CATALOG);
-  return {
-    primary: cloud.map(normalize), backendPrimary: null, backendFallback: null, light: [], uncensored: uncensored.map(normalize),
-    reservationFloor: DEFAULT_RESERVATION_FLOOR, pureBackendThreshold: DEFAULT_PURE_BACKEND_THRESHOLD, tierRoles: new Set(),
-  };
+  return { primary: cloud.map(normalize), backendPrimary: null, backendFallback: null, light: [], uncensored: uncensored.map(normalize) };
 }
 
 function triedVendor(seat: SeatSpec | string, key: string, vendors: ReadonlyMap<string, string>): string | undefined {

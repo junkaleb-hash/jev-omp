@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { adviseMode, adviseTier, pickSeat, pickTierSeat } from "./advice.ts";
+import { adviseTier, pickSeat, pickTierSeat } from "./advice.ts";
 import type { PickSeat, TierSeats } from "./advice.ts";
 import { runFailoverPlanCommand } from "./cli-failover-plan.ts";
 import { runJudgeReceiptCommand } from "./cli-judge-receipt.ts";
@@ -9,27 +9,28 @@ import { defaultConfigPath, writeSampleConfig } from "./config.ts";
 import type { Env } from "./config.ts";
 import { FileLedger } from "./ledger.ts";
 import { createJevRouter } from "./router.ts";
-import type { JevMode, SeatSpec } from "./types.ts";
+import type { SeatSpec } from "./types.ts";
 
 const usage = [
-  "jev-route route --brief <text> [--brief-file <path>] --seats <json|file> [--role <name>] [--effort <level>] [--exclude-seat <key,...>] [--exclude-vendor <vendor,...>] [--timeout-ms <ms>] [--jev <on|off|shadow>] [--config <path>] [--no-live-quota] [--no-log] [--json]",
   "jev-route pick --brief <text> [--brief-file <path>] (--seats <json|file> | --tiers <json|file> [--tier <name>]) [--timeout-ms <ms>] [--config <path>] [--json]",
-  "jev-route mode --brief <text> [--brief-file <path>] [--timeout-ms <ms>] [--config <path>] [--json]",
   "jev-route tier --brief <text> [--brief-file <path>] [--timeout-ms <ms>] [--config <path>] [--json]",
   "jev-route judge-receipt [--input <path|->] [--config <path>] [--timeout-ms <ms>]",
-  "jev-route failover-plan [--input <path|->] [--verdict <deliverable|policy_refusal|transport_or_empty|legitimate_blocker>] [--tried <json|csv>] [--seats <json|file>] [--uncensored <json|file>] [--unavailable <csv>] [--pure-backend] [--json]",
+  "jev-route failover-plan [--input <path|->] [--verdict <deliverable|policy_refusal|transport_or_empty|legitimate_blocker>] [--tried <json|csv>] [--seats <json|file> | --tier-policy <json|file>] [--uncensored <json|file>] [--unavailable <csv>] [--pure-backend] [--json]",
   "jev-route quota [--providers <comma-separated>] [--refresh] [--json]",
   "jev-route health [--config <path>] [--json]",
   "jev-route init-config [--path <path>] [--force]",
+  "",
+  "Without seats or a tier policy, failover-plan and judge-receipt plan cloud hops from the first profile in",
+  "~/.config/orca-worker-profile/profiles.json (JEV_PROFILES_PATH): the tier holding the first tried seat, else complex,",
+  "or its workers list. The third hop uses localChain from ~/.config/jev/pi-fallback.json (PI_FALLBACK_CONFIG) when set.",
+  "The JSON output's seatSource says which was used; cloud \"none\" means no source named a seat.",
 ].join("\n");
 
 const flagSets: Record<string, { value: string[]; boolean: string[] }> = {
-  route: { value: ["brief", "brief-file", "seats", "role", "effort", "exclude-seat", "exclude-vendor", "timeout-ms", "jev", "config"], boolean: ["no-live-quota", "no-log", "json"] },
   pick: { value: ["brief", "brief-file", "seats", "tiers", "tier", "timeout-ms", "config"], boolean: ["json"] },
-  mode: { value: ["brief", "brief-file", "timeout-ms", "config"], boolean: ["json"] },
   tier: { value: ["brief", "brief-file", "timeout-ms", "config"], boolean: ["json"] },
   "judge-receipt": { value: ["input", "config", "timeout-ms"], boolean: [] },
-  "failover-plan": { value: ["input", "verdict", "tried", "seats", "uncensored", "unavailable"], boolean: ["pure-backend", "json"] },
+  "failover-plan": { value: ["input", "verdict", "tried", "seats", "tier-policy", "uncensored", "unavailable"], boolean: ["pure-backend", "json"] },
   quota: { value: ["providers"], boolean: ["refresh", "json"] },
   health: { value: ["config"], boolean: ["json"] },
   "init-config": { value: ["path"], boolean: ["force"] },
@@ -85,12 +86,22 @@ const inputErrors = new Set([
   "At least one seat is required.", "Each seat needs an agent and a model.", "Seat keys must be unique.",
   "Optional seat labels and identifiers must be non-empty strings.", "Unsupported seat mode.",
   "Unsupported seat billing model.", "Seat efforts must be an array of non-empty strings.",
-  "Seat effort must be a string.",
-  "Requested effort is not allowed by any seat.", "Requested effort is not allowed by any eligible seat.",
-  "Turn ledger is busy.",
+  "Seat effort must be a string.", "Turn ledger is busy.",
   "Tiers must be an object that maps tier names to seat lists.", "Each tier needs at least one seat.",
   "The requested tier must name one of the tiers.", "Tiers need explore and complex seats unless a tier is requested.",
 ]);
+
+/**
+ * Every command reads quota the same way: every account Orca manages, then each provider's own CLI or credentials,
+ * cached in one file, so `quota` shows exactly what `pick` sees.
+ */
+function cliRouter(env: Env, configPath: string | undefined) {
+  const stateDir = join(env.XDG_STATE_HOME || join(env.HOME || homedir(), ".local", "state"), "jev");
+  return createJevRouter({
+    env, configPath, quotaStoreOptions: { cachePath: join(stateDir, "quota-accounts.json") },
+    defaultQuotaOptions: { orcaAccounts: true }, ledger: new FileLedger(join(stateDir, "turns.json")),
+  });
+}
 
 export interface CliIO {
   env?: Env;
@@ -127,8 +138,7 @@ export async function runCli(args: readonly string[], io: CliIO = {}): Promise<n
       return 1;
     }
   }
-  const stateDir = join(env.XDG_STATE_HOME || join(env.HOME || homedir(), ".local", "state"), "jev");
-  if (command === "pick" || command === "mode" || command === "tier") {
+  if (command === "pick" || command === "tier") {
     const timeoutMs = values["timeout-ms"] === undefined ? undefined : Number(values["timeout-ms"]);
     let brief: string;
     let seats: PickSeat[] = [];
@@ -148,18 +158,12 @@ export async function runCli(args: readonly string[], io: CliIO = {}): Promise<n
       return 1;
     }
     try {
-      // The all-accounts readings get their own cache file, so `route` keeps its single-account ones.
-      const router = createJevRouter({
-        env, configPath: values.config, quotaStoreOptions: { cachePath: join(stateDir, "quota-accounts.json") },
-        defaultQuotaOptions: { orcaAccounts: true }, ledger: new FileLedger(join(stateDir, "turns.json")),
-      });
+      const router = cliRouter(env, values.config);
       const request = { brief, timeoutMs };
-      const advice = command === "mode" ? await adviseMode(router, request)
-        : command === "tier" ? await adviseTier(router, request)
+      const advice = command === "tier" ? await adviseTier(router, request)
         : tiers ? await pickTierSeat(router, tiers, { ...request, tier: values.tier })
         : await pickSeat(router, seats, request);
       if (flags.has("json")) out(JSON.stringify(advice));
-      else if ("mode" in advice) out(`${advice.mode}: ${advice.reason}`);
       else if (!("index" in advice)) out(`${advice.tier}: ${advice.reason}`);
       else {
         const tier = "tier" in advice && advice.tier !== null ? ` (${advice.tier})` : "";
@@ -172,21 +176,7 @@ export async function runCli(args: readonly string[], io: CliIO = {}): Promise<n
       return 1;
     }
   }
-  let input: { brief: string; seats: SeatSpec[]; jevMode: JevMode } | undefined;
-  if (command === "route") {
-    try {
-      const jevMode = values.jev ?? "on";
-      if (jevMode !== "off" && jevMode !== "on" && jevMode !== "shadow") throw new Error("--jev must be on, off, or shadow.");
-      input = { brief: readBrief(values.brief, values["brief-file"]), seats: readSeats(values.seats), jevMode };
-    } catch (error) {
-      err((error as Error).message);
-      return 1;
-    }
-  }
-  const router = createJevRouter({
-    env, configPath: values.config, quotaStoreOptions: { cachePath: join(stateDir, "quota.json") },
-    ledger: new FileLedger(join(stateDir, "turns.json")),
-  });
+  const router = cliRouter(env, values.config);
   const json = (data: unknown) => out(JSON.stringify(data, null, 2));
   try {
     if (command === "health") {
@@ -203,22 +193,6 @@ export async function runCli(args: readonly string[], io: CliIO = {}): Promise<n
         const windows = entry.snapshot?.windows.map((window) => `${window.id} ${Math.round(window.remaining * 100)}% remaining`).join(", ");
         out(`${provider} — ${windows ?? entry.lastError?.message ?? "unavailable"}${windows && entry.lastError ? ` (${entry.lastError.message})` : ""}`);
       }
-    } else if (input) {
-      const csv = (raw: string | undefined) => raw?.split(",").map((item) => item.trim()).filter(Boolean);
-      const excludeSeat = csv(values["exclude-seat"]);
-      const excludeVendor = csv(values["exclude-vendor"]);
-      const timeoutMs = values["timeout-ms"] !== undefined ? Number(values["timeout-ms"]) : undefined;
-      if (timeoutMs !== undefined && (!Number.isFinite(timeoutMs) || timeoutMs <= 0)) {
-        err("--timeout-ms must be a positive number.");
-        return 1;
-      }
-      const decision = await router.route({
-        ...input, role: values.role, effort: values.effort, excludeSeat, excludeVendor,
-        failover: Boolean(excludeSeat?.length), timeoutMs,
-        liveQuota: !flags.has("no-live-quota"), persist: !flags.has("no-log"),
-      });
-      if (flags.has("json")) json(decision);
-      else out(decision.summary);
     }
     return 0;
   } catch (error) {

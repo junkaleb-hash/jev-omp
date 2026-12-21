@@ -87,24 +87,6 @@ test("a request's own threshold judges every account in a reading that another r
   assert.deepEqual([await route(), await route(0.15), await route(0.2)], [seatKey(neon), seatKey(neon), seatKey(ultra)]);
 });
 
-test("a tier policy's own reservation floor judges every account in a cached reading", async () => {
-  const router = createJevRouter(routerOptions(weeklyAccounts([80, 10], [20, 120])));
-  const route = async (reservationFloor: number) => (await router.route({
-    brief: "task", role: "feature", now, tierPolicy: { mainTier: { primary: [neon, opus] }, reservationFloor },
-  })).candidates.find(({ seat }) => seat.key === seatKey(neon));
-  assert.equal((await route(0.15))?.excludedBy, undefined);
-  const kept = await route(0.25);
-  assert.equal(kept?.excludedBy, undefined);
-  assert.equal(kept?.quota.windows[0].remaining, 0.8);
-  assert.equal((await route(0.9))?.excludedBy, "quota-tier");
-});
-
-test("tiered routing keeps a seat with a 60% account when the threshold is below five percent", async () => {
-  const router = createJevRouter(routerOptions(weeklyAccounts([96, 1], [40, 120]), { seatFallbackThreshold: 0.02 }));
-  const decision = await router.route({ brief: "task", role: "feature", now, tierPolicy: { mainTier: { primary: [neon, opus] } } });
-  assert.notEqual(decision.candidates.find(({ seat }) => seat.key === seatKey(neon))?.excludedBy, "hard-unavailable");
-});
-
 test("a low threshold still lets seat-list routing spend an account that is about to reset", async () => {
   const router = createJevRouter(routerOptions(weeklyAccounts([97, 1], [95.1, 100]), { seatFallbackThreshold: 0.02 }));
   const decision = await router.route({ brief: "task", seats: [neon, opus], now });

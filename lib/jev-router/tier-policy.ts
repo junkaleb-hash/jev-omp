@@ -1,53 +1,24 @@
 import { normalizeSeat, validateSeat } from "./catalog.ts";
-import type { Catalog, NormalizedSeat, ResolvedTierPolicy, SeatSpec, TierPolicy } from "./types.ts";
+import type { Catalog, NormalizedSeat, ResolvedTierPolicy, SeatSpec } from "./types.ts";
 
+/** A fresh quota window at or below this remaining share makes an account tight. */
 export const DEFAULT_RESERVATION_FLOOR = 0.15;
-export const DEFAULT_PURE_BACKEND_THRESHOLD = 0.8;
-
-export const LIGHT_TIER_ROLES: readonly string[] = [
-  "main", "feature", "bugfix", "readonly", "research-1", "research-2", "research-3", "research-4", "swarm",
-];
-export const MAIN_TIER_ROLES: readonly string[] = ["review", "perf", "hillclimb", "judgment", "arena-judge"];
-export const DEFAULT_TIER_ROLES: readonly string[] = [...LIGHT_TIER_ROLES, ...MAIN_TIER_ROLES];
-export const CROSS_VENDOR_TIER_ROLES: readonly string[] = ["review", "arena-judge"];
-
-const efforts = ["low", "medium", "high", "xhigh"];
-const opus: SeatSpec = { agent: "claude", model: "claude-opus-5-5", label: "Opus 5.5", efforts };
-const neon: SeatSpec = { agent: "antigravity", model: "gemini-4-neon", label: "Neon", efforts };
-const sol: SeatSpec = { agent: "codex", model: "gpt-6.2-sol", label: "Sol", efforts };
-
-export const DEFAULT_TIER_POLICY: TierPolicy = {
-  mainTier: { primary: [opus, neon], backendPrimary: sol, backendFallback: neon },
-  lightTier: [
-    { agent: "claude", model: "claude-sonnet-5-5", label: "Sonnet 5.5", efforts },
-    { agent: "antigravity", model: "gemini-4-hydrogen", label: "Hydrogen", efforts },
-  ],
-  uncensoredFallback: [
-    { agent: "pi", model: "server123/qwen4-35b-uncensored", label: "Qwen4 35B uncensored", vendor: "local", efforts: ["low", "medium", "high"] },
-    { agent: "pi", model: "colab-g4/qwen3.8-27b-uncensored", label: "Qwen3.8 27B uncensored", vendor: "local", efforts: ["low", "medium", "high"] },
-  ],
-  reservationFloor: DEFAULT_RESERVATION_FLOOR,
-  pureBackendThreshold: DEFAULT_PURE_BACKEND_THRESHOLD,
-  tierRoles: DEFAULT_TIER_ROLES,
-};
-
-export function canStepDown(role: string | undefined): boolean {
-  return role !== undefined && LIGHT_TIER_ROLES.includes(role);
-}
-
-export function isCrossVendorTierRole(role: string | undefined): boolean {
-  return role !== undefined && CROSS_VENDOR_TIER_ROLES.includes(role);
-}
 
 const invalid = (what: string): Error => new Error(`Invalid tier policy: ${what}.`);
 const isObject = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 
-function share(value: unknown, field: string, fallback: number, allowZero: boolean): number {
-  if (value === undefined) return fallback;
-  if (typeof value !== "number" || !Number.isFinite(value) || value > 1 || (allowZero ? value < 0 : value <= 0)) {
-    throw invalid(`${field} must be a number ${allowZero ? "from 0" : "above 0"} up to 1`);
+/** Older policies carry routing settings that failover planning ignores; they are still checked so bad input fails the same way. */
+function checkLegacyFields(value: Record<string, unknown>): void {
+  for (const [field, allowZero] of [["reservationFloor", true], ["pureBackendThreshold", false]] as const) {
+    const share = value[field];
+    if (share !== undefined && (typeof share !== "number" || !Number.isFinite(share) || share > 1 || (allowZero ? share < 0 : share <= 0))) {
+      throw invalid(`${field} must be a number ${allowZero ? "from 0" : "above 0"} up to 1`);
+    }
   }
-  return value;
+  const roles = value.tierRoles;
+  if (roles !== undefined && (!Array.isArray(roles) || roles.some((role) => typeof role !== "string" || !role.trim()))) {
+    throw invalid("tierRoles must be an array of role names");
+  }
 }
 
 /** A seat key may appear in multiple fields if its normalized definitions match. */
@@ -76,16 +47,8 @@ export function parseTierPolicy(value: unknown, catalog: Catalog): ResolvedTierP
   const backendFallback = mainTier.backendFallback === undefined ? null : seat(mainTier.backendFallback, "mainTier.backendFallback");
   const light = list(value.lightTier, "lightTier", false);
   const uncensored = list(value.uncensoredFallback, "uncensoredFallback", false);
-  const roles = value.tierRoles === undefined ? DEFAULT_TIER_ROLES : value.tierRoles;
-  if (!Array.isArray(roles) || roles.some((role) => typeof role !== "string" || !role.trim())) {
-    throw invalid("tierRoles must be an array of role names");
-  }
-  return {
-    primary, backendPrimary, backendFallback, light, uncensored,
-    reservationFloor: share(value.reservationFloor, "reservationFloor", DEFAULT_RESERVATION_FLOOR, true),
-    pureBackendThreshold: share(value.pureBackendThreshold, "pureBackendThreshold", DEFAULT_PURE_BACKEND_THRESHOLD, false),
-    tierRoles: new Set(roles),
-  };
+  checkLegacyFields(value);
+  return { primary, backendPrimary, backendFallback, light, uncensored };
 }
 
 /** Returns one seat per key in policy order: backend primary, primary seats, then backend fallback. */

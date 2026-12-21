@@ -1,10 +1,9 @@
 import { inferQuotaPool, modelLookupKey, normalizeSeat, validateSeat } from "./catalog.ts";
 import { isCoolingDown, primaryWindows, summarizeStanding } from "./quota/balance.ts";
 import type { QuotaPolicy, QuotaSnapshot } from "./quota/types.ts";
-import { mainTierSeats } from "./tier-policy.ts";
 import { DEFAULT_SEAT_FALLBACK_THRESHOLD } from "./types.ts";
 import type {
-  Catalog, DecisionDetails, NormalizedSeat, ResolvedTierPolicy, RouteRequest, SeatFallbackApplication, SeatSpec,
+  Catalog, DecisionDetails, NormalizedSeat, RouteRequest, SeatFallbackApplication, SeatSpec,
 } from "./types.ts";
 import { matchWaveAuthors } from "./wave-authors.ts";
 
@@ -105,23 +104,6 @@ export function applySeatFallbacks(
     return standIn;
   });
   return { seats: replaced, applications, waveAuthors, authorSeats };
-}
-
-export function applyTierSeatFallbacks(policy: ResolvedTierPolicy, context: FallbackContext) {
-  const originals = [...new Set([...mainTierSeats(policy), ...policy.light])];
-  const result = applySeatFallbacks(originals, context, policy.uncensored);
-  const replacements = new Map(originals.map((seat, index) => [seat, result.seats[index]]));
-  const swap = (seat: NormalizedSeat) => replacements.get(seat) ?? seat;
-  return {
-    ...result,
-    policy: {
-      ...policy,
-      primary: policy.primary.map(swap),
-      backendPrimary: policy.backendPrimary && swap(policy.backendPrimary),
-      backendFallback: policy.backendFallback && swap(policy.backendFallback),
-      light: policy.light.map(swap),
-    },
-  };
 }
 
 export function withSeatFallbackTrace<T extends DecisionDetails>(

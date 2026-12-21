@@ -1,209 +1,153 @@
 <div align="center">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="assets/hero-light.svg">
-  <img alt="jev for OMP — 基于 TypeSafe Jev 的子代理按次模型路由与多订阅额度均衡扩展" src="assets/hero-light.svg" width="100%">
-</picture>
-
-<br>
+# jev-route
 
 [English](README.md) · [日本語](README.ja.md) · **中文**
 
-[![OMP Extensions](https://img.shields.io/badge/OMP-oh--my--pi-18181B?style=flat-square&labelColor=27272A)](https://github.com/can1357/oh-my-pi)
 [![TypeSafe Jev](https://img.shields.io/badge/classifier-jev--1.14.0-059669?style=flat-square&labelColor=27272A)](https://typesafe.ai)
-[![Tests](https://img.shields.io/badge/tests-607_passing-0284C7?style=flat-square&labelColor=27272A)](package.json)
+[![Tests](https://img.shields.io/badge/tests-309_passing-0284C7?style=flat-square&labelColor=27272A)](package.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-B45309?style=flat-square&labelColor=27272A)](LICENSE)
 
-[安装](#安装) · [工作原理](#工作原理) · [额度均衡](#额度均衡quota-balance) · [常用命令](#常用命令) · [pstack for OMP](https://github.com/junkaleb-hash/pstack-omp)
+[配置](#配置) · [挑席位](#挑席位pick-与-tier) · [接力](#接力judge-receipt-与-failover-plan) · [Pi Redroute](#pi-redroute) · [额度](#额度与健康检查)
 
 </div>
 
 ---
 
-两个给 [**oh-my-pi**](https://github.com/can1357/oh-my-pi)（简称 OMP）写的原生扩展，底层接入 [**TypeSafe Jev**](https://typesafe.ai) System One 分类模型。最初是给我自己的 [**pstack for OMP**](https://github.com/junkaleb-hash/pstack-omp) 工作流写的，但不绑死 pstack——任何 OMP 代理都能单独使用。
+`jev-route` 是一个小 CLI，用 [**TypeSafe 的 Jev**](https://typesafe.ai) System One 分类器对任务或 Worker 的回执做封闭选择题。它为 Orca Worker 做两件事，只给建议，Worker 由你启动。
+
+- **席位建议：** `pick` 从你传入的列表里挑一个席位，同时看任务大意和每个账号的额度。
+- **接力：** `judge-receipt` 分清拒答、429 或断流、真卡点；`failover-plan` 给出下一跳。
+
+`extensions/pi-redroute.ts` 把同一套接力带进 Pi 会话，遇 429 时热切换模型。
 
 > [!TIP]
-> **为什么选 Jev？** Jev 专做文本选择题，约 1 秒返回每个选项的校准概率，无输出 token、单次成本约 **$0.00008**。这让每次派子代理都实时挑模型、按多订阅额度动态分摊变得几乎零负担。
+> Jev 约一秒给出带校准概率的选择题答案，每次约 **$0.00008**，不产生输出 token。
 
-| 扩展 | 解决什么问题 | 当前状态 |
-| :--- | :--- | :--- |
-| **`jev-subagent-router`** | 每次派子代理时读真实任务内容，从模型池挑最合适的模型，并按各家订阅残余额度均衡消耗。 | 日常主力在跑（`prod`） |
-| **`jev-context`** | 在长日志写入历史前按块打分筛除，完整原文无损落盘供 `context_recall` 随时取回。 | 默认关闭（配置为 `off`；缺配置时回退 `shadow`） |
+早先的 OMP 扩展（`jev-subagent-router`、`jev-context`）和 `route`、`mode` 命令已下线，可在 git 历史中找到。
 
-## 日常实测数字
+## 配置
 
-| 扩展 | 实测规模 | 延迟与稳定性 | 分类成本 |
-| :--- | :--- | :--- | :--- |
-| **`jev-subagent-router`** *（主力，上线头 2 天）* | **149** 次派活 · **3 家厂商 11 个模型** | 中位数 **918 ms** *（p95 2.06 s）* · **0** 报错 | 约 **$0.00008** / 次 *（共 **$0.0121**）* |
-| **`jev-context`** *（`shadow`，70 个活跃日）* | **1,076** 条长输出 · **375** 条裁剪建议 *（约省 66% token）* | 29 次 HTTP 400 直接放行原文 | 总计 **$0.81** |
-
-*`shadow` 日志只记录它打算藏什么，还不能证明每次裁剪都绝对安全，因此在你主动开启前不会改动实时上下文。*
-
-## 工作原理
-
-<div align="center">
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.svg">
-  <img alt="jev-omp 如何拦截子代理派发、调用 TypeSafe Jev 分类并均衡多订阅额度" src="assets/architecture-light.svg" width="100%">
-</picture>
-
-</div>
-
-### `jev-subagent-router`
-
-OMP 默认关闭 `task.perCallModel`，每个代理在 `/agents` 里只绑死一个固定模型。这个路由器在 `task` 未手动指定模型时把按次选模型补了回来：
-
-1. **模型池与问题树：** [`config/jev-subagent-pools.json`](config/jev-subagent-pools.json) 把代理映射到不同**模型池**。池内可配一组候选模型与一棵问题树（判断说明、带标准的标签、兜底标签）；若直接用 `use` 列出候选模型、不配问题树，则跳过 Jev 直接分摊。
-2. **批量分类：** 代理调 `task` 时，路由器收集所有属于模型池且未指定模型的条目，发一次 Jev 请求走完整条问题路径（超过 20 题自动按每批最多 20 题拆包），输入涵盖目标代理、任务说明、`solutionSpace`、共享上下文与引用的 `local://` 文件。
-3. **置信门槛、额度优先四档与跨窗账本：** 置信分达到 `minConfidence`（默认 `0.7`）即走命中标签，否则走兜底标签。标签的 `use` 按能力先后顺序列出模型，再套一层方括号表示这几个模型并列分活：例如 `["sol", "neon", "opus"]` 在额度健康时优先 `sol`，`[["opus", "neon"], "sol"]` 优先让 `opus` 和 `neon` 分担。开启 `quotaBalance` 后，严格按「额度优先、能力排序其次」的四档（抢用 > 健康 > 吃紧 > 保底）选人。所有 OMP 窗口共用本地账本文件，并行子代理自动摊开。
-4. **评审避开本轮所有作者：** 配了 `reviews` 的池子会追踪本会话上次评审以来所有写代码池用过的模型集合（若未派写代码子代理，则记录主会话自身模型），派评审时把它们全部排除，直到没有未参与写代码的健康/吃紧模型可用为止。
-5. **静态升级：** 完全绕过 Jev。例如 `computer-use` 任务带 `[escalate]` 标记时，无论 Jev 路由开关状态或当前配置档是否在 `allowedOmpProfiles` 内，都直接切到指定的强模型。
-6. **原生钩子与审计日志：** 选定模型在 `before_subagent_spawn` 写入，每次决策记录到 `~/.omp/agent/logs/jev-subagent-router/`。
-
-### 额度均衡（Quota balance）
-
-开启 `quotaBalance` 后，额度健康度永远优先于静态能力顺位。Anthropic、OpenAI Codex、OpenCode Go 通过一次 `omp usage --json` 读取，Antigravity 通过 `PATH` 里的 `agy -p "/usage"` 读取（不消耗模型轮次）；同一订阅下的模型共用读数。
-
-| 机制 | 规则说明 |
-| :--- | :--- |
-| **节奏（Pace）** | 订阅最长周期（周额度）的剩余比例 ÷ 剩余时间比例：`1` 表示刚好重置前用完，`1.5` 表示到期会剩三分之一，`0.6` 表示明显超速消耗。 |
-| **四档分层** | 严格从高到低选：**抢用档**（`pace >= surplusPace`，默认 `1.5`）优先消耗快作废的溢出额度；**健康档**（`pace >= healthyPace`，默认 `0.95`）按标签的 `use` 能力顺位选；**吃紧档**（`pace < healthyPace`）自动退后回血，仅在无抢用/健康候选时由全部非保底吃紧候选按节奏分担；**保底档**（任一窗口含 5 小时触及底线）停用，留给主会话，全员触底才重新参与。 |
-| **底线（Floor）** | 每个窗口默认预留 `reserve`（默认 `10%`，可用 `providerReserve` 按订阅分别设，例如主窗口用的订阅留 `15%`，纯子代理订阅留 `5%` 或 `0%`），按剩余时间等比缩减至重置清零。 |
-| **缓存（Cache）** | 存于 `~/.omp/agent/logs/jev-subagent-router/quota.json`，超 2 分钟在 Jev 分类同时后台刷新；超 15 分钟视作健康（`pace = 1`）；完全缺读数时最多等 15 秒。 |
-
-这套四档分层像一只自适应温控器：哪家订阅降档或超速消耗，节奏一跌破 `healthyPace` 就自动让位休息，等节奏恢复再接活，无需人工硬编码各家订阅档位。
-
-```json
-"quotaBalance": {
-  "reserve": 0.1,
-  "providerReserve": { "anthropic": 0.15, "antigravity-cli": 0.15, "openai-codex": 0.05, "opencode-go": 0 },
-  "healthyPace": 0.95,
-  "surplusPace": 1.5
-}
-```
-
-[`config/jev-subagent-pools.json`](config/jev-subagent-pools.json) 中的扁平 `"work"` 池示例——Jev 只判一次代码区域（后端 / 前端 / 混合），额度健康时按能力顺位派发，额度吃紧或溢出时自动由四档规则接管：
-
-```json
-"work": {
-  "models": {
-    "opus": ["anthropic/claude-opus-5-5:auto"],
-    "neon": ["antigravity-cli/gemini-4-neon:xhigh"],
-    "sol":  ["openai-codex/gpt-6.2-sol:auto"]
-  },
-  "instructions": "Where does the code this delegated assignment works on live?",
-  "labels": {
-    "backend":  { "criteria": "Almost all of it is server-side or non-UI code ...", "use": ["sol", "neon", "opus"] },
-    "frontend": { "criteria": "Almost all of it is user-interface code ...", "use": ["opus", "neon", "sol"] },
-    "both":     { "criteria": "Anything else: UI and server code change together, or no code ...", "use": [["opus", "neon"], "sol"] }
-  },
-  "fallback": "both"
-}
-```
-
-### `jev-context`
-
-编译、测试、lint 的长日志很容易把上下文塞满。`jev-context` 在 `tool_result` **写入历史之前**拦截处理，不破坏已经缓存的提示词前缀：
-
-- 按文件、目录、段落等结构边界切块，交由 Jev 逐块评估后续是否还需要。
-- 只隐藏 Jev 很有把握用不上的块，拿不准的一律保留。*（早期原型反过来只保留 Jev 挑中的块，真实回放中有 17% 的裁剪藏掉了后面用得上的关键信息。）*
-- 完整原文无损留在本地磁盘，代理随时可以调用 `context_recall` 取回。
-
-## 安装
-
-环境要求：**OMP**、**Bun**，以及一个配好 Jev 的模型提供方*（我自己直连 TypeSafe，模型名 `typesafe/jev-1.14.0`）*。
-
-1. **克隆仓库并软链到 `~/.omp/agent/`：**
-
-   ```sh
-   git clone https://github.com/junkaleb-hash/jev-omp.git
-   cd jev-omp
-   ./bin/link
-   ```
-
-   `bin/link` 会把两个扩展、库代码和两份配置原子软链到 `~/.omp/agent/`，碰到已有非软链文件直接拒绝覆盖。*（`OMP_AGENT_DIR` 只改软链落点；运行时扩展固定读取 `~/.omp/agent/config.yml`、`~/.omp/agent/jev-subagent-pools.json` 与 `~/.omp/agent/jev-context.json`。）*
-
-2. **在 `~/.omp/agent/config.yml` 配置 judge 模型：**
-
-   ```yaml
-   modelRoles:
-     judge: typesafe/jev-1.14.0
-   retry:
-     fallbackChains:
-       judge: []        # 可选：按顺序尝试的备用 Jev 节点
-   ```
-
-3. **按需修改 [`config/jev-subagent-pools.json`](config/jev-subagent-pools.json)** 里的代理映射、候选模型与 `allowedOmpProfiles`。
-4. **重启 OMP**，运行 `/jev-router status`。API key 全部走 OMP 模型注册表，仓库内不含任何密钥。
-
-## 独立选模建议：`pick` 与 `mode`
-
-`jev-route` 不依赖 OMP，需要 Node 22.18 或更高版本，从 `~/.config/jev/config.json` 读取 judge 配置（`jev-route init-config` 可生成样例）。`pick` 从你给的候选里推荐一个，`mode` 推荐这件事怎么做。两者都不读 Profile，也不启动 Worker。
+需要 **Node 22.18** 或更高版本，以及一个 Jev 判官。Command Code 以 `typesafe/jev-1.14.0` 提供。
 
 ```sh
 ln -s "$PWD/bin/jev-route.mjs" ~/.local/bin/jev-route
+jev-route init-config      # 写入 ~/.config/jev/config.json
+jev-route health
+```
 
+判官写在 `~/.config/jev/config.json`（`JEV_CONFIG_PATH`）。`apiKey` 不必是明文副本：
+
+| `apiKey` | 来源 |
+| :--- | :--- |
+| `"${COMMANDCODE_API_KEY}"` | 环境变量。 |
+| `"!security find-generic-password -s commandcode -w"` | 一条 shell 命令的输出，与 Pi 的写法相同。每个进程只读一次；命令失败视为缺少密钥。 |
+
+没有配置文件时，由 `COMMANDCODE_API_KEY`、`TYPESAFE_API_KEY`，或 `JEV_URL` 加 `JEV_API_KEY` 配置判官。
+
+## 挑席位：`pick` 与 `tier`
+
+`pick` 从你的列表里推荐一个席位。`tier` 判断直派 Worker 只读（`explore`）还是要改东西（`complex`）。两者都不读配置、不启动 Worker。
+
+```sh
 jev-route pick --brief "Add CSV export to the settings page" --json --seats '[
   {"agent":"claude","model":"claude-opus-5-5","effort":"high"},
   {"agent":"antigravity","model":"gemini-4-neon"}
 ]'
-jev-route mode --brief "Sort these notes into one table" --json
+jev-route pick --brief "Find where quota adapters are registered" --json --tiers '{
+  "explore": [{"agent":"pi","model":"commandcode/meta/muse-ember-1.1"}, {"agent":"pi","model":"commandcode/deepseek/deepseek-v4.1-flash"}],
+  "complex": [{"agent":"antigravity","model":"gemini-4-neon"}, {"agent":"claude","model":"claude-opus-5-5"}]
+}' --tier explore
 ```
 
-`effort` 可以不填。你已经点名模型时直接用，不必调用 `pick`。
+`effort` 可省略。自己点名了模型就直接用，不必调用 `pick`。
 
-| 返回 | 调用方怎么做 |
+| 输出 | 调用方怎么做 |
 | :--- | :--- |
-| `{"index":1}` | 用这一项。序号从 0 起，对应你传入的顺序。 |
-| `{"index":null,"reason":"quota_exhausted"}` | 停下并报告。列出的候选全部耗尽或在冷却中。 |
-| `{"index":null,"reason":"no_judgement","detail":"timeout"}` | 用你排在第一的候选。 |
-| `{"mode":"direct","reason":"..."}` 或 `{"mode":"poteto","reason":"..."}` | 直派一个 Worker，或沿用你已选的 Profile 走 Poteto。 |
-| `{"mode":"unknown","reason":"no_judgement","detail":"..."}` | 自行决定或询问。 |
-| 命令不存在，或退出码非 0 | 按无判断处理。 |
+| `{"index":1}` | 用这个席位。序号从 0 起，按你传入的顺序。 |
+| `{"index":null,"reason":"quota_exhausted"}` | 停下并报告。列出的席位全部耗尽或在冷却。 |
+| `{"index":null,"reason":"no_judgement","detail":"timeout"}` | 用你的第一个席位。 |
+| `{"tier":"explore","index":1}` 等 `pick --tiers` 的结果 | 同上，范围限于该层列表。遇 `quota_exhausted` 停下报告，不换层。 |
+| `{"tier":null,"index":null,"reason":"no_judgement","detail":"..."}` | 没判出层。自己选一层，再带 `--tier` 调用 `pick`。 |
+| `tier` 输出的 `{"tier":"explore","reason":"..."}` | 用只读席位；是 `complex` 就用改东西的席位。`unknown` 表示自己定。 |
+| 命令不存在，或非 0 退出 | 视为没有判断。 |
 
-- **顺序：** 没有判断时取第一项。已知第一项额度耗尽时，`pick` 会返回下一个可用的候选。
-- **重试：** 某一项启动失败后，把它去掉，用同一列表剩下的候选再调一次 `pick`。新序号对应缩短后的列表。
-- **额度：** `pick` 会读取 Orca 管理的全部账号，首次读取可能超过十秒。读不到额度的候选按可用处理。
-- **隐私：** 任务描述会发给你配置的 judge 服务，请先去掉密钥和隐私内容。候选列表不会外发。
+- **顺序：** 没有判断时第一个席位胜出，除非已知它额度耗尽，此时 `pick` 返回下一个可用席位。
+- **重试：** 席位启动失败就把它去掉，用同一列表剩下的部分再调用 `pick`。新序号对应缩短后的列表。
+- **分层：** `--tiers` 替代 `--seats`。`--tier <名>` 在该层内挑。不带它时判官先判 `explore` 还是 `complex`，所以两层都要给，等待最长可达两倍 `--timeout-ms`。
+- **隐私：** 任务大意会发给判官服务商，先去掉密钥和隐私数据。席位不会发出。
 
-## 常用命令
+## 接力：`judge-receipt` 与 `failover-plan`
 
-| 命令 / 工具 | 作用 |
+`judge-receipt` 把 Worker 的回执判为 `deliverable`、`policy_refusal`、`transport_or_empty` 或 `legitimate_blocker`。`failover-plan` 拿已有判定给出下一跳：最多两跳云端，跳过试过的席位，第 2 跳再避开试过的厂商；仅拒答还有一跳无审查本地模型。
+
+```sh
+jev-route failover-plan --verdict policy_refusal --tried pi:commandcode/meta/muse-ember-1.1 --json
+# {"action":"failover_cloud","hop":1,...,"chain":["pi:commandcode/deepseek/deepseek-v4.1-flash"],
+#  "seatSource":{"cloud":"profile","profile":{"profile":"daily","list":"explore"},"uncensored":"default"}}
+echo '{"receipt":{"body":"...","error":"HTTP 429"},"tried":[{"agent":"claude","model":"claude-opus-5-5"}]}' | jev-route judge-receipt
+```
+
+席位取自第一个给出席位的来源，JSON 输出里的 `seatSource` 写明用的是哪个：
+
+| 跳 | 来源（按顺序） |
 | :--- | :--- |
-| `/jev-router status` | 查看当前模式、各家订阅额度节奏、模型池分流权重、派发次数与最近决策 |
-| `/jev-router prod` / `off` | 实时开关 Jev 分类路由*（静态升级不受影响）* |
-| `/jev-context report` | 汇总 `jev-context` 评估条数、估算省下的 token、成本与报错 |
-| `/jev-context mode off\|shadow\|on` | 切换当前会话的 `jev-context` 运行档位 |
-| `context_recall` *（代理工具）* | 取回被 `jev-context` 隐藏（或 shadow 记录）的完整原始输出 |
+| 云端（1–2） | `--seats` → `--tier-policy` → `~/.config/orca-worker-profile/profiles.json`（`JEV_PROFILES_PATH`）的第一套配置：含第一个已试席位的那一层，否则 `complex`；单层配置用 `workers`。都没有时 `cloud` 为 `none`，云端跳以 `no_cloud_seat` 停下，不凭空编出内置席位。 |
+| 无审查（3） | `--uncensored` → tier policy 的 `uncensoredFallback` → `~/.config/jev/pi-fallback.json` 的 `localChain` → 两个内置本地席位。 |
 
-## 感谢
+`--input <path|->` 接收 `{ "verdict", "tried", "seats"?, "tierPolicy"?, "uncensored"?, "unavailable"?, "pureBackend"? }`，命令行参数逐项覆盖其中字段。`--tried` 是 JSON 数组或逗号分隔的席位键（`agent:model`）。`--seats`、`--tier-policy`、`--uncensored` 接受内联 JSON 或文件。`judge-receipt` 的信封（`{ "receipt", "tried", ... }`）接受同样字段，返回判定和 `nextHop`。
 
-- **[TypeSafe](https://typesafe.ai)** — 做了 Jev 和 System One API，让秒级、几乎零成本的任务路由成了现实。两个扩展都用你自己的 key 调用。
-- **[Nyarlathoteppppp](https://github.com/Nyarlathoteppppp)** — `lib/jev-context` 是在 [pi-jev-context](https://github.com/Nyarlathoteppppp/pi-jev-context)（MIT）的基础上改成 OMP 写入前过滤的，详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
-- **[Can Bölük](https://github.com/can1357) & Stencil Labs** — OMP 是我用过最好的 agent harness，两个扩展直接挂 OMP 原生钩子就能跑。
-- **[Lauren Tan](https://github.com/poteto)** — [pstack](https://github.com/cursor/plugins/tree/main/pstack) 按角色分工的思路，就是我给 OMP 写按任务路由的直接原因。
+## Pi Redroute
 
-<details id="testing--privacy">
-<summary><strong>测试套件与离线审计脚本隐私说明</strong></summary>
+`extensions/pi-redroute.ts` 默认开启；`REDROUTE_AUTO=0` 或 `"modelFallback": false` 关闭。在 Pi 自身重试、Command Code 调度器轮换账号之后，它处理落定的回复：
 
-### 运行测试
+- **429、额度、过载或容量错误：** 不调用判官。按该模型的 `fallbackChains` 条目接力提问，再把会话切到答出的云端模型。没有条目的模型最多两跳云端。`[]` 表示不回退。限流永不落到本地模型。
+- **拒答：** 两跳其他厂商的云端，然后本地无审查链，最后拆解再汇总。
+
+`PI_FALLBACK_CONFIG` 或 `~/.config/jev/pi-fallback.json` 替换内置链。内置链覆盖 `commandcode/meta/muse-ember-1.1` 和 `commandcode/deepseek/deepseek-v4.1-flash`（都接到 `opencode-go/deepseek-v4.1-flash`），以及 Claude 和 GLM 模型。键为 `provider/model` 或 `provider/*`，`:high` 等思考后缀会被忽略。`/rr <问题>` 和 `redroute` 工具按需走拒答路径。
+
+```json
+{
+  "modelFallback": true,
+  "fallbackChains": {
+    "commandcode/meta/muse-ember-1.1": ["opencode-go/deepseek-v4.1-flash"],
+    "anthropic/claude-opus-5-5": ["openai-codex/gpt-6.2-sol"],
+    "openai-codex/*": []
+  },
+  "localChain": ["server123/qwen4-35b-uncensored", "colab-g4/qwen3.8-27b-uncensored"]
+}
+```
+
+## 额度与健康检查
+
+`pick`、`quota`、`health` 用同一种方式读额度，共用一个缓存 `~/.local/state/jev/quota-accounts.json`（`XDG_STATE_HOME`），所以 `jev-route quota` 显示的就是 `pick` 看到的。
+
+| 服务商 | 来源 |
+| :--- | :--- |
+| Anthropic、OpenAI Codex、Antigravity | 先读 `orca account list --json` 里的全部账号；再用 Claude 的 OAuth 凭据、Codex app server 或 `agy -p /usage`。 |
+| Command Code | Jev 配置里每个 Command Code 判官的额度。 |
+| OpenCode Go | `OPENCODE_API_KEY`、OpenCode 的 `auth.json`，或 Pi `models.json` 中的 `opencode-go` 密钥。 |
+
+`jev-route quota --refresh` 立即重读。首次读取可能超过十秒。读不到额度的席位视为可用。
+
+## 发布布局
+
+`npm pack` 按 `package.json` 的 `files` 打出可部署集合：`bin/jev-route.mjs`、`lib/jev-router/`、`lib/pi-redroute/` 和 `extensions/pi-redroute.ts`，不含测试。解包后把 `bin/jev-route.mjs` 链接为 `jev-route`，把 `extensions/pi-redroute.ts` 链接进 `~/.pi/agent/extensions/`。Pi 会通过软链接解析相对导入。
+
+## 测试
 
 ```sh
 bun test
 npm run test:node
 ```
 
-共 **34 个文件、607 条测试**（`bun test`）与 **327 条独立 Node 测试**（`npm run test:node`），全程不发任何网络请求——覆盖配置解析、请求拼装、假 judge 路由、独立 `pick`/`mode` 建议、先后顺序、额度节奏与底线、评审避开作者、兜底回退、静态升级、派活匹配与上下文裁剪。
+两者各跑 **309 个测试**，零网络调用，使用临时 home 目录，覆盖判官配置与密钥命令、假判官下的 `pick` 和 `tier`、额度适配器与共用缓存、回执判定、接力计划及其席位来源，以及 Pi 扩展的 429 与拒答路径。
 
-### 离线审计脚本隐私说明（`audit-history.ts`）
+## 致谢
 
-`lib/jev-subagent-router/audit-history.ts` 是独立的离线批处理脚本，不属于两个扩展。它会读本机当前和归档的 OMP 会话记录，把摘录（用户提示、追问、回复和协作消息）通过 HTTPS 发给 Jev 做盲测对比完成率和成本。脚本只遮住被比较的模型名，不做其他脱敏；API key 从环境变量 `TYPESAFE_API_KEY` 读，或只读打开 `~/.omp/agent/agent.db` 获取。只对你能接受外发的会话记录运行这个脚本。
-
-</details>
+- **[TypeSafe](https://typesafe.ai)** 打造了 Jev 和 System One API，让亚秒级、不到一分钱的任务路由成为现实。
+- **[Lauren Tan](https://github.com/poteto)**：她在 [pstack](https://github.com/cursor/plugins/tree/main/pstack) 中按角色分工的工作流，是我做按任务选模型的起因。
 
 ---
 
-**许可协议：** MIT，© 2026 Kaleb（[`LICENSE`](LICENSE)）。`lib/jev-context/` 源自 MIT 许可的 `pi-jev-context`，见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+**许可：** MIT，© 2026 Kaleb（[`LICENSE`](LICENSE)）。另见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。

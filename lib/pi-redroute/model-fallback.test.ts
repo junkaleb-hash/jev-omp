@@ -9,7 +9,6 @@ import {
   isRateLimitError,
   loadFallbackSettings,
   parseFallbackSettings,
-  readOmpRetrySettings,
   resolveFallbackChain,
   stripThinkingSuffix,
 } from "./model-fallback.ts";
@@ -31,8 +30,10 @@ test("thinking suffixes are stripped but model tags stay", () => {
   assert.equal(stripThinkingSuffix("ollama/qwen3:8b"), "ollama/qwen3:8b");
 });
 
-test("built-in chains match the OMP chains in daily use", () => {
+test("built-in chains cover the daily seats, including the Muse Ember explore seat", () => {
   const chain = (ref: string) => resolveFallbackChain(DEFAULT_FALLBACK_CHAINS, ref);
+  assert.deepEqual(chain("commandcode/meta/muse-ember-1.1"), ["opencode-go/deepseek-v4.1-flash"]);
+  assert.deepEqual(chain("commandcode/meta/muse-ember-1.1:max"), ["opencode-go/deepseek-v4.1-flash"]);
   assert.deepEqual(chain("commandcode/deepseek/deepseek-v4.1-flash"), ["opencode-go/deepseek-v4.1-flash"]);
   assert.deepEqual(chain("anthropic/claude-fable-5-2"), ["openai-codex/gpt-6.3-astra"]);
   assert.deepEqual(chain("anthropic/claude-opus-5-5:high"), ["openai-codex/gpt-6.2-sol"]);
@@ -66,61 +67,20 @@ test("settings keep only well-formed fields", () => {
   assert.deepEqual(parseFallbackSettings({ modelFallback: false, localChain: [] }), { modelFallback: false });
 });
 
-const OMP_CONFIG = `# OMP agent settings
-browser:
-  relay: true
-retry:
-  maxRetries: 3 # inline comment
-  modelFallback: false
-  fallbackChains:
-    commandcode/deepseek/deepseek-v4.1-flash:
-      - opencode-go/deepseek-v4.1-flash
-    "anthropic/claude-opus-5-5":
-      - 'openai-codex/gpt-6.2-sol:high' # keep effort
-      - openai-codex/gpt-6.3-astra
-    anthropic/claude-fable-5-2: ["openai-codex/gpt-6.3-astra", zhipu/glm-5.3]
-    openai-codex/*: []
-    dangling/key:
-  fallbackOn: any
-computer:
-  enabled: true
-`;
-
-test("the OMP reader takes retry.modelFallback and retry.fallbackChains and nothing else", () => {
-  const expected = {
-    modelFallback: false,
-    fallbackChains: {
-      "commandcode/deepseek/deepseek-v4.1-flash": ["opencode-go/deepseek-v4.1-flash"],
-      "anthropic/claude-opus-5-5": ["openai-codex/gpt-6.2-sol:high", "openai-codex/gpt-6.3-astra"],
-      "anthropic/claude-fable-5-2": ["openai-codex/gpt-6.3-astra", "zhipu/glm-5.3"],
-      "openai-codex/*": [],
-    },
-  };
-  assert.deepEqual(readOmpRetrySettings(OMP_CONFIG), expected);
-  assert.deepEqual(readOmpRetrySettings("browser:\n  relay: true\n"), {});
-  assert.deepEqual(readOmpRetrySettings("retry:\n  fallbackChains: {}\n"), { fallbackChains: {} });
-
-  // Under Bun, check the reader against a real YAML parser; a null chain is dropped by both after parsing.
-  const parseYaml = (globalThis as { Bun?: { YAML?: { parse(text: string): unknown } } }).Bun?.YAML?.parse;
-  if (parseYaml) {
-    const { retry } = parseYaml(OMP_CONFIG) as { retry: Record<string, unknown> };
-    assert.deepEqual(parseFallbackSettings(retry), parseFallbackSettings(readOmpRetrySettings(OMP_CONFIG)));
-  }
-});
-
-test("pi-fallback.json wins over OMP's config.yml, which wins over built-in defaults", (t) => {
+test("pi-fallback.json wins over built-in defaults, and OMP's config.yml is no longer read", (t) => {
   const home = mkdtempSync(join(tmpdir(), "pi-fallback-home-"));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const env = { HOME: home };
   assert.deepEqual(loadFallbackSettings(env), {});
   assert.equal(loadRedrouteConfig(env).fallbackChains, DEFAULT_FALLBACK_CHAINS);
 
+  // Wave 3 deletes ~/.omp; a leftover retry block there must not change anything.
   mkdirSync(join(home, ".omp", "agent"), { recursive: true });
-  writeFileSync(join(home, ".omp", "agent", "config.yml"), OMP_CONFIG);
-  const omp = loadRedrouteConfig(env);
-  assert.equal(omp.autoMode, false, "OMP modelFallback: false turns auto mode off");
-  assert.deepEqual(resolveFallbackChain(omp.fallbackChains, "anthropic/claude-opus-5-5"), ["openai-codex/gpt-6.2-sol", "openai-codex/gpt-6.3-astra"]);
-  assert.equal(resolveFallbackChain(omp.fallbackChains, "zhipu/glm-5.3"), null, "a file's chains replace the defaults");
+  writeFileSync(join(home, ".omp", "agent", "config.yml"), "retry:\n  modelFallback: false\n  fallbackChains:\n    zhipu/glm-5.3: []\n");
+  assert.deepEqual(loadFallbackSettings(env), {});
+  const defaults = loadRedrouteConfig(env);
+  assert.equal(defaults.autoMode, true);
+  assert.equal(defaults.fallbackChains, DEFAULT_FALLBACK_CHAINS);
 
   mkdirSync(join(home, ".config", "jev"), { recursive: true });
   const jsonPath = join(home, ".config", "jev", "pi-fallback.json");
@@ -134,8 +94,5 @@ test("pi-fallback.json wins over OMP's config.yml, which wins over built-in defa
   const explicit = join(home, "explicit.json");
   writeFileSync(explicit, "{ not json");
   assert.deepEqual(loadFallbackSettings({ ...env, PI_FALLBACK_CONFIG: explicit }), {}, "a broken file falls back to defaults");
-  assert.deepEqual(
-    loadFallbackSettings({ ...env, XDG_CONFIG_HOME: join(home, "absent") }).modelFallback, false,
-    "without the JSON file, OMP's settings apply",
-  );
+  assert.deepEqual(loadFallbackSettings({ ...env, XDG_CONFIG_HOME: join(home, "absent") }), {}, "XDG_CONFIG_HOME moves the file");
 });

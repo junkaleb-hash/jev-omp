@@ -2,11 +2,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { DEFAULT_CATALOG } from "./catalog.ts";
 import { planFailoverHop } from "./failover-plan.ts";
-import { createJevRouter } from "./router.ts";
-import { choice } from "./test-fixtures.ts";
-import { DEFAULT_TIER_POLICY, parseTierPolicy } from "./tier-policy.ts";
+import { POLICY } from "./test-fixtures.ts";
+import { parseTierPolicy } from "./tier-policy.ts";
 
-const policy = parseTierPolicy(DEFAULT_TIER_POLICY, DEFAULT_CATALOG);
+const policy = parseTierPolicy(POLICY, DEFAULT_CATALOG);
 const sol = "codex:gpt-6.2-sol";
 const neon = "antigravity:gemini-4-neon";
 const opus = "claude:claude-opus-5-5";
@@ -54,7 +53,7 @@ test("non-backend refusal from Neon offers Opus and Sol in order", () => {
 
 test("a non-backend cloud hop includes a backend fallback outside primary", () => {
   const customPolicy = parseTierPolicy({
-    mainTier: { ...DEFAULT_TIER_POLICY.mainTier, primary: [DEFAULT_TIER_POLICY.mainTier.primary[0]] },
+    mainTier: { ...POLICY.mainTier, primary: [POLICY.mainTier.primary[0]] },
   }, DEFAULT_CATALOG);
   assert.deepEqual(planFailoverHop({ ...refusal, policy: customPolicy, pureBackend: false, tried: [opus, sol] }), {
     action: "failover_cloud", hop: 2,
@@ -63,32 +62,10 @@ test("a non-backend cloud hop includes a backend fallback outside primary", () =
   });
 });
 
-for (const [label, role, kind, plan] of [
-  ["review hop one", "review", "review", planFailoverHop({ ...refusal, tried: [neon] })],
-  ["unavailable Neon", "feature", "backend", planFailoverHop({
-    ...refusal, tried: [sol], pureBackend: true, unavailable: [neon],
-  })],
-] as const) {
-  test(`routing the cloud plan for ${label} picks the first remaining seat`, async () => {
-    assert.equal(plan.action, "failover_cloud");
-    assert.equal(plan.chain[0], opus);
-    const router = createJevRouter({
-      judges: [], quotaAdapters: [],
-      judgeClient: { async decide() {
-        return { answers: { kind: choice(kind), difficulty: choice("substantial") }, ms: 1, attempts: [] };
-      } },
-    });
-    const decision = await router.route({
-      brief: "Continue the task", role, tierPolicy: DEFAULT_TIER_POLICY, quotaSnapshots: {}, ...plan.route,
-    });
-    assert.equal(decision.seat.key, opus);
-  });
-}
-
 test("cloud hop two stably prefers new vendors and keeps remaining tried vendors in the chain", () => {
   const alternateOpenAI = { key: "openai-backup", agent: "codex", model: "gpt-6.3-astra" };
   const customPolicy = parseTierPolicy({
-    mainTier: { primary: [alternateOpenAI, ...DEFAULT_TIER_POLICY.mainTier.primary] },
+    mainTier: { primary: [alternateOpenAI, ...POLICY.mainTier.primary] },
   }, DEFAULT_CATALOG);
   assert.deepEqual(planFailoverHop({
     ...refusal, policy: customPolicy, tried: [sol, { agent: "pi", model: "openai/gpt-6.2-sol" }], unavailable: [sol, neon, neon],

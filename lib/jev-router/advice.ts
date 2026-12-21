@@ -23,12 +23,6 @@ interface NoJudgement {
  */
 export type SeatPick = { index: number } | { index: null; reason: "quota_exhausted" } | ({ index: null } & NoJudgement);
 
-const MODES = {
-  direct: "One worker in a single pass, with no software architecture design or independent code review: research, reading, organizing material, writing, a lookup, a small clear code change, or operations work such as multi-host or multi-device ops, deploying or installing off-the-shelf tools, VPN, proxy, Clash, mihomo, sing-box, or YAML configuration, and routine config sync, even across many machines.",
-  poteto: "Multi-module software engineering only: architecture or design planning, code implementation across several files, and independent code review, as in a feature, a major refactor, or a complex code bug or performance fix. Ops, proxy, or config rollouts that write no application code are not poteto.",
-};
-export type ModeAdvice = { mode: keyof typeof MODES; reason: string } | ({ mode: "unknown" } & NoJudgement);
-
 const DIRECT_TIERS = {
   explore: "Read-only investigation without editing files: searching code, reading docs, looking up facts, surveying a repo, or summarizing findings.",
   complex: "Work that edits files, writes or refactors code, fixes bugs, builds features, changes configs, runs migrations, or requires deep multi-step reasoning.",
@@ -127,12 +121,6 @@ async function judgeChoice<K extends string>(
   if (!acceptedChoice) return { reason: "no_judgement", detail: degradedReason?.code ?? "malformed_answer" };
   const choice = acceptedChoice as K;
   return { choice, reason: criteria[choice] };
-}
-
-/** Recommends how to run a task. It neither chooses a Poteto profile nor starts anything. */
-export async function adviseMode(router: JevRouter, request: AdviceRequest): Promise<ModeAdvice> {
-  const advice = await judgeChoice(router, request, "mode", "Choose how this task should be run.", MODES);
-  return "choice" in advice ? { mode: advice.choice, reason: advice.reason } : { mode: "unknown", ...advice };
 }
 
 /** Recommends whether a direct worker only reads (`explore`) or also changes things (`complex`). It starts nothing. */

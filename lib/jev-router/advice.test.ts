@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { mock, test } from "node:test";
 import { runCli } from "./cli.ts";
 import {
-  adviseMode, adviseTier, aggregateAccountSnapshots, createJevRouter, createStaticQuotaAdapter, pickSeat, pickTierSeat,
+  adviseTier, aggregateAccountSnapshots, createJevRouter, createStaticQuotaAdapter, pickSeat, pickTierSeat,
 } from "./index.ts";
 import type { PickSeat, QuotaSnapshot, QuotaSourceAdapter, TierSeats } from "./index.ts";
 import { choice, endpoint, fixtureDir, mockFetch } from "./test-fixtures.ts";
@@ -508,83 +508,7 @@ test("pickTierSeat rejects malformed tiers and unknown tiers before reading quot
   assert.deepEqual([read, asked], [[], []]);
 });
 
-test("adviseMode classifies direct, poteto, and degraded unknown outcomes without touching quota or ledger", async () => {
-  let quotaCalled = false;
-  let ledgerCalled = false;
-  const sideEffectGuards = {
-    quotaAdapters: [{
-      id: "guard", providers: ["anthropic", "antigravity-cli", "openai-codex"], standard: "custom" as const,
-      fetch() { quotaCalled = true; return {}; },
-    }],
-    ledger: { pick() { ledgerCalled = true; return ""; } },
-  };
-
-  const directRouter = createJevRouter({ ...baseOptions, ...sideEffectGuards, fetchImpl: responder({ mode: choice("direct") }) });
-  const direct = await adviseMode(directRouter, { brief: "Sort these notes into one table" });
-  assert.equal(direct.mode, "direct");
-  assert.ok(direct.reason.length > 0);
-
-  const potetoRouter = createJevRouter({ ...baseOptions, ...sideEffectGuards, fetchImpl: responder({ mode: choice("poteto") }) });
-  const poteto = await adviseMode(potetoRouter, { brief: "Refactor auth middleware and add integration tests" });
-  assert.equal(poteto.mode, "poteto");
-  assert.ok(poteto.reason.length > 0);
-
-  assert.equal(quotaCalled, false);
-  assert.equal(ledgerCalled, false);
-
-  const split = choice("direct", { direct: 0.52, poteto: 0.48 }, 0.04);
-  for (const [detail, router] of [
-    ["low_signal", createJevRouter({ ...baseOptions, fetchImpl: responder({ mode: split }) })],
-    ["no_judge_configured", createJevRouter({ ...baseOptions, judges: [] })],
-    ["missing_api_key", createJevRouter({ ...baseOptions, judges: [{ ...endpoint, apiKey: "" }] })],
-    ["timeout", createJevRouter({ ...baseOptions, fetchImpl: mockFetch(() => new Promise(() => {})) })],
-    ["http_error", createJevRouter({ ...baseOptions, fetchImpl: mockFetch(() => new Response("down", { status: 502 })) })],
-    ["network_error", createJevRouter({ ...baseOptions, fetchImpl: mockFetch(() => { throw new Error("reset"); }) })],
-    ["malformed_answer", createJevRouter({ ...baseOptions, fetchImpl: responder({}) })],
-  ] as const) {
-    assert.deepEqual(
-      await adviseMode(router, { brief: "Handle task", timeoutMs: 25 }),
-      { mode: "unknown", reason: "no_judgement", detail },
-    );
-  }
-
-  await assert.rejects(
-    adviseMode(directRouter, { brief: null as unknown as string }),
-    /The task brief must be a string\./,
-  );
-});
-
-test("adviseMode sends ops rollouts like the 2026-12-21 VPN briefs to direct and keeps multi-file features on poteto", async () => {
-  type ModeBody = { state: unknown; questions: { mode: { type: string; criteria: { direct: string; poteto: string } } } };
-  const cases = [
-    ["Deploy sing-box proxy on remote Debian VPS, add candidate node to Mac Clash Verge, Pixel Fold Clash, and iPhone Clash Mi YAML without switching active egress, and switch remote Linux mihomo global egress with backup and zero-disconnect hot reload", "direct"],
-    ["在 198.104.122.196 部署 sing-box 代理，并把节点加入 Mac Clash Verge、Pixel Fold、iPhone YAML 和切换 .11 mihomo 全局出口", "direct"],
-    ["Add CSV export across the API handler, the export service, and the settings page, with integration tests", "poteto"],
-  ] as const;
-  for (const [brief, mode] of cases) {
-    const bodies: ModeBody[] = [];
-    const router = createJevRouter({ ...baseOptions, fetchImpl: mockFetch((_url, init) => {
-      bodies.push(JSON.parse(String(init?.body)));
-      return Response.json({ answers: { mode: choice(mode) } });
-    }) });
-    const advice = await adviseMode(router, { brief });
-
-    assert.equal(bodies.length, 1);
-    const [{ state, questions }] = bodies;
-    assert.equal(state, brief);
-    assert.deepEqual(Object.keys(questions), ["mode"]);
-    assert.equal(questions.mode.type, "choice");
-    const { criteria } = questions.mode;
-    for (const pattern of [/multi-host or multi-device ops/, /off-the-shelf tools/, /VPN, proxy/, /YAML configuration/, /config sync/]) {
-      assert.match(criteria.direct, pattern);
-    }
-    assert.match(criteria.poteto, /^Multi-module software engineering only/);
-    assert.match(criteria.poteto, /Ops, proxy, or config rollouts that write no application code are not poteto/);
-    assert.deepEqual(advice, { mode, reason: criteria[mode] });
-  }
-});
-
-test("CLI pick and mode support JSON, text, --brief-file, --seats file, --timeout-ms, and clean validation errors", async (t) => {
+test("CLI pick supports JSON, text, --brief-file, --seats file, --timeout-ms, and clean validation errors", async (t) => {
   const dir = fixtureDir(t);
   const stateDir = join(dir, "state");
   const configPath = join(dir, "config.json");
@@ -613,14 +537,13 @@ test("CLI pick and mode support JSON, text, --brief-file, --seats file, --timeou
     return { code, out, errors };
   };
 
-  // --help lists pick and mode.
+  // --help lists pick, and the retired route and mode commands are gone.
   const help = await run(["--help"]);
   assert.equal(help.code, 0);
   assert.match(help.out[0], /jev-route pick /);
-  assert.match(help.out[0], /jev-route mode /);
+  assert.doesNotMatch(help.out[0], /jev-route (?:route|mode) /);
 
   // Mock fetch for live CLI calls.
-  let modeReply: unknown = choice("poteto");
   let kindReply: unknown = choice("debug");
   let hangJudge = false;
   const fetchMock = mock.method(globalThis, "fetch", async (_url: unknown, init?: RequestInit) => {
@@ -629,8 +552,6 @@ test("CLI pick and mode support JSON, text, --brief-file, --seats file, --timeou
         init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new Error("aborted")), { once: true });
       });
     }
-    const body = JSON.parse(String(init?.body ?? "{}"));
-    if (body.questions?.mode) return Response.json({ answers: { mode: modeReply } });
     return Response.json({ answers: { kind: kindReply } });
   });
   t.after(() => fetchMock.mock.restore());
@@ -645,38 +566,17 @@ test("CLI pick and mode support JSON, text, --brief-file, --seats file, --timeou
   assert.equal(pickText.code, 0);
   assert.equal(pickText.out[0], "Seat 1");
 
-  // mode --json and text output
-  const modeJson = await run(["mode", "--brief", "Refactor routing layer", "--config", configPath, "--timeout-ms", "2000", "--json"]);
-  assert.equal(modeJson.code, 0, modeJson.errors.join("\n"));
-  assert.equal(JSON.parse(modeJson.out[0]).mode, "poteto");
-
-  modeReply = choice("direct");
-  const modeText = await run(["mode", "--brief-file", briefPath, "--config", configPath]);
-  assert.equal(modeText.code, 0);
-  assert.match(modeText.out[0], /^direct: /);
-
-  // --timeout-ms is forwarded to the judge for both pick and mode.
+  // --timeout-ms is forwarded to the judge.
   hangJudge = true;
   const pickTimeout = await run(["pick", "--brief", "Task", "--seats", seatsPath, "--config", configPath, "--timeout-ms", "500", "--json"]);
   assert.equal(pickTimeout.code, 0);
   assert.deepEqual(JSON.parse(pickTimeout.out[0]), { index: null, reason: "no_judgement", detail: "timeout" });
 
-  const modeTimeout = await run(["mode", "--brief", "Task", "--config", configPath, "--timeout-ms", "500", "--json"]);
-  assert.equal(modeTimeout.code, 0);
-  assert.deepEqual(JSON.parse(modeTimeout.out[0]), { mode: "unknown", reason: "no_judgement", detail: "timeout" });
   hangJudge = false;
 
-  // mode and pick without API key or with explicit empty judges -> distinct no_judgement details
+  // pick without API key or with explicit empty judges -> distinct no_judgement details
   const emptyConfigPath = join(dir, "empty-config.json");
   writeFileSync(emptyConfigPath, JSON.stringify({ judges: [] }));
-
-  const modeMissingKey = await run(["mode", "--brief", "Quick question", "--json"]);
-  assert.equal(modeMissingKey.code, 0);
-  assert.deepEqual(JSON.parse(modeMissingKey.out[0]), { mode: "unknown", reason: "no_judgement", detail: "missing_api_key" });
-
-  const modeNoJudge = await run(["mode", "--brief", "Quick question", "--config", emptyConfigPath, "--json"]);
-  assert.equal(modeNoJudge.code, 0);
-  assert.deepEqual(JSON.parse(modeNoJudge.out[0]), { mode: "unknown", reason: "no_judgement", detail: "no_judge_configured" });
 
   const pickMissingKey = await run(["pick", "--brief", "Task", "--seats", JSON.stringify([opusSeat, neonSeat]), "--json"]);
   assert.equal(pickMissingKey.code, 0);
@@ -712,11 +612,11 @@ test("CLI pick and mode support JSON, text, --brief-file, --seats file, --timeou
     [["pick", "--brief", "Task", "--seats", JSON.stringify([{ agent: "claude" }])], /Each seat needs an agent and a model\./],
     [["pick", "--brief", "Task", "--seats", JSON.stringify([{ agent: "claude", model: "claude-opus-5-5", effort: 9 }])], /Seat effort must be a string\./],
     [["pick", "--brief", "Task", "--seats", seatsPath, "--timeout-ms", "0"], /--timeout-ms must be a positive number\./],
-    [["mode", "--brief", "Task", "--timeout-ms", "-5"], /--timeout-ms must be a positive number\./],
-    [["mode", "--brief", "Task", "--timeout-ms", "abc"], /--timeout-ms must be a positive number\./],
-    [["mode", "--brief", "Task", "--seats", "[]"], /Unknown option\./],
-    [["mode"], /--brief or --brief-file is required\./],
-    [["mode", "--brief", "a", "--brief-file", briefPath], /Pass either --brief or --brief-file\./],
+    [["tier", "--brief", "Task", "--timeout-ms", "-5"], /--timeout-ms must be a positive number\./],
+    [["tier", "--brief", "Task", "--timeout-ms", "abc"], /--timeout-ms must be a positive number\./],
+    [["tier", "--brief", "a", "--brief-file", briefPath], /Pass either --brief or --brief-file\./],
+    [["mode", "--brief", "Task"], /Unknown command\./],
+    [["route", "--brief", "Task", "--seats", seatsPath], /Unknown command\./],
   ] as const) {
     const res = await run([...args]);
     assert.equal(res.code, 1);
@@ -724,6 +624,36 @@ test("CLI pick and mode support JSON, text, --brief-file, --seats file, --timeou
     assert.match(res.errors[0] ?? "", pattern);
     assert.doesNotMatch(res.errors.join("\n"), /fixture-judge-secret/);
   }
+});
+
+test("CLI quota and health read the same all-accounts cache that pick writes", async (t) => {
+  const dir = fixtureDir(t);
+  const stateDir = join(dir, "state");
+  const configPath = join(dir, "config.json");
+  const env = { HOME: dir, XDG_CONFIG_HOME: join(dir, "config"), XDG_STATE_HOME: stateDir, PATH: "" };
+  // A Command Code judge also names a Command Code quota account.
+  writeFileSync(configPath, JSON.stringify({ judges: [{ ...endpoint, name: "commandcode", url: "https://api.commandcode.ai/provider/v1/systemone" }] }));
+  const run = async (...args: string[]) => {
+    const out: string[] = [];
+    const code = await runCli(args, { env, stdout: (text) => out.push(text), stderr: (text) => assert.fail(text) });
+    assert.equal(code, 0);
+    return out;
+  };
+
+  assert.deepEqual(await run("quota"), ["No quota readings are cached."]);
+  const weekly = { fetchedAt: Date.now(), windows: [{ id: "weekly", remaining: 0.42, durationMs: 7 * DAY, resetsAt: Date.now() + DAY }] };
+  writeQuotaCache(stateDir, { anthropic: weekly });
+  assert.deepEqual(JSON.parse((await run("quota", "--json")).join("\n")).anthropic.snapshot.windows[0].remaining, 0.42);
+  assert.deepEqual(await run("quota", "--providers", "anthropic"), ["anthropic — weekly 42% remaining"]);
+  assert.equal(existsSync(join(stateDir, "jev", "quota.json")), false);
+
+  const health = JSON.parse((await run("health", "--config", configPath, "--json")).join("\n"));
+  assert.equal(health.status, "ready");
+  assert.deepEqual(health.quotaAdapters.map(({ id }: { id: string }) => id), ["orca-accounts-fallback", "opencode-go-usage", "commandcode-usage"]);
+  assert.deepEqual(health.quotaAdapters.map(({ providers }: { providers: string[] }) => providers), [
+    ["anthropic", "openai-codex", "antigravity-cli"], ["opencode-go"], ["commandcode"],
+  ]);
+  assert.ok(!JSON.stringify(health).includes(endpoint.apiKey));
 });
 
 test("CLI tier and pick --tiers keep the pick inside one tier, report a spent tier, and reject malformed tier input", async (t) => {
@@ -840,7 +770,7 @@ test("package ./advice export and a clean installed release directory without te
   // Verify the ./advice package export from the repository checkout.
   const exported = spawnSync(
     process.execPath,
-    ["-e", 'import("jev-omp/advice").then(m => console.log(typeof m.pickSeat, typeof m.adviseMode))'],
+    ["-e", 'import("jev-omp/advice").then(m => console.log(typeof m.pickSeat, typeof m.pickTierSeat))'],
     { env, encoding: "utf8" },
   );
   assert.equal(exported.status, 0, exported.stderr);
@@ -850,11 +780,11 @@ test("package ./advice export and a clean installed release directory without te
   const help = spawnSync(link, ["--help"], { env, encoding: "utf8" });
   assert.equal(help.status, 0, help.stderr);
   assert.match(help.stdout, /jev-route pick /);
-  assert.match(help.stdout, /jev-route mode /);
+  assert.match(help.stdout, /jev-route failover-plan /);
 
-  const mode = spawnSync(link, ["mode", "--brief", "Sort these notes", "--json"], { env, encoding: "utf8" });
-  assert.equal(mode.status, 0, mode.stderr);
-  assert.deepEqual(JSON.parse(mode.stdout), { mode: "unknown", reason: "no_judgement", detail: "missing_api_key" });
+  const tier = spawnSync(link, ["tier", "--brief", "Sort these notes", "--json"], { env, encoding: "utf8" });
+  assert.equal(tier.status, 0, tier.stderr);
+  assert.deepEqual(JSON.parse(tier.stdout), { tier: "unknown", reason: "no_judgement", detail: "missing_api_key" });
 
   // Non-subscription agent runs without spawning external provider CLIs.
   const pick = spawnSync(
