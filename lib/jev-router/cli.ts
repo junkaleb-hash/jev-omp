@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { adviseMode, adviseTier, pickSeat, pickTierSeat } from "./advice.ts";
 import type { PickSeat, TierSeats } from "./advice.ts";
+import { runFailoverPlanCommand } from "./cli-failover-plan.ts";
 import { runJudgeReceiptCommand } from "./cli-judge-receipt.ts";
 import { defaultConfigPath, writeSampleConfig } from "./config.ts";
 import type { Env } from "./config.ts";
@@ -16,6 +17,7 @@ const usage = [
   "jev-route mode --brief <text> [--brief-file <path>] [--timeout-ms <ms>] [--config <path>] [--json]",
   "jev-route tier --brief <text> [--brief-file <path>] [--timeout-ms <ms>] [--config <path>] [--json]",
   "jev-route judge-receipt [--input <path|->] [--config <path>] [--timeout-ms <ms>]",
+  "jev-route failover-plan [--input <path|->] [--verdict <deliverable|policy_refusal|transport_or_empty|legitimate_blocker>] [--tried <json|csv>] [--seats <json|file>] [--uncensored <json|file>] [--unavailable <csv>] [--pure-backend] [--json]",
   "jev-route quota [--providers <comma-separated>] [--refresh] [--json]",
   "jev-route health [--config <path>] [--json]",
   "jev-route init-config [--path <path>] [--force]",
@@ -27,6 +29,7 @@ const flagSets: Record<string, { value: string[]; boolean: string[] }> = {
   mode: { value: ["brief", "brief-file", "timeout-ms", "config"], boolean: ["json"] },
   tier: { value: ["brief", "brief-file", "timeout-ms", "config"], boolean: ["json"] },
   "judge-receipt": { value: ["input", "config", "timeout-ms"], boolean: [] },
+  "failover-plan": { value: ["input", "verdict", "tried", "seats", "uncensored", "unavailable"], boolean: ["pure-backend", "json"] },
   quota: { value: ["providers"], boolean: ["refresh", "json"] },
   health: { value: ["config"], boolean: ["json"] },
   "init-config": { value: ["path"], boolean: ["force"] },
@@ -112,6 +115,7 @@ export async function runCli(args: readonly string[], io: CliIO = {}): Promise<n
   }
   const { values, flags } = parsed;
   if (command === "judge-receipt") return runJudgeReceiptCommand(values, io, out, err);
+  if (command === "failover-plan") return runFailoverPlanCommand(values, flags, io, out, err);
   if (command === "init-config") {
     try {
       writeSampleConfig(values.path ?? defaultConfigPath(env), { force: flags.has("force") });
