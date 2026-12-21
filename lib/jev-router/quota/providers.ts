@@ -6,6 +6,8 @@ import { createClaudeQuotaAdapter } from "./claude.ts";
 import type { ClaudeQuotaOptions } from "./claude.ts";
 import { createCodexQuotaAdapter } from "./codex.ts";
 import type { CodexQuotaOptions } from "./codex.ts";
+import { createCommandCodeQuotaAdapter } from "./commandcode.ts";
+import type { CommandCodeQuotaOptions } from "./commandcode.ts";
 import { createOrcaAccountsQuotaAdapter } from "./orca-accounts.ts";
 import type { OrcaAccountsQuotaOptions } from "./orca-accounts.ts";
 import {
@@ -147,6 +149,8 @@ export interface DefaultQuotaAdapterOptions extends ProviderIO {
   codex?: CodexQuotaOptions;
   agy?: AgyQuotaOptions;
   openCodeGo?: OpenCodeGoQuotaOptions;
+  /** Its judge options name the Jev config whose Command Code judges get a quota reading. */
+  commandCode?: CommandCodeQuotaOptions;
 }
 
 export function createDefaultQuotaAdapters(options: DefaultQuotaAdapterOptions = {}): QuotaSourceAdapter[] {
@@ -156,8 +160,9 @@ export function createDefaultQuotaAdapters(options: DefaultQuotaAdapterOptions =
     createCodexQuotaAdapter({ ...options, ...options.codex }),
     createAgyQuotaAdapter({ ...options, ...options.agy }),
   ];
-  const openCodeGo = createOpenCodeGoQuotaAdapter({ ...options, ...options.openCodeGo });
-  if (!orcaAccounts) return [...accounts, openCodeGo];
+  const commandCode = createCommandCodeQuotaAdapter({ ...options, ...options.commandCode });
+  const others = [createOpenCodeGoQuotaAdapter({ ...options, ...options.openCodeGo }), ...(commandCode.providers.length ? [commandCode] : [])];
+  if (!orcaAccounts) return [...accounts, ...others];
   const orca = createOrcaAccountsQuotaAdapter({ ...options, ...(orcaAccounts === true ? undefined : orcaAccounts) });
-  return [createFallbackQuotaAdapter([orca, ...accounts], "orca-accounts-fallback"), openCodeGo];
+  return [createFallbackQuotaAdapter([orca, ...accounts], "orca-accounts-fallback"), ...others];
 }

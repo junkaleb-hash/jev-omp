@@ -335,6 +335,33 @@ test("pickSeat never borrows models outside --seats and never sends candidate se
   assert.match(payloads[0], /Adjust button spacing/);
 });
 
+test("a router built from a Jev config reads Command Code quota, so pickSeat does not pick a spent Command Code plan", async (t) => {
+  const dir = fixtureDir(t);
+  const configPath = join(dir, "jev.json");
+  writeFileSync(configPath, JSON.stringify({ judges: [
+    { name: "commandcode", url: "https://api.commandcode.ai/provider/v1/systemone", model: "typesafe/jev-1.14.0", apiKey: "fixture-cc-key" },
+  ] }));
+  let left = 0;
+  const authorizations = new Set<string | null>();
+  const router = createJevRouter({
+    env: { HOME: dir, XDG_CONFIG_HOME: join(dir, "absent") }, configPath, maxRetries: 0,
+    fetchImpl: responder({ kind: choice("research") }),
+    defaultQuotaOptions: { commandCode: { fetchImpl: mockFetch((url, init) => {
+      authorizations.add(new Headers(init?.headers).get("authorization"));
+      const path = new URL(String(url)).pathname;
+      if (path === "/alpha/billing/credits") return Response.json({ credits: { monthlyCredits: left }, windowLimits: { limited: false } });
+      return Response.json(path === "/alpha/usage/summary" ? { totalMonthlyCredits: 35 - left } : {});
+    }) } },
+  });
+  const ember: PickSeat = { agent: "pi", model: "commandcode/meta/muse-ember-1.1", effort: "high" };
+
+  assert.deepEqual(await pickSeat(router, [ember], { brief: "Survey the repo" }), { index: null, reason: "quota_exhausted" });
+  assert.deepEqual([...authorizations], ["Bearer fixture-cc-key"]);
+  left = 30;
+  await router.refreshQuota(["commandcode"]);
+  assert.deepEqual(await pickSeat(router, [ember], { brief: "Survey the repo" }), { index: 0 });
+});
+
 test("adviseMode classifies direct, poteto, and degraded unknown outcomes without touching quota or ledger", async () => {
   let quotaCalled = false;
   let ledgerCalled = false;
