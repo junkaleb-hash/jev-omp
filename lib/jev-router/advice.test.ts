@@ -554,6 +554,36 @@ test("adviseMode classifies direct, poteto, and degraded unknown outcomes withou
   );
 });
 
+test("adviseMode sends ops rollouts like the 2026-12-21 VPN briefs to direct and keeps multi-file features on poteto", async () => {
+  type ModeBody = { state: unknown; questions: { mode: { type: string; criteria: { direct: string; poteto: string } } } };
+  const cases = [
+    ["Deploy sing-box proxy on remote Debian VPS, add candidate node to Mac Clash Verge, Pixel Fold Clash, and iPhone Clash Mi YAML without switching active egress, and switch remote Linux mihomo global egress with backup and zero-disconnect hot reload", "direct"],
+    ["在 198.104.122.196 部署 sing-box 代理，并把节点加入 Mac Clash Verge、Pixel Fold、iPhone YAML 和切换 .11 mihomo 全局出口", "direct"],
+    ["Add CSV export across the API handler, the export service, and the settings page, with integration tests", "poteto"],
+  ] as const;
+  for (const [brief, mode] of cases) {
+    const bodies: ModeBody[] = [];
+    const router = createJevRouter({ ...baseOptions, fetchImpl: mockFetch((_url, init) => {
+      bodies.push(JSON.parse(String(init?.body)));
+      return Response.json({ answers: { mode: choice(mode) } });
+    }) });
+    const advice = await adviseMode(router, { brief });
+
+    assert.equal(bodies.length, 1);
+    const [{ state, questions }] = bodies;
+    assert.equal(state, brief);
+    assert.deepEqual(Object.keys(questions), ["mode"]);
+    assert.equal(questions.mode.type, "choice");
+    const { criteria } = questions.mode;
+    for (const pattern of [/multi-host or multi-device ops/, /off-the-shelf tools/, /VPN, proxy/, /YAML configuration/, /config sync/]) {
+      assert.match(criteria.direct, pattern);
+    }
+    assert.match(criteria.poteto, /^Multi-module software engineering only/);
+    assert.match(criteria.poteto, /Ops, proxy, or config rollouts that write no application code are not poteto/);
+    assert.deepEqual(advice, { mode, reason: criteria[mode] });
+  }
+});
+
 test("CLI pick and mode support JSON, text, --brief-file, --seats file, --timeout-ms, and clean validation errors", async (t) => {
   const dir = fixtureDir(t);
   const stateDir = join(dir, "state");

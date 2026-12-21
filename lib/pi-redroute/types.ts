@@ -1,4 +1,5 @@
 import type { ReceiptInput, ReceiptJudgeOptions, ReceiptVerdict } from "../jev-router/receipt-judge.ts";
+import type { FallbackChains } from "./model-fallback.ts";
 
 export interface PiTextBlock {
   type: "text";
@@ -108,6 +109,8 @@ export interface PiApi {
     options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
   ): void;
   appendEntry<T = unknown>(customType: string, data?: T): void;
+  /** Switches the session model; false when the provider has no auth. Absent on hosts without it. */
+  setModel?(model: PiModelLike): Promise<boolean>;
   on<K extends keyof PiEventMap>(event: K, handler: (event: PiEventMap[K], ctx: PiCtx) => unknown): void;
 }
 
@@ -117,6 +120,8 @@ export interface RedrouteConfig {
   localChain: readonly string[];
   powerModel: string;
   autoMode: boolean;
+  /** Chains walked when the primary model hits a 429, quota, or overload error. */
+  fallbackChains: FallbackChains;
   refusalThreshold: number;
   configPath?: string;
 }
@@ -125,12 +130,14 @@ export interface SettleSnapshot {
   question: string | null;
   aborted: boolean;
   shouldCheck: boolean;
+  /** The settled reply failed with a 429, quota, or overload error, so no judge call is needed. */
+  rateLimited: boolean;
   receipt: ReceiptInput;
 }
 
-export type RedrouteMode = "refusal" | "transport";
+export type RedrouteMode = "refusal" | "transport" | "rate_limit";
 export type RedrouteRoute = "cloud-hop-1" | "cloud-hop-2" | "local-uncensored" | "decomposed" | "legitimate-blocker" | "failed";
-export type RedrouteStopReason = "transport_exhausted" | "no_cloud_seat" | "refusal_exhausted" | "aborted";
+export type RedrouteStopReason = "transport_exhausted" | "no_cloud_seat" | "refusal_exhausted" | "fallback_disabled" | "aborted";
 export type RedrouteStepStage = "cloud" | "local" | "decompose" | "sub-local" | "sub-escalate" | "merge";
 
 export interface RedrouteStep {
@@ -160,6 +167,8 @@ export interface RedrouteTraceEntry {
   route: RedrouteRoute;
   stopReason?: RedrouteStopReason;
   primaryVerdict?: ReceiptVerdict;
+  /** The cloud model the session switched to after a rate-limit relay. */
+  switchedTo?: string;
   steps: RedrouteStep[];
 }
 

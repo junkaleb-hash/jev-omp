@@ -1,12 +1,14 @@
 import type { JudgeClient } from "../jev-router/client.ts";
 import type { ReceiptVerdict } from "../jev-router/receipt-judge.ts";
 import { DEFAULT_LOCAL_CHAIN, DEFAULT_POWER_MODEL, DEFAULT_REFUSAL_THRESHOLD } from "./config.ts";
+import { DEFAULT_FALLBACK_CHAINS } from "./model-fallback.ts";
 import { parseModelRef } from "./models.ts";
 import type {
   PiApi,
   PiCtx,
   PiEventMap,
   PiMessageLike,
+  PiModelLike,
   PiModelRegistry,
   PiToolDefinition,
   RedrouteConfig,
@@ -94,7 +96,7 @@ export function createMockRegistry(options: { available?: readonly string[]; rep
 export function testConfig(overrides: Partial<RedrouteConfig> = {}): RedrouteConfig {
   return {
     cloudChain: null, localChain: [...DEFAULT_LOCAL_CHAIN], powerModel: DEFAULT_POWER_MODEL,
-    autoMode: false, refusalThreshold: DEFAULT_REFUSAL_THRESHOLD, ...overrides,
+    autoMode: false, fallbackChains: DEFAULT_FALLBACK_CHAINS, refusalThreshold: DEFAULT_REFUSAL_THRESHOLD, ...overrides,
   };
 }
 
@@ -105,21 +107,33 @@ export function ctxFor(registry: PiModelRegistry, current: string | null = OPUS,
 
 type Handler = (event: unknown, ctx: PiCtx) => unknown;
 
-export function createFakePi() {
+export type FakeSetModel = (model: PiModelLike) => Promise<boolean>;
+
+/** `setModel` mirrors Pi's `pi.setModel`; leave it out to model a host without it. */
+export function createFakePi(options: { setModel?: FakeSetModel } = {}) {
   const handlers = new Map<string, Handler[]>();
   const tools: PiToolDefinition[] = [];
   const commands = new Map<string, { description?: string; handler(args: string, ctx: PiCtx): Promise<void> }>();
   const sent: Array<{ message: { customType: string; content: string; display: boolean }; options?: { triggerTurn?: boolean } }> = [];
   const entries: Array<{ customType: string; data: unknown }> = [];
-  const pi: PiApi = {
+  const switched: PiModelLike[] = [];
+  const providers: string[] = [];
+  const pi: PiApi & { registerProvider(name: string, config: unknown): void } = {
     registerTool: (tool) => void tools.push(tool),
     registerCommand: (name, options) => void commands.set(name, options),
     sendMessage: (message, options) => void sent.push({ message, options }),
     appendEntry: (customType, data) => void entries.push({ customType, data }),
     on: (event, handler) => void handlers.set(event, [...(handlers.get(event) ?? []), handler as Handler]),
+    registerProvider: (name) => void providers.push(name),
+    ...(options.setModel ? {
+      setModel: async (model: PiModelLike) => {
+        switched.push(model);
+        return options.setModel!(model);
+      },
+    } : {}),
   };
   const emit = async <K extends keyof PiEventMap>(event: K, payload: PiEventMap[K], ctx: PiCtx) => {
     for (const handler of handlers.get(event) ?? []) await handler(payload, ctx);
   };
-  return { pi, emit, handlers, tools, commands, sent, entries };
+  return { pi, emit, handlers, tools, commands, sent, entries, switched, providers };
 }

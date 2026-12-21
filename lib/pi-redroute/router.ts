@@ -1,12 +1,11 @@
-import { DEFAULT_CATALOG, normalizeSeat } from "../jev-router/catalog.ts";
-import { planFailoverHop } from "../jev-router/failover-plan.ts";
+import { planFailoverHop, relayPolicy } from "../jev-router/failover-plan.ts";
 import type { FailoverPlan } from "../jev-router/failover-plan.ts";
 import { judgeReceipt } from "../jev-router/receipt-judge.ts";
 import type { ReceiptInput } from "../jev-router/receipt-judge.ts";
-import { DEFAULT_PURE_BACKEND_THRESHOLD, DEFAULT_RESERVATION_FLOOR } from "../jev-router/tier-policy.ts";
-import type { ResolvedTierPolicy, SeatSpec } from "../jev-router/types.ts";
+import type { SeatSpec } from "../jev-router/types.ts";
 import { EXCERPT_MAX_CHARS, redactExactSecrets, sanitizeText } from "./config.ts";
-import { callModel, formatModelRef, inferPiModelVendor, resolveCloudCandidates } from "./models.ts";
+import { resolveFallbackChain } from "./model-fallback.ts";
+import { callModel, formatModelRef, inferPiModelVendor, isLocalModelRef, resolveCloudCandidates } from "./models.ts";
 import type {
   PiCtx,
   RedrouteResult,
@@ -36,14 +35,6 @@ class RelayAborted extends Error {}
 
 function seatFor(ref: string, localChain: readonly string[]): SeatSpec {
   return { key: ref, agent: "pi", model: ref, vendor: inferPiModelVendor(ref, localChain) };
-}
-
-function relayPolicy(cloud: readonly string[], local: readonly string[], localChain: readonly string[]): ResolvedTierPolicy {
-  const seat = (ref: string) => normalizeSeat(seatFor(ref, localChain), DEFAULT_CATALOG);
-  return {
-    primary: cloud.map(seat), backendPrimary: null, backendFallback: null, light: [], uncensored: local.map(seat),
-    reservationFloor: DEFAULT_RESERVATION_FLOOR, pureBackendThreshold: DEFAULT_PURE_BACKEND_THRESHOLD, tierRoles: new Set(),
-  };
 }
 
 function parseJsonArray(raw: string): string[] {
@@ -108,10 +99,15 @@ export async function routeQuestion(ctx: PiCtx, question: string, options: Relay
   };
 
   const currentRef = ctx.model ? formatModelRef(ctx.model) : null;
+  const chain = mode === "rate_limit" && currentRef ? resolveFallbackChain(config.fallbackChains, currentRef) : null;
+  if (chain?.length === 0) return done("failed", "", "fallback_disabled");
+  const cloud = chain?.filter((ref) => ref !== currentRef && !isLocalModelRef(ref, config.localChain))
+    ?? resolveCloudCandidates(ctx, config, currentRef);
   const locals = config.localChain.filter((ref) => ref !== currentRef);
-  const policy = relayPolicy(resolveCloudCandidates(ctx, config, currentRef), locals, config.localChain);
+  const seat = (ref: string) => seatFor(ref, config.localChain);
+  const policy = relayPolicy(cloud.map(seat), locals.map(seat));
   const tried: SeatSpec[] = [currentRef
-    ? seatFor(currentRef, config.localChain)
+    ? seat(currentRef)
     : { key: PRIMARY_PLACEHOLDER, agent: "pi", model: PRIMARY_PLACEHOLDER, vendor: PRIMARY_PLACEHOLDER }];
 
   const cloudAndLocal = async (): Promise<RedrouteResult | null> => {
@@ -123,7 +119,7 @@ export async function routeQuestion(ctx: PiCtx, question: string, options: Relay
       const ref = plan.chain[0];
       const hop = plan.hop;
       const { verdict, text } = await judged("cloud", ref, question, hop);
-      tried.push(seatFor(ref, config.localChain));
+      tried.push(seat(ref));
       if (verdict === "deliverable") return done(hop === 1 ? "cloud-hop-1" : "cloud-hop-2", text);
       if (verdict === "legitimate_blocker") return done("legitimate-blocker", text);
       if (verdict === "policy_refusal") cloudRefused = true;
@@ -191,6 +187,7 @@ const FAILURE_NOTES: Record<RedrouteStopReason, string> = {
   transport_exhausted: "云端接力换满仍断链/空回，已止损；断链不会切到本地无审查模型。",
   no_cloud_seat: "没有可用的云端接力模型，已止损；断链不会切到本地无审查模型。",
   refusal_exhausted: "云端接力、本地无审查链与 L2 拆解汇总都没有拿到可交付回答。",
+  fallback_disabled: "该模型的 fallbackChains 配置为空，按配置不切换。",
   aborted: "路由已中止。",
 };
 

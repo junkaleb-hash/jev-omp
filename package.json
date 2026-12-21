@@ -24,5 +24,14 @@
   },
   "bin": {
     "jev-route": "./bin/jev-route.mjs"
-  }
+  },
+  "files": [
+    "bin/jev-route.mjs",
+    "lib/jev-router/",
+    "lib/pi-redroute/",
+    "extensions/pi-redroute.ts",
+    "!**/*.test.ts",
+    "!**/*.node-test.mjs",
+    "!**/test-fixtures.ts"
+  ]
 }

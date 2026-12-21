@@ -2,6 +2,7 @@ import type { Env } from "../lib/jev-router/config.ts";
 import { judgeReceipt } from "../lib/jev-router/receipt-judge.ts";
 import type { ReceiptJudgeOptions, ReceiptVerdict } from "../lib/jev-router/receipt-judge.ts";
 import { collectRedactionSecrets, loadRedrouteConfig, sanitizeText, sanitizeTraceEntry } from "../lib/pi-redroute/config.ts";
+import { parseModelRef } from "../lib/pi-redroute/models.ts";
 import { renderResult, routeQuestion } from "../lib/pi-redroute/router.ts";
 import { createTurnTracker } from "../lib/pi-redroute/turn-state.ts";
 import type {
@@ -12,6 +13,7 @@ import type {
   RedrouteMode,
   RedrouteResult,
   RedrouteTrigger,
+  SettleSnapshot,
 } from "../lib/pi-redroute/types.ts";
 
 export { routeQuestion };
@@ -22,12 +24,18 @@ export interface RedrouteExtensionOptions {
   judgeOptions?: ReceiptJudgeOptions;
 }
 
-function autoBanner(mode: RedrouteMode, result: RedrouteResult): string {
+const isCloudRoute = (result: RedrouteResult) => result.route === "cloud-hop-1" || result.route === "cloud-hop-2";
+
+function autoBanner(mode: RedrouteMode, result: RedrouteResult, switchedTo: string | undefined): string {
   if (mode === "refusal") return "> 自动路由触发（主模型疑似拒答）";
-  if (result.steps.some((step) => step.stage !== "cloud")) {
-    return "> 自动路由触发（主模型断链/空回，云端接力遇拒答已切本地兜底）";
+  const cause = mode === "rate_limit" ? "主模型触发 429/限流" : "主模型断链/空回";
+  if (result.steps.some((step) => step.stage !== "cloud")) return `> 自动路由触发（${cause}，云端接力遇拒答已切本地兜底）`;
+  if (mode === "rate_limit" && isCloudRoute(result)) {
+    return switchedTo
+      ? `> 自动切换模型（${cause}，已切至 ${switchedTo}）`
+      : `> 自动切换模型（${cause}，本轮由 ${result.steps.at(-1)?.model} 接力）`;
   }
-  return "> 自动路由触发（主模型断链/空回，仅云端接力）";
+  return `> 自动路由触发（${cause}，仅云端接力）`;
 }
 
 const ignoreAutoRouteError = () => undefined;
@@ -55,13 +63,32 @@ export function createRedrouteExtension(options: RedrouteExtensionOptions = {}):
       result: RedrouteResult,
       secrets: readonly string[],
       primaryVerdict?: ReceiptVerdict,
+      switchedTo?: string,
     ): void => {
       pi.appendEntry("redroute", sanitizeTraceEntry({
         at: Date.now(), trigger, question, mode, route: result.route,
         ...(result.stopReason ? { stopReason: result.stopReason } : {}),
         ...(primaryVerdict ? { primaryVerdict } : {}),
+        ...(switchedTo ? { switchedTo } : {}),
         steps: result.steps,
       }, secrets));
+    };
+
+    /** Moves the session onto the cloud model that answered, so the next turn avoids the rate-limited one. */
+    const switchSessionModel = async (ctx: PiCtx, result: RedrouteResult): Promise<string | undefined> => {
+      const ref = result.steps.at(-1)?.model;
+      const parsed = ref ? parseModelRef(ref) : null;
+      const model = parsed && ctx.modelRegistry.find(parsed.provider, parsed.modelId);
+      if (!pi.setModel || !model) return undefined;
+      return (await pi.setModel(model).catch(() => false)) ? ref : undefined;
+    };
+
+    /** A 429-style error needs no judge; anything else is judged, and only failures are relayed. */
+    const classifyPrimary = async (snapshot: SettleSnapshot, ctx: PiCtx): Promise<{ mode: RedrouteMode; verdict: ReceiptVerdict } | null> => {
+      if (snapshot.rateLimited) return { mode: "rate_limit", verdict: "transport_or_empty" };
+      const { verdict } = await judgeReceipt(snapshot.receipt, { ...judgeOptions, ...(ctx.signal ? { signal: ctx.signal } : {}) });
+      if (ctx.signal?.aborted || verdict === "deliverable" || verdict === "legitimate_blocker") return null;
+      return { mode: verdict === "policy_refusal" ? "refusal" : "transport", verdict };
     };
 
     const runAndRecord = async (
@@ -80,17 +107,18 @@ export function createRedrouteExtension(options: RedrouteExtensionOptions = {}):
       if (ctx.signal?.aborted) return;
       const snapshot = tracker.getSettleSnapshot(event);
       if (!snapshot.shouldCheck || !snapshot.question) return;
-      const primary = await judgeReceipt(snapshot.receipt, { ...judgeOptions, ...(ctx.signal ? { signal: ctx.signal } : {}) });
-      if (ctx.signal?.aborted) return;
-      if (primary.verdict === "deliverable" || primary.verdict === "legitimate_blocker") return;
+      const primary = await classifyPrimary(snapshot, ctx);
+      if (!primary) return;
       tracker.markAutoRouted();
-      const mode: RedrouteMode = primary.verdict === "policy_refusal" ? "refusal" : "transport";
+      const { mode } = primary;
       const secrets = collectRedactionSecrets(judgeOptions);
       const result = await routeQuestion(ctx, snapshot.question, { config, mode, judgeOptions, secrets, signal: ctx.signal });
       if (result.stopReason === "aborted" || ctx.signal?.aborted) return;
-      recordTrace("auto", snapshot.question, mode, result, secrets, primary.verdict);
+      const switchedTo = mode === "rate_limit" && isCloudRoute(result) ? await switchSessionModel(ctx, result) : undefined;
+      recordTrace("auto", snapshot.question, mode, result, secrets, primary.verdict, switchedTo);
+      if (result.stopReason === "fallback_disabled") return;
       pi.sendMessage(
-        { customType: "redroute", content: `${autoBanner(mode, result)}\n\n${renderResult(result)}`, display: true },
+        { customType: "redroute", content: `${autoBanner(mode, result, switchedTo)}\n\n${renderResult(result)}`, display: true },
         { triggerTurn: false },
       );
     };

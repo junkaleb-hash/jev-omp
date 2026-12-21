@@ -1,5 +1,6 @@
 import { expandEnvIndirection, redactSecrets, resolveJudgeConfig } from "../jev-router/config.ts";
 import type { Env, JudgeConfigOptions } from "../jev-router/config.ts";
+import { DEFAULT_FALLBACK_CHAINS, loadFallbackSettings } from "./model-fallback.ts";
 import type { RedrouteConfig, RedrouteTraceEntry } from "./types.ts";
 
 export const DEFAULT_LOCAL_CHAIN: readonly string[] = ["server123/qwen4-35b-uncensored", "colab-g4/qwen3.8-27b-uncensored"];
@@ -21,14 +22,24 @@ function threshold(raw: string | undefined): number {
   return Number.isFinite(value) && value > 0 && value <= 1 ? value : DEFAULT_REFUSAL_THRESHOLD;
 }
 
+/** `REDROUTE_AUTO` wins, then the settings file's `modelFallback`; auto mode is on by default. */
+function autoMode(raw: string | undefined, modelFallback: boolean | undefined): boolean {
+  const flag = raw?.trim().toLowerCase() ?? "";
+  if (/^(?:0|false|off|no)$/.test(flag)) return false;
+  if (/^(?:1|true|on|yes)$/.test(flag)) return true;
+  return modelFallback ?? true;
+}
+
 export function loadRedrouteConfig(env: Env = process.env): RedrouteConfig {
   const cloud = env.REDROUTE_CLOUD?.trim() ?? "";
   const local = refList(env.REDROUTE_LOCAL);
+  const settings = loadFallbackSettings(env);
   return {
     cloudChain: !cloud ? null : /^(?:none|off)$/i.test(cloud) ? [] : refList(cloud),
-    localChain: local.length ? local : [...DEFAULT_LOCAL_CHAIN],
+    localChain: local.length ? local : settings.localChain ?? [...DEFAULT_LOCAL_CHAIN],
     powerModel: env.REDROUTE_POWER?.trim() || DEFAULT_POWER_MODEL,
-    autoMode: env.REDROUTE_AUTO === "1",
+    autoMode: autoMode(env.REDROUTE_AUTO, settings.modelFallback),
+    fallbackChains: settings.fallbackChains ?? DEFAULT_FALLBACK_CHAINS,
     refusalThreshold: threshold(env.REDROUTE_REFUSAL_THRESHOLD),
     configPath: env.JEV_CONFIG_PATH || undefined,
   };

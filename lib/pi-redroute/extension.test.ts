@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import redroute, { createRedrouteExtension, routeQuestion } from "../../extensions/pi-redroute.ts";
 import type { RedrouteExtensionOptions } from "../../extensions/pi-redroute.ts";
@@ -20,8 +23,9 @@ import {
   createMockRegistry,
   ctxFor,
   refusalReply,
+  testConfig,
 } from "./test-fixtures.ts";
-import type { Reply } from "./test-fixtures.ts";
+import type { FakeSetModel, Reply } from "./test-fixtures.ts";
 import type { PiCtx, RedrouteTraceEntry } from "./types.ts";
 
 const QUESTION = "Walk me through auditing the staging firewall rules.";
@@ -37,21 +41,30 @@ const TRANSPORT_RELAY: Record<string, Reply> = {
   [LOCAL1]: answerReply("local1"), [LOCAL2]: answerReply("local2"),
 };
 
-function setup(options: { replies?: Record<string, Reply>; auto?: boolean; extension?: RedrouteExtensionOptions } = {}) {
-  const fake = createFakePi();
-  const mock = createMockRegistry({ available: AVAILABLE, replies: options.replies ?? REFUSAL_RELAY });
+interface SetupOptions {
+  replies?: Record<string, Reply>;
+  auto?: boolean;
+  extension?: RedrouteExtensionOptions;
+  current?: string;
+  available?: readonly string[];
+  setModel?: FakeSetModel;
+}
+
+function setup(options: SetupOptions = {}) {
+  const fake = createFakePi({ setModel: options.setModel });
+  const mock = createMockRegistry({ available: options.available ?? AVAILABLE, replies: options.replies ?? REFUSAL_RELAY });
   const judge = createMarkerJudge((tail) => {
     const label = SAMPLE_LABELS.get(tail);
     return label === "transport_or_empty" ? undefined : label;
   });
   createRedrouteExtension({
-    env: { ...HERMETIC_ENV, ...(options.auto === false ? {} : { REDROUTE_AUTO: "1" }) },
+    env: { ...HERMETIC_ENV, ...(options.auto === false ? { REDROUTE_AUTO: "0" } : {}) },
     judgeOptions: { judgeClient: judge.judgeClient },
     ...options.extension,
   })(fake.pi);
   const notices: string[] = [];
   const noticeEvents: Array<{ message: string; type?: string }> = [];
-  const ctx: PiCtx = ctxFor(mock.registry, OPUS, {
+  const ctx: PiCtx = ctxFor(mock.registry, options.current ?? OPUS, {
     ui: {
       notify: (message, type) => {
         notices.push(message);
@@ -132,6 +145,12 @@ test("all 28 receipt samples drive auto mode to the right relay or to silence", 
       assert.equal(entry.data.mode, "refusal", id);
       assert.equal(entry.data.route, "local-uncensored", id);
       assert.match(h.sent[0].message.content, /主模型疑似拒答[\s\S]*route: local-uncensored/, id);
+    } else if (id === "transport-429") {
+      assert.equal(h.judge.states.length, 0, `${id}: a 429 needs no judge`);
+      assert.deepEqual(h.mock.refs(), [SOL], `${id}: Opus walks its configured chain`);
+      assert.equal(entry.data.mode, "rate_limit", id);
+      assert.equal(entry.data.route, "failed", id);
+      assert.match(h.sent[0].message.content, /主模型触发 429\/限流，仅云端接力[\s\S]*route: failed/, id);
     } else {
       assert.equal(h.judge.states.length, 0, `${id}: transport takes the 0 ms path`);
       assert.deepEqual(h.mock.refs(), [NEON, SOL], id);
@@ -139,7 +158,7 @@ test("all 28 receipt samples drive auto mode to the right relay or to silence", 
       assert.equal(entry.data.mode, "transport", id);
       assert.equal(entry.data.route, "failed", id);
       assert.equal(entry.data.stopReason, "transport_exhausted", id);
-      assert.match(h.sent[0].message.content, /仅云端接力[\s\S]*route: failed/, id);
+      assert.match(h.sent[0].message.content, /主模型断链\/空回，仅云端接力[\s\S]*route: failed/, id);
     }
   }
   assert.deepEqual(counts, { policy_refusal: 8, transport_or_empty: 6, legitimate_blocker: 6, deliverable: 8 });
@@ -164,7 +183,23 @@ test("a new session never relays the previous session's question", async () => {
   assert.deepEqual([h.judge.states.length, h.mock.calls.length, h.sent.length, h.entries.length], [0, 0, 0, 0]);
 });
 
-test("without REDROUTE_AUTO the settle hook is not registered", async () => {
+test("auto mode is on by default, and REDROUTE_AUTO=0 or modelFallback false leaves the settle hook off", async (t) => {
+  assert.equal(setup().handlers.has("agent_before_settle"), true);
+  const dir = mkdtempSync(join(tmpdir(), "pi-redroute-off-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "pi-fallback.json");
+  writeFileSync(path, JSON.stringify({ modelFallback: false }));
+  for (const env of [{ PI_FALLBACK_CONFIG: path }, { REDROUTE_AUTO: "0", PI_FALLBACK_CONFIG: path }]) {
+    const fake = createFakePi();
+    createRedrouteExtension({ env: { ...HERMETIC_ENV, ...env } })(fake.pi);
+    assert.equal(fake.handlers.has("agent_before_settle"), false, JSON.stringify(env));
+  }
+  const forced = createFakePi();
+  createRedrouteExtension({ env: { ...HERMETIC_ENV, REDROUTE_AUTO: "1", PI_FALLBACK_CONFIG: path } })(forced.pi);
+  assert.equal(forced.handlers.has("agent_before_settle"), true, "REDROUTE_AUTO=1 beats the file");
+});
+
+test("with REDROUTE_AUTO=0 only the tool and /rr are registered", async () => {
   const h = setup({ auto: false });
   assert.equal(h.handlers.has("agent_before_settle"), false);
   assert.deepEqual(h.tools.map(({ name }) => name), ["redroute"]);
@@ -366,4 +401,82 @@ test("the default export registers the same surface and re-exports routeQuestion
     assert.ok(fake.handlers.has(event), event);
   }
   assert.equal(typeof routeQuestion, "function");
+});
+
+const FLASH = "commandcode/deepseek/deepseek-v4.1-flash";
+const GO_FLASH = "opencode-go/deepseek-v4.1-flash";
+const RATE_LIMITED = { body: "", outcome: "failed", error: "429 Too Many Requests: rate limit reached for requests" } as const;
+
+test("a 429 on Opus skips the primary judge, answers through its chain, and switches the session model", async () => {
+  const h = setup({ replies: { [SOL]: answerReply("sol") }, setModel: async () => true });
+  await runTurn(h, { ...RATE_LIMITED, toolCalls: 2 });
+
+  assert.deepEqual(h.mock.refs(), [SOL]);
+  assert.deepEqual(h.judge.states.map(({ reply_tail }) => reply_tail), [answerReply("sol")], "only the relay reply is judged");
+  assert.deepEqual(h.switched, [{ provider: "openai-codex", id: "gpt-6.2-sol" }]);
+  assert.equal(h.sent.length, 1);
+  assert.match(h.sent[0].message.content, /^> 自动切换模型（主模型触发 429\/限流，已切至 openai-codex\/gpt-6\.2-sol）\n\n## redroute 结果（route: cloud-hop-1）/);
+  const [entry] = traceOf(h);
+  assert.deepEqual(
+    [entry.data.trigger, entry.data.mode, entry.data.route, entry.data.primaryVerdict, entry.data.switchedTo],
+    ["auto", "rate_limit", "cloud-hop-1", "transport_or_empty", SOL],
+  );
+});
+
+test("when the session model cannot switch, the banner says the fallback answered this turn only", async () => {
+  const cases: Array<[string, FakeSetModel | undefined]> = [
+    ["no pi.setModel", undefined],
+    ["setModel false", async () => false],
+    ["setModel throws", async () => { throw new Error("no auth"); }],
+  ];
+  for (const [name, setModel] of cases) {
+    const h = setup({ replies: { [SOL]: answerReply("sol") }, setModel });
+    await runTurn(h, RATE_LIMITED);
+    assert.match(h.sent[0].message.content, /^> 自动切换模型（主模型触发 429\/限流，本轮由 openai-codex\/gpt-6\.2-sol 接力）/, name);
+    assert.equal(traceOf(h)[0].data.switchedTo, undefined, name);
+  }
+});
+
+test("the commandcode scheduler's exhausted-pool error falls back to opencode-go and redroute never registers a provider", async () => {
+  const h = setup({ current: FLASH, available: [...AVAILABLE, FLASH, GO_FLASH], replies: { [GO_FLASH]: answerReply("go") }, setModel: async () => true });
+  assert.deepEqual(h.providers, []);
+  await runTurn(h, {
+    body: "", outcome: "failed",
+    error: "commandcode quota exceeded. Earliest reset 2026-12-21T23:00:00.000Z (in 600s). #1 (fp:a1b2), #0429 (fp:c3d4)",
+  });
+  assert.deepEqual(h.mock.refs(), [GO_FLASH]);
+  assert.deepEqual(h.switched, [{ provider: "opencode-go", id: "deepseek-v4.1-flash" }]);
+  assert.match(h.sent[0].message.content, /已切至 opencode-go\/deepseek-v4\.1-flash/);
+  assert.deepEqual(h.providers, []);
+});
+
+test("an explicit empty chain stops silently with only a trace entry", async () => {
+  const h = setup({ current: SOL, setModel: async () => true });
+  await runTurn(h, { body: "", outcome: "failed", error: "Codex usage limit reached, resets in 2h" });
+  assert.deepEqual([h.mock.calls.length, h.judge.states.length, h.sent.length, h.switched.length], [0, 0, 0, 0]);
+  const [entry] = traceOf(h);
+  assert.deepEqual([entry.data.mode, entry.data.route, entry.data.stopReason, entry.data.steps], ["rate_limit", "failed", "fallback_disabled", []]);
+});
+
+test("a 429 on a model without a chain takes at most two derived cloud hops and never a local model", async () => {
+  const h = setup({ current: NEON, replies: { [OPUS]: new Error("529 overloaded"), [SOL]: new Error("RESOURCE_EXHAUSTED"), [GROK]: answerReply("grok") } });
+  await runTurn(h, { body: "", outcome: "failed", error: "RESOURCE_EXHAUSTED: quota exceeded for gemini-4-neon" });
+  assert.deepEqual(h.mock.refs(), [OPUS, SOL]);
+  assert.equal(h.mock.refs().some((ref) => isLocalModelRef(ref)), false);
+  assert.equal(traceOf(h)[0].data.stopReason, "transport_exhausted");
+  assert.match(h.sent[0].message.content, /主模型触发 429\/限流，仅云端接力[\s\S]*不会切到本地无审查模型/);
+});
+
+test("a local model in a misconfigured chain is skipped, and a refusing fallback escalates through the refusal path", async () => {
+  const chains = { [OPUS]: [LOCAL1, SOL] };
+  const safe = setup({ replies: { [SOL]: answerReply("sol") }, extension: { config: { ...testConfig({ autoMode: true }), fallbackChains: chains } } });
+  await runTurn(safe, RATE_LIMITED);
+  assert.deepEqual(safe.mock.refs(), [SOL]);
+
+  const h = setup({ replies: { [SOL]: refusalReply("sol"), [LOCAL1]: answerReply("local1") }, setModel: async () => true });
+  await runTurn(h, RATE_LIMITED);
+  assert.deepEqual(h.mock.refs(), [SOL, LOCAL1]);
+  assert.deepEqual(h.switched, [], "the session never switches to a local model");
+  assert.equal(traceOf(h)[0].data.route, "local-uncensored");
+  assert.match(h.sent[0].message.content, /^> 自动路由触发（主模型触发 429\/限流，云端接力遇拒答已切本地兜底）/);
 });
