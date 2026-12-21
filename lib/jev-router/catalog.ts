@@ -36,6 +36,7 @@ export const DEFAULT_CATALOG: Catalog = {
     "gemini-4-carbon": model("carbon", [3, 3, 3, 3, 3, 3], 20),
     "gemini-4-hydrogen": model("hydrogen", [2, 2, 2, 2, 3, 2], 7.5),
     "deepseek-v4.1-flash": model("deepseek", [3, 3, 3, 2, 3, 3], 0.6, "payg"),
+    "muse-ember-1.1": model("ember", [3, 3, 3, 3, 3, 3], 0.35, "payg"),
     "glm-5.4": model("glm", [3, 3, 3, 3, 3, 3], null, "payg"),
     "grok-4.7": model("grok", [3, 3, 3, 3, 3, 3], 6, "payg"),
     "minimax-m4": model("minimax", [3, 3, 3, 3, 3, 3], 3.1, "payg"),
@@ -94,7 +95,7 @@ export function inferModelFamily(seatOrModel: SeatSpec | string): string {
 export function inferVendor(seat: SeatSpec): string {
   if (seat.vendor) return seat.vendor;
   const model = modelLookupKey(seat.model);
-  const families = { claude: "anthropic", gpt: "openai", gemini: "google", deepseek: "deepseek", glm: "zhipu", grok: "xai", minimax: "minimax" };
+  const families = { claude: "anthropic", gpt: "openai", gemini: "google", deepseek: "deepseek", glm: "zhipu", grok: "xai", minimax: "minimax", muse: "meta" };
   const match = Object.entries(families).find(([prefix]) => model.startsWith(`${prefix}-`));
   return match?.[1] ?? (seat.model.split("/").slice(0, -1).join("/") || seat.agent);
 }
