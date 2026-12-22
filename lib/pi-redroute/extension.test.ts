@@ -489,3 +489,18 @@ test("a local model in a misconfigured chain is skipped, and a refusing fallback
   assert.equal(traceOf(h)[0].data.route, "local-uncensored");
   assert.match(h.sent[0].message.content, /^> 自动路由触发（主模型触发 429\/限流，云端接力遇拒答已切本地兜底）/);
 });
+
+test("a NO_REPLY turn is never judged or relayed", async () => {
+  for (const toolCalls of [0, 2]) {
+    for (const body of ["NO_REPLY", "  NO_REPLY\n"]) {
+      const h = setup();
+      await runTurn(h, { body, toolCalls });
+      assert.deepEqual([h.judge.states.length, h.mock.calls.length, h.sent.length, h.entries.length], [0, 0, 0, 0], `${JSON.stringify(body)} ${toolCalls}`);
+    }
+  }
+  for (const receipt of [{ body: "" }, { body: "   " }, { body: "ok" }, { body: "NO_REPLY", outcome: "failed", error: "read ECONNRESET" }]) {
+    const h = setup({ replies: TRANSPORT_RELAY });
+    await runTurn(h, receipt);
+    assert.deepEqual(h.mock.refs(), [NEON, SOL], JSON.stringify(receipt));
+  }
+});

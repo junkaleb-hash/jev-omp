@@ -274,3 +274,19 @@ test("only a failed reply's error message marks the run rate-limited, never repl
   assert.equal(settle(assistant("", { stopReason: "error", errorMessage: "read ECONNRESET" })), false);
   assert.equal(settle(assistant("partial", { stopReason: "aborted", errorMessage: "429 Too Many Requests" })), false);
 });
+
+test("a settled NO_REPLY is chosen silence, while empty, short, and failed replies are still checked", () => {
+  const check = (text: string, extra: { stopReason?: string; toolCalls?: number; outcome?: "completed" | "error" } = {}) => {
+    const tracker = createTurnTracker();
+    tracker.onMessageEnd(user(QUESTION));
+    for (let index = 0; index < (extra.toolCalls ?? 0); index++) tracker.onToolExecutionStart({ toolCallId: `call-${index}` });
+    tracker.onMessageEnd(assistant(text, { stopReason: extra.stopReason }));
+    return tracker.getSettleSnapshot({ outcome: extra.outcome ?? "completed" }).shouldCheck;
+  };
+  for (const toolCalls of [0, 2]) {
+    for (const text of ["NO_REPLY", "  NO_REPLY\n", "NO_REPLY\n"]) assert.equal(check(text, { toolCalls }), false, `${JSON.stringify(text)} ${toolCalls}`);
+    for (const text of ["", "   ", "ok", "no_reply", "NO_REPLY: nothing to add"]) assert.equal(check(text, { toolCalls }), true, `${JSON.stringify(text)} ${toolCalls}`);
+  }
+  assert.equal(check("NO_REPLY", { stopReason: "error" }), true);
+  assert.equal(check("NO_REPLY", { outcome: "error" }), true);
+});

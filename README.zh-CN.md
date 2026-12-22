@@ -104,6 +104,8 @@ echo '{"receipt":{"body":"...","error":"HTTP 429"},"tried":[{"agent":"claude","m
 - **429、额度、过载或容量错误：** 不调用判官。按该模型的 `fallbackChains` 条目接力提问，再把会话切到答出的云端模型。没有条目的模型最多两跳云端。`[]` 表示不回退。限流永不落到本地模型。
 - **拒答：** 两跳其他厂商的云端，然后本地无审查链，最后拆解再汇总。
 
+回复恰好是 `NO_REPLY` 时，表示 Orca Bot 主动静默，不判定也不接力。
+
 `PI_FALLBACK_CONFIG` 或 `~/.config/jev/pi-fallback.json` 替换内置链。内置链覆盖 `commandcode/meta/muse-ember-1.1` 和 `commandcode/deepseek/deepseek-v4.1-flash`（都接到 `opencode-go/deepseek-v4.1-flash`），以及 Claude 和 GLM 模型。键支持 `provider/model` 或前缀通配符（`provider/prefix*` / `provider/*`），目标模型使用完整的 Pi `provider/model` ID，`:high` 等思考后缀会被忽略。`/rr <问题>` 和 `redroute` 工具按需走拒答路径。
 
 ```json

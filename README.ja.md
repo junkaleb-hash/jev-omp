@@ -104,6 +104,8 @@ echo '{"receipt":{"body":"...","error":"HTTP 429"},"tried":[{"agent":"claude","m
 - **429、クォータ、過負荷、容量のエラー：** ジャッジは呼びません。そのモデルの `fallbackChains` に従って質問を中継し、答えたクラウドモデルにセッションを切り替えます。エントリのないモデルはクラウドホップ最大 2 回です。`[]` はフォールバックなしを意味します。レート制限がローカルモデルに回ることはありません。
 - **拒否：** 他ベンダーのクラウドに 2 ホップ、次にローカルの無検閲チェーン、最後に分解して統合します。
 
+返答がちょうど `NO_REPLY` の場合は Orca Bot が意図的に沈黙したものとして扱い、判定も中継もしません。
+
 `PI_FALLBACK_CONFIG` または `~/.config/jev/pi-fallback.json` は組み込みチェーンを置き換えます。組み込みチェーンは `commandcode/meta/muse-ember-1.1` と `commandcode/deepseek/deepseek-v4.1-flash`（どちらも `opencode-go/deepseek-v4.1-flash` へ）、そして Claude と GLM のモデルを対象にしています。キーは `provider/model` または前方一致ワイルドカード（`provider/prefix*` / `provider/*`）が使え、フォールバック先は Pi の完全な `provider/model` ID を指定します。`:high` などの思考サフィックスは無視します。`/rr <質問>` と `redroute` ツールは拒否経路を手動で実行します。
 
 ```json

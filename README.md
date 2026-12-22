@@ -104,6 +104,8 @@ Seats come from the first source that names any, and `seatSource` in the JSON ou
 - **429, quota, overload, or capacity error:** no judge call. It relays the question through the model's `fallbackChains` entry, then switches the session to the cloud model that answered. A model without an entry gets up to two cloud hops. `[]` means no fallback. Rate limits never reach a local model.
 - **Refusal:** two cloud hops on other vendors, then the local uncensored chain, then a decompose-and-merge pass.
 
+A reply that is exactly `NO_REPLY` is an Orca Bot choosing silence; it is neither judged nor relayed.
+
 `PI_FALLBACK_CONFIG` or `~/.config/jev/pi-fallback.json` replaces the built-in chains, which cover `commandcode/meta/muse-ember-1.1` and `commandcode/deepseek/deepseek-v4.1-flash` (both to `opencode-go/deepseek-v4.1-flash`) and the Claude and GLM models. Keys are `provider/model` or prefix wildcards (`provider/prefix*` / `provider/*`), while target models use full Pi `provider/model` IDs; thinking suffixes such as `:high` are ignored. `/rr <question>` and the `redroute` tool run the refusal path on demand.
 
 ```json
