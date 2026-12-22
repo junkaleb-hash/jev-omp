@@ -52,6 +52,9 @@ interface TurnState {
   reply: ReplyScope;
 }
 
+/** The whole reply an Orca Bot gives when it chooses to stay silent. */
+const SILENCE_SENTINEL = "NO_REPLY";
+
 const SESSION_SWITCH_REASONS = new Set(["new", "resume", "fork"]);
 
 const freshRun = (): RunScope => ({ toolCalls: 0, toolCallIds: new Set(), autoRouted: false });
@@ -140,10 +143,11 @@ export function createTurnTracker() {
       const question = state.question.text || (state.question.allowContextFallback ? latestUserText(event?.context?.contextMessages) : null);
       const aborted = event?.outcome === "aborted" || state.reply.stopReason === "aborted";
       const failed = state.reply.stopReason === "error" || event?.outcome === "error";
+      const silent = !failed && state.reply.text.trim() === SILENCE_SENTINEL;
       return {
         question,
         aborted,
-        shouldCheck: !state.run.autoRouted && !aborted && state.reply.received && Boolean(question),
+        shouldCheck: !state.run.autoRouted && !aborted && !silent && state.reply.received && Boolean(question),
         rateLimited: state.reply.stopReason === "error" && isRateLimitError(state.reply.error),
         receipt: {
           body: state.reply.text,

@@ -104,6 +104,8 @@ Seats come from the first source that names any, and `seatSource` in the JSON ou
 - **429, quota, overload, or capacity error:** no judge call. It relays the question through the model's `fallbackChains` entry, then switches the session to the cloud model that answered. A model without an entry gets up to two cloud hops. `[]` means no fallback. Rate limits never reach a local model.
 - **Refusal:** two cloud hops on other vendors, then the local uncensored chain, then a decompose-and-merge pass.
 
+A reply that is exactly `NO_REPLY` is an Orca Bot choosing silence; it is neither judged nor relayed.
+
 `PI_FALLBACK_CONFIG` or `~/.config/jev/pi-fallback.json` replaces the built-in chains, which cover `commandcode/meta/muse-ember-1.1` and `commandcode/deepseek/deepseek-v4.1-flash` (both to `opencode-go/deepseek-v4.1-flash`) and the Claude and GLM models. Keys are `provider/model` or prefix wildcards (`provider/prefix*` / `provider/*`), while target models use full Pi `provider/model` IDs; thinking suffixes such as `:high` are ignored. `/rr <question>` and the `redroute` tool run the refusal path on demand.
 
 ```json
@@ -117,6 +119,21 @@ Seats come from the first source that names any, and `seatSource` in the JSON ou
   "localChain": ["server123/qwen4-35b-uncensored", "colab-g4/qwen3.8-27b-uncensored"]
 }
 ```
+
+### Per-directory overrides
+
+`<cwd>/.pi/redroute.json` overrides the global file for sessions in that directory, such as one Bot's home. Every field is optional: `cloudChain`, `localChain`, `powerModel`, `modelFallback`, `fallbackChains`, `refusalThreshold`. Each field resolves on its own: `REDROUTE_*` environment variables, then this file, then `pi-fallback.json`, then the built-in defaults. Malformed fields, or a malformed file, are ignored.
+
+```json
+{
+  "cloudChain": ["commandcode/meta/muse-ember-1.1", "commandcode/deepseek/deepseek-v4.1-flash"],
+  "localChain": ["dgx-spark/DeepSeek-V4.1-Flash-1214-DERISKED", "server123/qwen4-35b-uncensored"],
+  "powerModel": "commandcode/deepseek/deepseek-v4-pro",
+  "refusalThreshold": 0.65
+}
+```
+
+`cloudChain` (or `REDROUTE_CLOUD`) is an allowlist for refusals, 429s, and disconnects alike. At most two of its models are tried, other vendors first, and the global `fallbackChains` no longer apply; only `fallbackChains` in the same `.pi/redroute.json` can still route a 429 elsewhere. `[]` turns cloud hops off, and omitting it or using `null` keeps registry discovery. `powerModel` is separate: it runs the decompose-and-merge pass even when it is not in `cloudChain`.
 
 ## Quota and Health
 

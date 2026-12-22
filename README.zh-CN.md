@@ -104,6 +104,8 @@ echo '{"receipt":{"body":"...","error":"HTTP 429"},"tried":[{"agent":"claude","m
 - **429、额度、过载或容量错误：** 不调用判官。按该模型的 `fallbackChains` 条目接力提问，再把会话切到答出的云端模型。没有条目的模型最多两跳云端。`[]` 表示不回退。限流永不落到本地模型。
 - **拒答：** 两跳其他厂商的云端，然后本地无审查链，最后拆解再汇总。
 
+回复恰好是 `NO_REPLY` 时，表示 Orca Bot 主动静默，不判定也不接力。
+
 `PI_FALLBACK_CONFIG` 或 `~/.config/jev/pi-fallback.json` 替换内置链。内置链覆盖 `commandcode/meta/muse-ember-1.1` 和 `commandcode/deepseek/deepseek-v4.1-flash`（都接到 `opencode-go/deepseek-v4.1-flash`），以及 Claude 和 GLM 模型。键支持 `provider/model` 或前缀通配符（`provider/prefix*` / `provider/*`），目标模型使用完整的 Pi `provider/model` ID，`:high` 等思考后缀会被忽略。`/rr <问题>` 和 `redroute` 工具按需走拒答路径。
 
 ```json
@@ -117,6 +119,21 @@ echo '{"receipt":{"body":"...","error":"HTTP 429"},"tried":[{"agent":"claude","m
   "localChain": ["server123/qwen4-35b-uncensored", "colab-g4/qwen3.8-27b-uncensored"]
 }
 ```
+
+### 按目录覆盖
+
+`<cwd>/.pi/redroute.json` 只对在该目录运行的会话（例如某个 Bot 的家目录）覆盖全局文件。字段全部可选：`cloudChain`、`localChain`、`powerModel`、`modelFallback`、`fallbackChains`、`refusalThreshold`。每个字段单独取值，顺序是 `REDROUTE_*` 环境变量、本文件、`pi-fallback.json`、内置默认值。写错的字段或整个写坏的文件会被忽略。
+
+```json
+{
+  "cloudChain": ["commandcode/meta/muse-ember-1.1", "commandcode/deepseek/deepseek-v4.1-flash"],
+  "localChain": ["dgx-spark/DeepSeek-V4.1-Flash-1214-DERISKED", "server123/qwen4-35b-uncensored"],
+  "powerModel": "commandcode/deepseek/deepseek-v4-pro",
+  "refusalThreshold": 0.65
+}
+```
+
+`cloudChain`（或 `REDROUTE_CLOUD`）是白名单，对拒答、429 和断链一视同仁。最多试其中两个模型，其他厂商优先，全局 `fallbackChains` 不再生效；只有同一份 `.pi/redroute.json` 里的 `fallbackChains` 还能把 429 引到别处。`[]` 关闭云端接力，省略或写 `null` 则沿用注册表自动发现。`powerModel` 不受它约束：即使不在 `cloudChain` 里，拆解汇总也会用它。
 
 ## 额度与健康检查
 

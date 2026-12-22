@@ -2,7 +2,7 @@ import { inferVendor, normalizeModelKey } from "../jev-router/catalog.ts";
 import { extractMessageText } from "./turn-state.ts";
 import type { PiCtx, PiModelLike, RedrouteConfig } from "./types.ts";
 
-export const LOCAL_PROVIDERS: ReadonlySet<string> = new Set(["server123", "colab-g4", "dgx-spark", "ollama", "lmstudio", "vllm", "local"]);
+export const LOCAL_PROVIDERS: ReadonlySet<string> = new Set(["server123", "colab-g4", "dgx-spark", "mac-studio", "ollama", "lmstudio", "vllm", "local"]);
 
 export const FLAGSHIP_MODEL_PRIORITY: readonly string[] = [
   "gemini-4-neon",

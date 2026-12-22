@@ -1,3 +1,7 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { TestContext } from "node:test";
 import type { JudgeClient } from "../jev-router/client.ts";
 import type { ReceiptVerdict } from "../jev-router/receipt-judge.ts";
 import { DEFAULT_LOCAL_CHAIN, DEFAULT_POWER_MODEL, DEFAULT_REFUSAL_THRESHOLD } from "./config.ts";
@@ -103,6 +107,17 @@ export function testConfig(overrides: Partial<RedrouteConfig> = {}): RedrouteCon
 export function ctxFor(registry: PiModelRegistry, current: string | null = OPUS, extra: Partial<PiCtx> = {}): PiCtx {
   const parsed = current ? parseModelRef(current) : null;
   return { modelRegistry: registry, ...(parsed ? { model: { provider: parsed.provider, id: parsed.modelId } } : {}), ...extra };
+}
+
+/** A throwaway working directory, holding `.pi/redroute.json` when `redroute` is given; a string is written as is. */
+export function cwdWith(t: Pick<TestContext, "after">, redroute?: unknown): string {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-redroute-cwd-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  if (redroute !== undefined) {
+    mkdirSync(join(cwd, ".pi"));
+    writeFileSync(join(cwd, ".pi", "redroute.json"), typeof redroute === "string" ? redroute : JSON.stringify(redroute));
+  }
+  return cwd;
 }
 
 type Handler = (event: unknown, ctx: PiCtx) => unknown;

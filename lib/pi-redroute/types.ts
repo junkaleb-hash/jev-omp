@@ -39,6 +39,8 @@ export interface PiModelRegistry {
 export interface PiCtx {
   modelRegistry: PiModelRegistry;
   model?: PiModelLike;
+  /** The session's working directory, which selects `.pi/redroute.json`. */
+  cwd?: string;
   signal?: AbortSignal;
   ui?: { notify?(message: string, type?: "info" | "warning" | "error"): void };
 }
@@ -120,7 +122,10 @@ export interface RedrouteConfig {
   localChain: readonly string[];
   powerModel: string;
   autoMode: boolean;
-  /** Chains walked when the primary model hits a 429, quota, or overload error. */
+  /**
+   * Chains walked when the primary model hits a 429, quota, or overload error. A model without a match walks the cloud
+   * candidates, so `loadRedrouteConfig` leaves this empty when `cloudChain` alone must decide.
+   */
   fallbackChains: FallbackChains;
   refusalThreshold: number;
   configPath?: string;

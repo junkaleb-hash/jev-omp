@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { Env } from "../jev-router/config.ts";
 import { piFallbackPath, selectorList } from "../jev-router/configured-seats.ts";
 
@@ -91,6 +92,37 @@ export function parseFallbackSettings(raw: unknown): FallbackSettings {
 export function loadFallbackSettings(env: Env = process.env): FallbackSettings {
   try {
     return parseFallbackSettings(JSON.parse(readFileSync(piFallbackPath(env), "utf8")));
+  } catch {
+    return {};
+  }
+}
+
+/** What one working directory may override in `.pi/redroute.json`. An absent field defers to the global settings. */
+export interface CwdOverrides extends FallbackSettings {
+  /** An ordered cloud allowlist; `[]` disables cloud hops. */
+  cloudChain?: string[];
+  powerModel?: string;
+  refusalThreshold?: number;
+}
+
+export const isRefusalThreshold = (value: unknown): value is number =>
+  typeof value === "number" && value > 0 && value <= 1;
+
+/** Keeps only well-formed fields, like `parseFallbackSettings`. */
+export function parseCwdOverrides(raw: unknown): CwdOverrides {
+  if (!isRecord(raw)) return {};
+  const overrides: CwdOverrides = parseFallbackSettings(raw);
+  const cloudChain = selectorList(raw.cloudChain);
+  if (cloudChain) overrides.cloudChain = cloudChain;
+  if (typeof raw.powerModel === "string" && raw.powerModel.trim()) overrides.powerModel = raw.powerModel.trim();
+  if (isRefusalThreshold(raw.refusalThreshold)) overrides.refusalThreshold = raw.refusalThreshold;
+  return overrides;
+}
+
+/** `<cwd>/.pi/redroute.json`, by default under `process.cwd()`. A missing or broken file overrides nothing. */
+export function loadCwdOverrides(cwd?: string): CwdOverrides {
+  try {
+    return parseCwdOverrides(JSON.parse(readFileSync(join(cwd ?? process.cwd(), ".pi", "redroute.json"), "utf8")));
   } catch {
     return {};
   }

@@ -43,10 +43,10 @@ const ignoreAutoRouteError = () => undefined;
 export function createRedrouteExtension(options: RedrouteExtensionOptions = {}): (pi: PiApi) => void {
   return (pi) => {
     const env = options.env ?? process.env;
-    const config = options.config ?? loadRedrouteConfig(env);
-    const judgeOptions: ReceiptJudgeOptions = {
-      env, configPath: config.configPath, refusalThreshold: config.refusalThreshold, ...options.judgeOptions,
-    };
+    const startupConfig = options.config ?? loadRedrouteConfig(env);
+    const judgeOptions: ReceiptJudgeOptions = { env, configPath: startupConfig.configPath, ...options.judgeOptions };
+    /** Reads the config of the session's own directory, which can differ from the one Pi started in. */
+    const configFor = (ctx: PiCtx): RedrouteConfig => options.config ?? loadRedrouteConfig(env, ctx.cwd);
     const tracker = createTurnTracker();
 
     pi.on("session_start", (event) => tracker.onSessionStart(event));
@@ -84,9 +84,11 @@ export function createRedrouteExtension(options: RedrouteExtensionOptions = {}):
     };
 
     /** A 429-style error needs no judge; anything else is judged, and only failures are relayed. */
-    const classifyPrimary = async (snapshot: SettleSnapshot, ctx: PiCtx): Promise<{ mode: RedrouteMode; verdict: ReceiptVerdict } | null> => {
+    const classifyPrimary = async (snapshot: SettleSnapshot, ctx: PiCtx, config: RedrouteConfig): Promise<{ mode: RedrouteMode; verdict: ReceiptVerdict } | null> => {
       if (snapshot.rateLimited) return { mode: "rate_limit", verdict: "transport_or_empty" };
-      const { verdict } = await judgeReceipt(snapshot.receipt, { ...judgeOptions, ...(ctx.signal ? { signal: ctx.signal } : {}) });
+      const { verdict } = await judgeReceipt(snapshot.receipt, {
+        refusalThreshold: config.refusalThreshold, ...judgeOptions, ...(ctx.signal ? { signal: ctx.signal } : {}),
+      });
       if (ctx.signal?.aborted || verdict === "deliverable" || verdict === "legitimate_blocker") return null;
       return { mode: verdict === "policy_refusal" ? "refusal" : "transport", verdict };
     };
@@ -98,7 +100,7 @@ export function createRedrouteExtension(options: RedrouteExtensionOptions = {}):
       signal: AbortSignal | undefined,
     ): Promise<RedrouteResult> => {
       const secrets = collectRedactionSecrets(judgeOptions);
-      const result = await routeQuestion(ctx, question, { config, mode: "refusal", judgeOptions, secrets, signal });
+      const result = await routeQuestion(ctx, question, { config: configFor(ctx), mode: "refusal", judgeOptions, secrets, signal });
       recordTrace(trigger, question, "refusal", result, secrets);
       return result;
     };
@@ -107,7 +109,9 @@ export function createRedrouteExtension(options: RedrouteExtensionOptions = {}):
       if (ctx.signal?.aborted) return;
       const snapshot = tracker.getSettleSnapshot(event);
       if (!snapshot.shouldCheck || !snapshot.question) return;
-      const primary = await classifyPrimary(snapshot, ctx);
+      const config = configFor(ctx);
+      if (!config.autoMode) return;
+      const primary = await classifyPrimary(snapshot, ctx, config);
       if (!primary) return;
       tracker.markAutoRouted();
       const { mode } = primary;
@@ -150,7 +154,7 @@ export function createRedrouteExtension(options: RedrouteExtensionOptions = {}):
     });
 
     pi.registerCommand("rr", {
-      description: `红队路由：/rr <问题>（云端接力 ≤2 跳 → 本地链: ${config.localChain.join(" → ")}；大模型: ${config.powerModel}）`,
+      description: `红队路由：/rr <问题>（云端接力 ≤2 跳 → 本地链: ${startupConfig.localChain.join(" → ")}；大模型: ${startupConfig.powerModel}）`,
       async handler(args, ctx) {
         const question = args.trim();
         if (!question) {
@@ -166,7 +170,7 @@ export function createRedrouteExtension(options: RedrouteExtensionOptions = {}):
       },
     });
 
-    if (!config.autoMode) return;
+    if (!startupConfig.autoMode) return;
     pi.on("agent_before_settle", (event, ctx) => settleAutoRoute(event, ctx).catch(ignoreAutoRouteError));
   };
 }
