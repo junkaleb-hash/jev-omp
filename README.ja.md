@@ -5,7 +5,7 @@
 [English](README.md) · **日本語** · [中文](README.zh-CN.md)
 
 [![TypeSafe Jev](https://img.shields.io/badge/classifier-jev--1.14.0-059669?style=flat-square&labelColor=27272A)](https://typesafe.ai)
-[![Tests](https://img.shields.io/badge/tests-309_passing-0284C7?style=flat-square&labelColor=27272A)](package.json)
+[![Tests](https://img.shields.io/badge/tests-316_passing-0284C7?style=flat-square&labelColor=27272A)](package.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-B45309?style=flat-square&labelColor=27272A)](LICENSE)
 
 [セットアップ](#セットアップ) · [席の選択](#席の選択pick-と-tier) · [フェイルオーバー](#フェイルオーバーjudge-receipt-と-failover-plan) · [Pi Redroute](#pi-redroute) · [クォータ](#クォータとヘルスチェック)
@@ -51,12 +51,12 @@ jev-route health
 
 ```sh
 jev-route pick --brief "Add CSV export to the settings page" --json --seats '[
-  {"agent":"claude","model":"claude-opus-5-5","effort":"high"},
+  {"agent":"claude","model":"opus","effort":"high"},
   {"agent":"antigravity","model":"gemini-4-neon"}
 ]'
 jev-route pick --brief "Find where quota adapters are registered" --json --tiers '{
   "explore": [{"agent":"pi","model":"commandcode/meta/muse-ember-1.1"}, {"agent":"pi","model":"commandcode/deepseek/deepseek-v4.1-flash"}],
-  "complex": [{"agent":"antigravity","model":"gemini-4-neon"}, {"agent":"claude","model":"claude-opus-5-5"}]
+  "complex": [{"agent":"antigravity","model":"gemini-4-neon"}, {"agent":"claude","model":"opus"}]
 }' --tier explore
 ```
 
@@ -85,7 +85,7 @@ jev-route pick --brief "Find where quota adapters are registered" --json --tiers
 jev-route failover-plan --verdict policy_refusal --tried pi:commandcode/meta/muse-ember-1.1 --json
 # {"action":"failover_cloud","hop":1,...,"chain":["pi:commandcode/deepseek/deepseek-v4.1-flash"],
 #  "seatSource":{"cloud":"profile","profile":{"profile":"daily","list":"explore"},"uncensored":"default"}}
-echo '{"receipt":{"body":"...","error":"HTTP 429"},"tried":[{"agent":"claude","model":"claude-opus-5-5"}]}' | jev-route judge-receipt
+echo '{"receipt":{"body":"...","error":"HTTP 429"},"tried":[{"agent":"claude","model":"opus"}]}' | jev-route judge-receipt
 ```
 
 席は席を挙げている最初の情報源から取り、JSON 出力の `seatSource` がどれを使ったかを示します。
@@ -104,14 +104,14 @@ echo '{"receipt":{"body":"...","error":"HTTP 429"},"tried":[{"agent":"claude","m
 - **429、クォータ、過負荷、容量のエラー：** ジャッジは呼びません。そのモデルの `fallbackChains` に従って質問を中継し、答えたクラウドモデルにセッションを切り替えます。エントリのないモデルはクラウドホップ最大 2 回です。`[]` はフォールバックなしを意味します。レート制限がローカルモデルに回ることはありません。
 - **拒否：** 他ベンダーのクラウドに 2 ホップ、次にローカルの無検閲チェーン、最後に分解して統合します。
 
-`PI_FALLBACK_CONFIG` または `~/.config/jev/pi-fallback.json` は組み込みチェーンを置き換えます。組み込みチェーンは `commandcode/meta/muse-ember-1.1` と `commandcode/deepseek/deepseek-v4.1-flash`（どちらも `opencode-go/deepseek-v4.1-flash` へ）、そして Claude と GLM のモデルを対象にしています。キーは `provider/model` か `provider/*` で、`:high` などの思考サフィックスは無視します。`/rr <質問>` と `redroute` ツールは拒否経路を手動で実行します。
+`PI_FALLBACK_CONFIG` または `~/.config/jev/pi-fallback.json` は組み込みチェーンを置き換えます。組み込みチェーンは `commandcode/meta/muse-ember-1.1` と `commandcode/deepseek/deepseek-v4.1-flash`（どちらも `opencode-go/deepseek-v4.1-flash` へ）、そして Claude と GLM のモデルを対象にしています。キーは `provider/model` または前方一致ワイルドカード（`provider/prefix*` / `provider/*`）が使え、フォールバック先は Pi の完全な `provider/model` ID を指定します。`:high` などの思考サフィックスは無視します。`/rr <質問>` と `redroute` ツールは拒否経路を手動で実行します。
 
 ```json
 {
   "modelFallback": true,
   "fallbackChains": {
     "commandcode/meta/muse-ember-1.1": ["opencode-go/deepseek-v4.1-flash"],
-    "anthropic/claude-opus-5-5": ["openai-codex/gpt-6.2-sol"],
+    "anthropic/claude-opus-*": ["openai-codex/gpt-6.2-sol"],
     "openai-codex/*": []
   },
   "localChain": ["server123/qwen4-35b-uncensored", "colab-g4/qwen3.8-27b-uncensored"]
@@ -141,7 +141,7 @@ bun test
 npm run test:node
 ```
 
-どちらも **309 件のテスト**をネットワーク呼び出しなし、使い捨てのホームディレクトリで実行します。ジャッジ設定とキーコマンド、偽ジャッジでの `pick` と `tier`、クォータアダプタと共有キャッシュ、返答の判定、フェイルオーバー計画とその席の情報源、Pi 拡張の 429 と拒否の経路をカバーしています。
+どちらも **316 件のテスト**をネットワーク呼び出しなし、使い捨てのホームディレクトリで実行します。ジャッジ設定とキーコマンド、偽ジャッジでの `pick` と `tier`、クォータアダプタと共有キャッシュ、返答の判定、フェイルオーバー計画とその席の情報源、Pi 拡張の 429 と拒否の経路をカバーしています。
 
 ## 謝辞
 

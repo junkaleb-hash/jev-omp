@@ -78,7 +78,7 @@ test("the stand-in takes over once every Antigravity account is drained", async 
 const weeklyAccounts = (...accounts: Array<[used: number, hours: number]>) => orcaJson({
   antigravityAccounts: accounts.map(([share, hours], index) => ({ accountId: `a${index}`, rateLimits: ok({ buckets: [bucket("gemini-weekly", share, hours)] }) })),
 });
-const opus = { agent: "claude", model: "claude-opus-5-5", efforts: ["high"] } satisfies SeatSpec;
+const opus = { agent: "claude", model: "claude-opus-5-6", efforts: ["high"] } satisfies SeatSpec;
 
 test("a request's own threshold judges every account in a reading that another request cached", async () => {
   const router = createJevRouter(routerOptions(weeklyAccounts([88, 1], [80, 100])));
@@ -204,10 +204,10 @@ const pick = (...accounts: QuotaSnapshot[]) => aggregateAccountSnapshots("anthro
 
 test("a nearly empty account about to reset does not outrank a full one", () => {
   const draining = account([window("week", 0.04, 1)]);
-  assert.equal(summarizeStanding("anthropic", "claude-opus-5-5", draining, undefined, now).tier, "surplus");
+  assert.equal(summarizeStanding("anthropic", "claude-opus-5-6", draining, undefined, now).tier, "surplus");
   const picked = pick(draining, account([window("week", 1)]));
   assert.deepEqual(shares(picked), { week: 100 });
-  assert.equal(exhausted("claude-opus-5-5", picked), false);
+  assert.equal(exhausted("claude-opus-5-6", picked), false);
 });
 
 test("accounts rank by tier, then pace, then remaining share, then input order", () => {
@@ -226,13 +226,13 @@ test("accounts rank by tier, then pace, then remaining share, then input order",
 
 test("a Fable seat sees the account that holds the Fable window", () => {
   const onlyFable = pick(account([window("seven_day", 0.9), window("weekly:fable", 0.02, 100, "fable")]), account([window("seven_day", 0.02)]));
-  assert.equal(exhausted("claude-opus-5-5", onlyFable), false);
+  assert.equal(exhausted("claude-opus-5-6", onlyFable), false);
   assert.equal(exhausted("claude-fable-5-2", onlyFable), true);
 
   const drained = pick(
     account([window("seven_day", 0.02), window("weekly:fable", 0.9, 100, "fable")], { fetchedAt: now - 50 }), account([window("seven_day", 0.9)]));
   assert.deepEqual(shares(drained), { seven_day: 90, "weekly:fable": 90 });
-  assert.equal(exhausted("claude-opus-5-5", drained), false);
+  assert.equal(exhausted("claude-opus-5-6", drained), false);
   assert.equal(exhausted("claude-fable-5-2", drained), true);
   assert.equal(drained?.fetchedAt, now - 50);
 

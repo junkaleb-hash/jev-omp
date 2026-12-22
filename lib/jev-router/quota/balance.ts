@@ -1,4 +1,4 @@
-import { modelLookupKey, quotaPoolFamily } from "../catalog.ts";
+import { modelLookupKey, normalizeModelKey, quotaPoolFamily } from "../catalog.ts";
 import type { QuotaPolicy, QuotaSnapshot, QuotaStandingSummary, QuotaTier, QuotaWindow, Standing, WindowStanding } from "./types.ts";
 
 const LONG_WINDOW_COMFORT_REMAINING = 0.5;
@@ -67,7 +67,8 @@ export function windowsForModel(snapshot: QuotaSnapshot, quotaPool: string, mode
   return snapshot.windows.filter((window) => {
     if (!window.scope) return true;
     if (scope) return window.scope === scope;
-    const normalizedScope = modelLookupKey(window.scope).replace(/^claude-/, "").replace(/-\d{8}$/, "");
+    // Keep family-wide scopes like "OPUS" unexpanded so they still cover every version in that family.
+    const normalizedScope = normalizeModelKey(window.scope).replace(/^claude-/, "").replace(/-\d{8}$/, "");
     return normalizedModel.includes(normalizedScope) || normalizedScope.includes(normalizedModel);
   });
 }

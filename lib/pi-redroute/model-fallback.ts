@@ -3,8 +3,9 @@ import type { Env } from "../jev-router/config.ts";
 import { piFallbackPath, selectorList } from "../jev-router/configured-seats.ts";
 
 /**
- * Keys are `provider/model` selectors or `provider/*` wildcards, values are ordered selectors, in the shape of OMP's
- * `retry.fallbackChains`. An explicit `[]` turns fallback off for the matching models.
+ * Keys are `provider/model` selectors or trailing-`*` prefix wildcards (`provider/*`, `provider/prefix*`), values are
+ * ordered full Pi model selectors, in the shape of OMP's `retry.fallbackChains`. An explicit `[]` turns fallback off
+ * for the matching models.
  */
 export type FallbackChains = Readonly<Record<string, readonly string[]>>;
 
@@ -12,8 +13,8 @@ export const DEFAULT_FALLBACK_CHAINS: FallbackChains = {
   "commandcode/meta/muse-ember-1.1": ["opencode-go/deepseek-v4.1-flash"],
   "commandcode/deepseek/deepseek-v4.1-flash": ["opencode-go/deepseek-v4.1-flash"],
   "anthropic/claude-fable-5-2": ["openai-codex/gpt-6.3-astra"],
-  "anthropic/claude-opus-5-5": ["openai-codex/gpt-6.2-sol"],
-  "anthropic/claude-sonnet-5-5": ["openai-codex/gpt-6.1-sol"],
+  "anthropic/claude-opus-*": ["openai-codex/gpt-6.2-sol"],
+  "anthropic/claude-sonnet-*": ["openai-codex/gpt-6.1-sol"],
   "anthropic/claude-haiku-5-5": ["openai-codex/gpt-6.1-terra"],
   "zhipu/glm-5.3": ["zhipu-2/glm-5.3"],
   "zhipu/glm-5.3-flash": ["zhipu-2/glm-5.3-flash"],
@@ -39,15 +40,18 @@ export function stripThinkingSuffix(selector: string): string {
 
 /**
  * The fallback refs configured for `currentRef`, or null when no key matches. An exact key beats the longest matching
- * wildcard. A wildcard value (`provider/*`) keeps the failing model's bare id and swaps the prefix.
+ * trailing-`*` prefix wildcard. A wildcard value (`provider/*`) keeps the failing model's bare id and swaps the prefix.
  */
 export function resolveFallbackChain(chains: FallbackChains, currentRef: string): string[] | null {
   const ref = stripThinkingSuffix(currentRef);
   const keys = Object.keys(chains);
   const key = keys.find((candidate) => stripThinkingSuffix(candidate) === ref)
     ?? keys
-      .filter((candidate) => candidate.endsWith("/*") && ref.startsWith(candidate.slice(0, -1)))
-      .sort((a, b) => b.length - a.length)[0];
+      .filter((candidate) => {
+        const trimmed = candidate.trim();
+        return trimmed.endsWith("*") && ref.startsWith(trimmed.slice(0, -1));
+      })
+      .sort((a, b) => b.trim().length - a.trim().length)[0];
   if (key === undefined) return null;
   const bareId = ref.slice(ref.lastIndexOf("/") + 1);
   return [...new Set(chains[key].map((selector) => {

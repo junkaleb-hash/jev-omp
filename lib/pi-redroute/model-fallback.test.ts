@@ -26,7 +26,7 @@ test("rate-limit errors are recognized without matching ordinary transport or au
 
 test("thinking suffixes are stripped but model tags stay", () => {
   assert.equal(stripThinkingSuffix(" openai-codex/gpt-6.3-astra:high "), "openai-codex/gpt-6.3-astra");
-  assert.equal(stripThinkingSuffix("anthropic/claude-opus-5-5:AUTO"), "anthropic/claude-opus-5-5");
+  assert.equal(stripThinkingSuffix("anthropic/claude-opus-5-6:AUTO"), "anthropic/claude-opus-5-6");
   assert.equal(stripThinkingSuffix("ollama/qwen3:8b"), "ollama/qwen3:8b");
 });
 
@@ -36,8 +36,13 @@ test("built-in chains cover the daily seats, including the Muse Ember explore se
   assert.deepEqual(chain("commandcode/meta/muse-ember-1.1:max"), ["opencode-go/deepseek-v4.1-flash"]);
   assert.deepEqual(chain("commandcode/deepseek/deepseek-v4.1-flash"), ["opencode-go/deepseek-v4.1-flash"]);
   assert.deepEqual(chain("anthropic/claude-fable-5-2"), ["openai-codex/gpt-6.3-astra"]);
+  assert.deepEqual(chain("anthropic/claude-opus-5-6:high"), ["openai-codex/gpt-6.2-sol"]);
   assert.deepEqual(chain("anthropic/claude-opus-5-5:high"), ["openai-codex/gpt-6.2-sol"]);
+  assert.deepEqual(chain("anthropic/claude-opus-5-5"), ["openai-codex/gpt-6.2-sol"]);
+  assert.deepEqual(chain("anthropic/claude-opus-6-0:high"), ["openai-codex/gpt-6.2-sol"]);
   assert.deepEqual(chain("anthropic/claude-sonnet-5-5"), ["openai-codex/gpt-6.1-sol"]);
+  assert.deepEqual(chain("anthropic/claude-sonnet-5-6:high"), ["openai-codex/gpt-6.1-sol"]);
+  assert.deepEqual(chain("anthropic/claude-sonnet-6-0"), ["openai-codex/gpt-6.1-sol"]);
   assert.deepEqual(chain("anthropic/claude-haiku-5-5"), ["openai-codex/gpt-6.1-terra"]);
   assert.deepEqual(chain("zhipu/glm-5.3"), ["zhipu-2/glm-5.3"]);
   assert.deepEqual(chain("zhipu/glm-5.3-flash"), ["zhipu-2/glm-5.3-flash"]);
@@ -49,12 +54,27 @@ test("an exact key beats the longest wildcard, and wildcard values keep the bare
   const chains = {
     "openrouter/*": ["a/fallback"],
     "openrouter/google/*": ["google/*", "vertex/*:low"],
-    "openrouter/google/gemini-4-neon:high": ["anthropic/claude-opus-5-5:max", "anthropic/claude-opus-5-5"],
+    "openrouter/google/gemini-4-neon:high": ["anthropic/claude-opus-5-6:max", "anthropic/claude-opus-5-6"],
   };
-  assert.deepEqual(resolveFallbackChain(chains, "openrouter/google/gemini-4-neon"), ["anthropic/claude-opus-5-5"]);
+  assert.deepEqual(resolveFallbackChain(chains, "openrouter/google/gemini-4-neon"), ["anthropic/claude-opus-5-6"]);
   assert.deepEqual(resolveFallbackChain(chains, "openrouter/google/gemini-4-carbon"), ["google/gemini-4-carbon", "vertex/gemini-4-carbon"]);
   assert.deepEqual(resolveFallbackChain(chains, "openrouter/xai/grok-4.7"), ["a/fallback"]);
   assert.equal(resolveFallbackChain(chains, "openrouterx/model"), null);
+});
+
+test("prefix wildcards match model families while yielding to exact keys and beating provider wildcards", () => {
+  const chains = {
+    "anthropic/*": ["google/gemini-4-neon"],
+    "anthropic/claude-opus-*": ["openai-codex/gpt-6.2-sol"],
+    "anthropic/claude-opus-5-5": ["openai-codex/gpt-6.3-astra"],
+    "anthropic/claude-sonnet-*": ["openai-codex/gpt-6.1-sol"],
+  };
+  assert.deepEqual(resolveFallbackChain(chains, "anthropic/claude-opus-5-5:high"), ["openai-codex/gpt-6.3-astra"]);
+  assert.deepEqual(resolveFallbackChain(chains, "anthropic/claude-opus-5-6:high"), ["openai-codex/gpt-6.2-sol"]);
+  assert.deepEqual(resolveFallbackChain(chains, "anthropic/claude-opus-6-0"), ["openai-codex/gpt-6.2-sol"]);
+  assert.deepEqual(resolveFallbackChain(chains, "anthropic/claude-sonnet-5-5"), ["openai-codex/gpt-6.1-sol"]);
+  assert.deepEqual(resolveFallbackChain(chains, "anthropic/claude-sonnet-5-6:high"), ["openai-codex/gpt-6.1-sol"]);
+  assert.deepEqual(resolveFallbackChain(chains, "anthropic/claude-fable-5-2"), ["google/gemini-4-neon"]);
 });
 
 test("settings keep only well-formed fields", () => {

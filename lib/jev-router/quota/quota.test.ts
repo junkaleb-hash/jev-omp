@@ -49,9 +49,33 @@ test("Antigravity and model-specific limits stay within their scope", () => {
     { id: "generic", remaining: 1 }, { id: "g", remaining: 0.5, scope: "gemini" }, { id: "third", remaining: 0.7, scope: "3p" },
   ] };
   assert.equal(subscriptionKeyFor("antigravity-cli", "google/gemini-4-neon-high"), "antigravity-cli:gemini");
-  assert.equal(subscriptionKeyFor("antigravity-cli", "claude-opus-5-5"), "antigravity-cli:3p");
+  assert.equal(subscriptionKeyFor("antigravity-cli", "claude-opus-5-6"), "antigravity-cli:3p");
   assert.deepEqual(windowsForModel(val, "antigravity-cli", "claude").map(({ id }) => id), ["generic", "third"]);
-  assert.deepEqual(windowsForModel({ fetchedAt: now, windows: [{ id: "one", remaining: 0.2, scope: "OPUS" }] }, "anthropic", "claude-opus-5-5").map(({ id }) => id), ["one"]);
+  assert.deepEqual(windowsForModel({ fetchedAt: now, windows: [{ id: "one", remaining: 0.2, scope: "OPUS" }] }, "anthropic", "claude-opus-5-6").map(({ id }) => id), ["one"]);
+});
+
+test("opus and sonnet aliases match family-wide scopes without breaking version-specific scopes", () => {
+  assert.equal(subscriptionKeyFor("antigravity-cli", "opus"), "antigravity-cli:3p");
+  assert.equal(subscriptionKeyFor("antigravity-cli", "sonnet"), "antigravity-cli:3p");
+
+  const scoped: QuotaSnapshot = {
+    fetchedAt: now,
+    windows: [
+      { id: "all", remaining: 0.9 },
+      { id: "family-opus", remaining: 0.5, scope: "OPUS" },
+      { id: "family-sonnet", remaining: 0.6, scope: "sonnet" },
+      { id: "opus-5-5", remaining: 0.2, scope: "opus-5-5" },
+      { id: "dated-5-5", remaining: 0.1, scope: "claude-opus-5-5-20260501" },
+      { id: "dated-5-6", remaining: 0.4, scope: "claude-opus-5-6-20261201" },
+    ],
+  };
+  const ids = (model: string) => windowsForModel(scoped, "anthropic", model).map(({ id }) => id);
+  assert.deepEqual(ids("claude-opus-5-5"), ["all", "family-opus", "opus-5-5", "dated-5-5"]);
+  assert.deepEqual(ids("claude-opus-5-6"), ["all", "family-opus", "dated-5-6"]);
+  assert.deepEqual(ids("opus"), ["all", "family-opus", "dated-5-6"]);
+  assert.deepEqual(ids("claude-sonnet-5-5"), ["all", "family-sonnet"]);
+  assert.deepEqual(ids("claude-sonnet-5-6"), ["all", "family-sonnet"]);
+  assert.deepEqual(ids("sonnet"), ["all", "family-sonnet"]);
 });
 
 test("Anthropic and OpenAI headers preserve window ratios and reset times", () => {
@@ -694,7 +718,7 @@ test("long-window comfort zone keeps high-remaining windows healthy, ignores sho
     assert.equal(withLowShort?.windows.length, 2);
   }
 
-  const cooling = summarizeStanding("anthropic", "claude-opus-5-5", {
+  const cooling = summarizeStanding("anthropic", "claude-opus-5-6", {
     fetchedAt: now, retryAfterAt: now + 60_000,
     windows: [win("seven_day", 0.86, 0.953), win("five_hour", 0.05, 0.8, 5 * HOUR)],
   }, DEFAULT_QUOTA_POLICY, now);

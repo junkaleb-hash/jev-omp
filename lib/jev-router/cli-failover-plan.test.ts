@@ -11,7 +11,7 @@ import { POLICY, endpoint, fixtureDir } from "./test-fixtures.ts";
 const privateBody = "Private worker reply: reviewed the two migrations and found both are idempotent.";
 const sol = "codex:gpt-6.2-sol";
 const neon = "antigravity:gemini-4-neon";
-const opus = "claude:claude-opus-5-5";
+const opus = "claude:claude-opus-5-6";
 const sonnet = "claude:claude-sonnet-5-5";
 const ember = "pi:commandcode/meta/muse-ember-1.1";
 const flash = "pi:commandcode/deepseek/deepseek-v4.1-flash";

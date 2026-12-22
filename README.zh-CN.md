@@ -5,7 +5,7 @@
 [English](README.md) · [日本語](README.ja.md) · **中文**
 
 [![TypeSafe Jev](https://img.shields.io/badge/classifier-jev--1.14.0-059669?style=flat-square&labelColor=27272A)](https://typesafe.ai)
-[![Tests](https://img.shields.io/badge/tests-309_passing-0284C7?style=flat-square&labelColor=27272A)](package.json)
+[![Tests](https://img.shields.io/badge/tests-316_passing-0284C7?style=flat-square&labelColor=27272A)](package.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-B45309?style=flat-square&labelColor=27272A)](LICENSE)
 
 [配置](#配置) · [挑席位](#挑席位pick-与-tier) · [接力](#接力judge-receipt-与-failover-plan) · [Pi Redroute](#pi-redroute) · [额度](#额度与健康检查)
@@ -51,12 +51,12 @@ jev-route health
 
 ```sh
 jev-route pick --brief "Add CSV export to the settings page" --json --seats '[
-  {"agent":"claude","model":"claude-opus-5-5","effort":"high"},
+  {"agent":"claude","model":"opus","effort":"high"},
   {"agent":"antigravity","model":"gemini-4-neon"}
 ]'
 jev-route pick --brief "Find where quota adapters are registered" --json --tiers '{
   "explore": [{"agent":"pi","model":"commandcode/meta/muse-ember-1.1"}, {"agent":"pi","model":"commandcode/deepseek/deepseek-v4.1-flash"}],
-  "complex": [{"agent":"antigravity","model":"gemini-4-neon"}, {"agent":"claude","model":"claude-opus-5-5"}]
+  "complex": [{"agent":"antigravity","model":"gemini-4-neon"}, {"agent":"claude","model":"opus"}]
 }' --tier explore
 ```
 
@@ -85,7 +85,7 @@ jev-route pick --brief "Find where quota adapters are registered" --json --tiers
 jev-route failover-plan --verdict policy_refusal --tried pi:commandcode/meta/muse-ember-1.1 --json
 # {"action":"failover_cloud","hop":1,...,"chain":["pi:commandcode/deepseek/deepseek-v4.1-flash"],
 #  "seatSource":{"cloud":"profile","profile":{"profile":"daily","list":"explore"},"uncensored":"default"}}
-echo '{"receipt":{"body":"...","error":"HTTP 429"},"tried":[{"agent":"claude","model":"claude-opus-5-5"}]}' | jev-route judge-receipt
+echo '{"receipt":{"body":"...","error":"HTTP 429"},"tried":[{"agent":"claude","model":"opus"}]}' | jev-route judge-receipt
 ```
 
 席位取自第一个给出席位的来源，JSON 输出里的 `seatSource` 写明用的是哪个：
@@ -104,14 +104,14 @@ echo '{"receipt":{"body":"...","error":"HTTP 429"},"tried":[{"agent":"claude","m
 - **429、额度、过载或容量错误：** 不调用判官。按该模型的 `fallbackChains` 条目接力提问，再把会话切到答出的云端模型。没有条目的模型最多两跳云端。`[]` 表示不回退。限流永不落到本地模型。
 - **拒答：** 两跳其他厂商的云端，然后本地无审查链，最后拆解再汇总。
 
-`PI_FALLBACK_CONFIG` 或 `~/.config/jev/pi-fallback.json` 替换内置链。内置链覆盖 `commandcode/meta/muse-ember-1.1` 和 `commandcode/deepseek/deepseek-v4.1-flash`（都接到 `opencode-go/deepseek-v4.1-flash`），以及 Claude 和 GLM 模型。键为 `provider/model` 或 `provider/*`，`:high` 等思考后缀会被忽略。`/rr <问题>` 和 `redroute` 工具按需走拒答路径。
+`PI_FALLBACK_CONFIG` 或 `~/.config/jev/pi-fallback.json` 替换内置链。内置链覆盖 `commandcode/meta/muse-ember-1.1` 和 `commandcode/deepseek/deepseek-v4.1-flash`（都接到 `opencode-go/deepseek-v4.1-flash`），以及 Claude 和 GLM 模型。键支持 `provider/model` 或前缀通配符（`provider/prefix*` / `provider/*`），目标模型使用完整的 Pi `provider/model` ID，`:high` 等思考后缀会被忽略。`/rr <问题>` 和 `redroute` 工具按需走拒答路径。
 
 ```json
 {
   "modelFallback": true,
   "fallbackChains": {
     "commandcode/meta/muse-ember-1.1": ["opencode-go/deepseek-v4.1-flash"],
-    "anthropic/claude-opus-5-5": ["openai-codex/gpt-6.2-sol"],
+    "anthropic/claude-opus-*": ["openai-codex/gpt-6.2-sol"],
     "openai-codex/*": []
   },
   "localChain": ["server123/qwen4-35b-uncensored", "colab-g4/qwen3.8-27b-uncensored"]
@@ -141,7 +141,7 @@ bun test
 npm run test:node
 ```
 
-两者各跑 **309 个测试**，零网络调用，使用临时 home 目录，覆盖判官配置与密钥命令、假判官下的 `pick` 和 `tier`、额度适配器与共用缓存、回执判定、接力计划及其席位来源，以及 Pi 扩展的 429 与拒答路径。
+两者各跑 **316 个测试**，零网络调用，使用临时 home 目录，覆盖判官配置与密钥命令、假判官下的 `pick` 和 `tier`、额度适配器与共用缓存、回执判定、接力计划及其席位来源，以及 Pi 扩展的 429 与拒答路径。
 
 ## 致谢
 

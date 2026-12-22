@@ -14,7 +14,7 @@ import type {
   RedrouteConfig,
 } from "./types.ts";
 
-export const OPUS = "anthropic/claude-opus-5-5";
+export const OPUS = "anthropic/claude-opus-5-6";
 export const NEON = "google/gemini-4-neon";
 export const SOL = "openai-codex/gpt-6.2-sol";
 export const GROK = "xai/grok-4.7";

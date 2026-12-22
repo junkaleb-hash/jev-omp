@@ -8,18 +8,18 @@ const keys = (seats: ReadonlyArray<{ key: string }>) => seats.map((seat) => seat
 
 test("a full policy resolves its cloud tiers, light tier, and local uncensored chain in order", () => {
   const policy = parseTierPolicy(POLICY, DEFAULT_CATALOG);
-  assert.deepEqual(keys(policy.primary), ["claude:claude-opus-5-5", "antigravity:gemini-4-neon"]);
+  assert.deepEqual(keys(policy.primary), ["claude:claude-opus-5-6", "antigravity:gemini-4-neon"]);
   assert.equal(policy.backendPrimary?.key, "codex:gpt-6.2-sol");
   assert.equal(policy.backendFallback, policy.primary[1]);
   assert.deepEqual(keys(policy.light), ["claude:claude-sonnet-5-5", "antigravity:gemini-4-hydrogen"]);
   assert.deepEqual(keys(policy.uncensored), ["pi:server123/qwen4-35b-uncensored", "pi:colab-g4/qwen3.8-27b-uncensored"]);
   assert.deepEqual(policy.uncensored.map((seat) => seat.vendor), ["local", "local"]);
-  assert.deepEqual(keys(mainTierSeats(policy)), ["codex:gpt-6.2-sol", "claude:claude-opus-5-5", "antigravity:gemini-4-neon"]);
+  assert.deepEqual(keys(mainTierSeats(policy)), ["codex:gpt-6.2-sol", "claude:claude-opus-5-6", "antigravity:gemini-4-neon"]);
 });
 
 test("a minimal policy fills defaults and still accepts the routing fields older policies carry", () => {
   const policy = parseTierPolicy({
-    mainTier: { primary: [{ agent: "claude", model: "claude-opus-5-5", efforts: ["high"] }] },
+    mainTier: { primary: [{ agent: "claude", model: "claude-opus-5-6", efforts: ["high"] }] },
     tierRoles: ["feature"], reservationFloor: 0, pureBackendThreshold: 1,
   }, DEFAULT_CATALOG);
   assert.deepEqual(Object.keys(policy), ["primary", "backendPrimary", "backendFallback", "light", "uncensored"]);
@@ -30,7 +30,7 @@ test("a minimal policy fills defaults and still accepts the routing fields older
 });
 
 test("malformed policies fail at the boundary with a tier policy error", () => {
-  const opus = { agent: "claude", model: "claude-opus-5-5", efforts: ["high"] };
+  const opus = { agent: "claude", model: "claude-opus-5-6", efforts: ["high"] };
   const bad: unknown[] = [
     undefined,
     {},

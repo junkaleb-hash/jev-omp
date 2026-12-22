@@ -1,4 +1,4 @@
-import { inferVendor, modelLookupKey } from "../jev-router/catalog.ts";
+import { inferVendor, normalizeModelKey } from "../jev-router/catalog.ts";
 import { extractMessageText } from "./turn-state.ts";
 import type { PiCtx, PiModelLike, RedrouteConfig } from "./types.ts";
 
@@ -6,13 +6,11 @@ export const LOCAL_PROVIDERS: ReadonlySet<string> = new Set(["server123", "colab
 
 export const FLAGSHIP_MODEL_PRIORITY: readonly string[] = [
   "gemini-4-neon",
-  "claude-opus-5-5",
+  "claude-opus",
   "gpt-6.2-sol",
-  "claude-opus-5",
-  "claude-opus-4.8",
   "gpt-6.3-astra",
   "claude-fable-5-2",
-  "claude-sonnet-5-5",
+  "claude-sonnet",
   "gemini-4-carbon",
   "gemini-4-hydrogen",
   "deepseek-v4-pro",
@@ -27,9 +25,30 @@ export const DIRECT_PROVIDER_PRIORITY: readonly string[] = [
   "devin", "openrouter", "opencode-go", "commandcode",
 ];
 
-const familyKey = (modelId: string) => modelLookupKey(modelId).replaceAll(".", "-");
-const FLAGSHIP_RANK = new Map(FLAGSHIP_MODEL_PRIORITY.map((model, index) => [familyKey(model), index]));
+const rawFamilyKey = (modelId: string) => normalizeModelKey(modelId).replaceAll(".", "-");
+const FLAGSHIP_RANK = new Map(FLAGSHIP_MODEL_PRIORITY.map((model, index) => [rawFamilyKey(model), index]));
 const PROVIDER_RANK = new Map(DIRECT_PROVIDER_PRIORITY.map((provider, index) => [provider, index]));
+const VERSIONED_CLAUDE_FAMILY = /^claude-(opus|sonnet)-(\d+(?:-\d+)*)$/;
+
+function resolveFlagshipRank(modelId: string): { family: number; version: number[] } | null {
+  const key = rawFamilyKey(modelId);
+  const exact = FLAGSHIP_RANK.get(key);
+  if (exact !== undefined) return { family: exact, version: [] };
+  const match = VERSIONED_CLAUDE_FAMILY.exec(key);
+  if (!match) return null;
+  const family = FLAGSHIP_RANK.get(`claude-${match[1]}`);
+  if (family === undefined) return null;
+  return { family, version: match[2].split("-").map(Number) };
+}
+
+function compareVersionDesc(a: readonly number[], b: readonly number[]): number {
+  const len = Math.max(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    const diff = (b[i] ?? 0) - (a[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
 
 export interface ModelRef {
   provider: string;
@@ -63,21 +82,25 @@ interface RankedRef {
   ref: string;
   vendor: string;
   family: number;
+  version: number[];
   provider: number;
 }
 
 const byRank = (a: RankedRef, b: RankedRef) =>
-  a.family - b.family || a.provider - b.provider || (a.ref < b.ref ? -1 : a.ref > b.ref ? 1 : 0);
+  a.family - b.family
+  || compareVersionDesc(a.version, b.version)
+  || a.provider - b.provider
+  || (a.ref < b.ref ? -1 : a.ref > b.ref ? 1 : 0);
 
 function rankAvailable(models: readonly PiModelLike[], localChain: readonly string[], currentRef: string | null): RankedRef[] {
   const ranked: RankedRef[] = [];
   for (const model of models) {
     if (typeof model?.provider !== "string" || typeof model.id !== "string") continue;
     const ref = formatModelRef(model);
-    const family = FLAGSHIP_RANK.get(familyKey(model.id));
-    if (ref === currentRef || family === undefined || isLocalModelRef(ref, localChain)) continue;
+    const rank = resolveFlagshipRank(model.id);
+    if (ref === currentRef || rank === null || isLocalModelRef(ref, localChain)) continue;
     ranked.push({
-      ref, family, vendor: inferPiModelVendor(ref, localChain),
+      ref, family: rank.family, version: rank.version, vendor: inferPiModelVendor(ref, localChain),
       provider: PROVIDER_RANK.get(model.provider.toLowerCase()) ?? DIRECT_PROVIDER_PRIORITY.length,
     });
   }

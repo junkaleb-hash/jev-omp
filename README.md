@@ -5,7 +5,7 @@
 **English** · [日本語](README.ja.md) · [中文](README.zh-CN.md)
 
 [![TypeSafe Jev](https://img.shields.io/badge/classifier-jev--1.14.0-059669?style=flat-square&labelColor=27272A)](https://typesafe.ai)
-[![Tests](https://img.shields.io/badge/tests-309_passing-0284C7?style=flat-square&labelColor=27272A)](package.json)
+[![Tests](https://img.shields.io/badge/tests-316_passing-0284C7?style=flat-square&labelColor=27272A)](package.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-B45309?style=flat-square&labelColor=27272A)](LICENSE)
 
 [Setup](#setup) · [Pick a Seat](#pick-a-seat-pick-and-tier) · [Failover](#failover-judge-receipt-and-failover-plan) · [Pi Redroute](#pi-redroute) · [Quota](#quota-and-health)
@@ -51,12 +51,12 @@ Without a config file, `COMMANDCODE_API_KEY`, `TYPESAFE_API_KEY`, or `JEV_URL` w
 
 ```sh
 jev-route pick --brief "Add CSV export to the settings page" --json --seats '[
-  {"agent":"claude","model":"claude-opus-5-5","effort":"high"},
+  {"agent":"claude","model":"opus","effort":"high"},
   {"agent":"antigravity","model":"gemini-4-neon"}
 ]'
 jev-route pick --brief "Find where quota adapters are registered" --json --tiers '{
   "explore": [{"agent":"pi","model":"commandcode/meta/muse-ember-1.1"}, {"agent":"pi","model":"commandcode/deepseek/deepseek-v4.1-flash"}],
-  "complex": [{"agent":"antigravity","model":"gemini-4-neon"}, {"agent":"claude","model":"claude-opus-5-5"}]
+  "complex": [{"agent":"antigravity","model":"gemini-4-neon"}, {"agent":"claude","model":"opus"}]
 }' --tier explore
 ```
 
@@ -85,7 +85,7 @@ jev-route pick --brief "Find where quota adapters are registered" --json --tiers
 jev-route failover-plan --verdict policy_refusal --tried pi:commandcode/meta/muse-ember-1.1 --json
 # {"action":"failover_cloud","hop":1,...,"chain":["pi:commandcode/deepseek/deepseek-v4.1-flash"],
 #  "seatSource":{"cloud":"profile","profile":{"profile":"daily","list":"explore"},"uncensored":"default"}}
-echo '{"receipt":{"body":"...","error":"HTTP 429"},"tried":[{"agent":"claude","model":"claude-opus-5-5"}]}' | jev-route judge-receipt
+echo '{"receipt":{"body":"...","error":"HTTP 429"},"tried":[{"agent":"claude","model":"opus"}]}' | jev-route judge-receipt
 ```
 
 Seats come from the first source that names any, and `seatSource` in the JSON output says which:
@@ -104,14 +104,14 @@ Seats come from the first source that names any, and `seatSource` in the JSON ou
 - **429, quota, overload, or capacity error:** no judge call. It relays the question through the model's `fallbackChains` entry, then switches the session to the cloud model that answered. A model without an entry gets up to two cloud hops. `[]` means no fallback. Rate limits never reach a local model.
 - **Refusal:** two cloud hops on other vendors, then the local uncensored chain, then a decompose-and-merge pass.
 
-`PI_FALLBACK_CONFIG` or `~/.config/jev/pi-fallback.json` replaces the built-in chains, which cover `commandcode/meta/muse-ember-1.1` and `commandcode/deepseek/deepseek-v4.1-flash` (both to `opencode-go/deepseek-v4.1-flash`) and the Claude and GLM models. Keys are `provider/model` or `provider/*`; thinking suffixes such as `:high` are ignored. `/rr <question>` and the `redroute` tool run the refusal path on demand.
+`PI_FALLBACK_CONFIG` or `~/.config/jev/pi-fallback.json` replaces the built-in chains, which cover `commandcode/meta/muse-ember-1.1` and `commandcode/deepseek/deepseek-v4.1-flash` (both to `opencode-go/deepseek-v4.1-flash`) and the Claude and GLM models. Keys are `provider/model` or prefix wildcards (`provider/prefix*` / `provider/*`), while target models use full Pi `provider/model` IDs; thinking suffixes such as `:high` are ignored. `/rr <question>` and the `redroute` tool run the refusal path on demand.
 
 ```json
 {
   "modelFallback": true,
   "fallbackChains": {
     "commandcode/meta/muse-ember-1.1": ["opencode-go/deepseek-v4.1-flash"],
-    "anthropic/claude-opus-5-5": ["openai-codex/gpt-6.2-sol"],
+    "anthropic/claude-opus-*": ["openai-codex/gpt-6.2-sol"],
     "openai-codex/*": []
   },
   "localChain": ["server123/qwen4-35b-uncensored", "colab-g4/qwen3.8-27b-uncensored"]
@@ -141,7 +141,7 @@ bun test
 npm run test:node
 ```
 
-Both run **309 tests** with zero network calls and a throwaway home directory, covering judge config and key commands, fake-judge `pick` and `tier` advice, quota adapters and the shared cache, receipt judging, failover plans and their seat sources, and the Pi extension's 429 and refusal paths.
+Both run **316 tests** with zero network calls and a throwaway home directory, covering judge config and key commands, fake-judge `pick` and `tier` advice, quota adapters and the shared cache, receipt judging, failover plans and their seat sources, and the Pi extension's 429 and refusal paths.
 
 ## Thank You
 
