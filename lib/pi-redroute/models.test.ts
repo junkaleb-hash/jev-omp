@@ -68,7 +68,8 @@ test("local models are recognized by chain, provider, or uncensored id", () => {
 test("vendors come from the model family, across direct providers and aggregators", () => {
   const cases: Record<string, string> = {
     [OPUS]: "anthropic", "devin/claude-opus-5.6": "anthropic", "antigravity/claude-opus-5-6": "anthropic",
-    "anthropic/claude-opus-5-5": "anthropic", "devin/claude-opus-5.5": "anthropic",
+    "anthropic/claude-opus-5-5": "anthropic", "devin/claude-opus-5.5": "anthropic", "anthropic/claude-opus-6-0": "anthropic",
+    "anthropic/opus": "anthropic", "anthropic/sonnet": "anthropic", "anthropic/claude-sonnet-5-6": "anthropic",
     [NEON]: "google", "devin/gemini-4-neon": "google", "antigravity/gemini-4-neon-xhigh": "google",
     [SOL]: "openai", "devin/gpt-6.2-sol": "openai",
     [DEFAULT_POWER_MODEL]: "deepseek", "openrouter/deepseek/deepseek-v4.1-flash": "deepseek",
@@ -94,24 +95,62 @@ test("derived cloud seats work through an aggregator such as devin", () => {
   );
 });
 
-test("FLAGSHIP_MODEL_PRIORITY and cloud derivation rank claude-opus-5-6 ahead of gpt-6.2-sol and claude-opus-5-5", () => {
+test("FLAGSHIP_MODEL_PRIORITY and cloud derivation rank claude-opus and claude-sonnet families by descending version", () => {
   const rankOf = (model: string) => FLAGSHIP_MODEL_PRIORITY.indexOf(model);
   assert.ok(rankOf("gemini-4-neon") >= 0);
-  assert.ok(rankOf("gemini-4-neon") < rankOf("claude-opus-5-6"));
-  assert.ok(rankOf("claude-opus-5-6") < rankOf("gpt-6.2-sol"));
-  assert.ok(rankOf("gpt-6.2-sol") < rankOf("claude-opus-5-5"));
-  assert.ok(rankOf("claude-opus-5-5") < rankOf("claude-opus-5"));
+  assert.ok(rankOf("gemini-4-neon") < rankOf("claude-opus"));
+  assert.ok(rankOf("claude-opus") < rankOf("gpt-6.2-sol"));
+  assert.ok(rankOf("gpt-6.2-sol") < rankOf("claude-fable-5-2"));
+  assert.ok(rankOf("claude-fable-5-2") < rankOf("claude-sonnet"));
 
   const direct = createMockRegistry({ available: ["anthropic/claude-opus-5-5", SOL, OPUS] });
   assert.deepEqual(resolveCloudCandidates({ modelRegistry: direct.registry }, testConfig(), NEON), [OPUS, SOL]);
 
-  const legacy = createMockRegistry({ available: ["anthropic/claude-opus-5-5", SOL] });
-  assert.deepEqual(resolveCloudCandidates({ modelRegistry: legacy.registry }, testConfig(), NEON), [SOL, "anthropic/claude-opus-5-5"]);
+  const futureOpus = createMockRegistry({
+    available: ["anthropic/claude-opus-5-5", OPUS, "anthropic/claude-opus-6-0", SOL],
+  });
+  assert.deepEqual(
+    resolveCloudCandidates({ modelRegistry: futureOpus.registry }, testConfig(), NEON),
+    ["anthropic/claude-opus-6-0", SOL],
+  );
+
+  const legacyOpus = createMockRegistry({
+    available: ["anthropic/claude-opus-4.8", "anthropic/claude-opus-5", "anthropic/claude-opus-5-5", SOL],
+  });
+  assert.deepEqual(
+    resolveCloudCandidates({ modelRegistry: legacyOpus.registry }, testConfig(), NEON),
+    ["anthropic/claude-opus-5-5", SOL],
+  );
 
   const aggregator = createMockRegistry({ available: ["devin/claude-opus-5.5", "devin/gpt-6.2-sol", "devin/claude-opus-5.6"] });
   assert.deepEqual(
     resolveCloudCandidates({ modelRegistry: aggregator.registry }, testConfig(), "devin/gemini-4-neon"),
     ["devin/claude-opus-5.6", "devin/gpt-6.2-sol"],
+  );
+
+  const sameVersionDirectWins = createMockRegistry({ available: ["devin/claude-opus-5.6", OPUS] });
+  assert.deepEqual(resolveCloudCandidates({ modelRegistry: sameVersionDirectWins.registry }, testConfig(), NEON), [OPUS]);
+
+  const newerVersionWinsOverProvider = createMockRegistry({ available: [OPUS, "devin/claude-opus-6.0"] });
+  assert.deepEqual(
+    resolveCloudCandidates({ modelRegistry: newerVersionWinsOverProvider.registry }, testConfig(), NEON),
+    ["devin/claude-opus-6.0"],
+  );
+
+  const sonnet = createMockRegistry({
+    available: [OPUS, "anthropic/claude-sonnet-5-5", "anthropic/claude-sonnet-5-6", NEON, SOL],
+  });
+  assert.deepEqual(
+    resolveCloudCandidates({ modelRegistry: sonnet.registry }, testConfig(), OPUS),
+    [NEON, SOL, "anthropic/claude-sonnet-5-6"],
+  );
+
+  const futureSonnet = createMockRegistry({
+    available: [OPUS, "anthropic/claude-sonnet-5-5", "anthropic/claude-sonnet-5-6", "anthropic/claude-sonnet-5-7", NEON, SOL],
+  });
+  assert.deepEqual(
+    resolveCloudCandidates({ modelRegistry: futureSonnet.registry }, testConfig(), OPUS),
+    [NEON, SOL, "anthropic/claude-sonnet-5-7"],
   );
 });
 

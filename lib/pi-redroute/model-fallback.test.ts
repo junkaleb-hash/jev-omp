@@ -39,7 +39,10 @@ test("built-in chains cover the daily seats, including the Muse Ember explore se
   assert.deepEqual(chain("anthropic/claude-opus-5-6:high"), ["openai-codex/gpt-6.2-sol"]);
   assert.deepEqual(chain("anthropic/claude-opus-5-5:high"), ["openai-codex/gpt-6.2-sol"]);
   assert.deepEqual(chain("anthropic/claude-opus-5-5"), ["openai-codex/gpt-6.2-sol"]);
+  assert.deepEqual(chain("anthropic/claude-opus-6-0:high"), ["openai-codex/gpt-6.2-sol"]);
   assert.deepEqual(chain("anthropic/claude-sonnet-5-5"), ["openai-codex/gpt-6.1-sol"]);
+  assert.deepEqual(chain("anthropic/claude-sonnet-5-6:high"), ["openai-codex/gpt-6.1-sol"]);
+  assert.deepEqual(chain("anthropic/claude-sonnet-6-0"), ["openai-codex/gpt-6.1-sol"]);
   assert.deepEqual(chain("anthropic/claude-haiku-5-5"), ["openai-codex/gpt-6.1-terra"]);
   assert.deepEqual(chain("zhipu/glm-5.3"), ["zhipu-2/glm-5.3"]);
   assert.deepEqual(chain("zhipu/glm-5.3-flash"), ["zhipu-2/glm-5.3-flash"]);
@@ -57,6 +60,21 @@ test("an exact key beats the longest wildcard, and wildcard values keep the bare
   assert.deepEqual(resolveFallbackChain(chains, "openrouter/google/gemini-4-carbon"), ["google/gemini-4-carbon", "vertex/gemini-4-carbon"]);
   assert.deepEqual(resolveFallbackChain(chains, "openrouter/xai/grok-4.7"), ["a/fallback"]);
   assert.equal(resolveFallbackChain(chains, "openrouterx/model"), null);
+});
+
+test("prefix wildcards match model families while yielding to exact keys and beating provider wildcards", () => {
+  const chains = {
+    "anthropic/*": ["google/gemini-4-neon"],
+    "anthropic/claude-opus-*": ["openai-codex/gpt-6.2-sol"],
+    "anthropic/claude-opus-5-5": ["openai-codex/gpt-6.3-astra"],
+    "anthropic/claude-sonnet-*": ["openai-codex/gpt-6.1-sol"],
+  };
+  assert.deepEqual(resolveFallbackChain(chains, "anthropic/claude-opus-5-5:high"), ["openai-codex/gpt-6.3-astra"]);
+  assert.deepEqual(resolveFallbackChain(chains, "anthropic/claude-opus-5-6:high"), ["openai-codex/gpt-6.2-sol"]);
+  assert.deepEqual(resolveFallbackChain(chains, "anthropic/claude-opus-6-0"), ["openai-codex/gpt-6.2-sol"]);
+  assert.deepEqual(resolveFallbackChain(chains, "anthropic/claude-sonnet-5-5"), ["openai-codex/gpt-6.1-sol"]);
+  assert.deepEqual(resolveFallbackChain(chains, "anthropic/claude-sonnet-5-6:high"), ["openai-codex/gpt-6.1-sol"]);
+  assert.deepEqual(resolveFallbackChain(chains, "anthropic/claude-fable-5-2"), ["google/gemini-4-neon"]);
 });
 
 test("settings keep only well-formed fields", () => {

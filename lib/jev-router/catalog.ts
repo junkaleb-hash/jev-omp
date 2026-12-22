@@ -30,6 +30,9 @@ export const DEFAULT_CATALOG: Catalog = {
     "claude-opus-5-6": model("opus", [5, 5, 5, 5, 5, 5], 20),
     "claude-opus-5-5": model("opus", [5, 4, 4, 5, 4, 5], 20),
     "claude-fable-5-2": model("fable", [5, 5, 5, 5, 5, 5], 40),
+    // Anthropic Dec 2026 pricing ($2/MTok input, $10/MTok output) and Artificial Analysis benchmarks
+    // (Intelligence Index 59 at Max vs Opus 5.5 55; default Medium ~49 vs Sonnet 5.5 ~28; FrontierCode 2.0 ~47-52%; CodeRabbit review eval).
+    "claude-sonnet-5-6": model("sonnet", [4, 4, 4, 4, 4, 4], 10),
     "claude-sonnet-5-5": model("sonnet", [4, 3, 3, 3, 3, 4], 10),
     "claude-haiku-5-5": model("haiku", [2, 2, 2, 2, 3, 2], 0.5),
     "gpt-6.2-sol": model("sol", [3, 5, 5, 5, 4, 4], null),
@@ -87,8 +90,20 @@ export function seatKey(seat: SeatSpec): string {
   return seat.key ?? `${seat.agent}:${seat.model}`;
 }
 
-export function modelLookupKey(model: string): string {
+export const LATEST_MODEL_ALIASES: Readonly<Record<string, string>> = {
+  opus: "claude-opus-5-6",
+  "claude-opus": "claude-opus-5-6",
+  sonnet: "claude-sonnet-5-6",
+  "claude-sonnet": "claude-sonnet-5-6",
+};
+
+export function normalizeModelKey(model: string): string {
   return (model.split("/").at(-1) ?? model).toLowerCase().replace(/-(?:(?:low|medium|high|xhigh|max|ultra)(?:-fast)?|fast)$/, "");
+}
+
+export function modelLookupKey(model: string): string {
+  const key = normalizeModelKey(model);
+  return Object.hasOwn(LATEST_MODEL_ALIASES, key) ? LATEST_MODEL_ALIASES[key] : key;
 }
 
 export function inferModelFamily(seatOrModel: SeatSpec | string): string {

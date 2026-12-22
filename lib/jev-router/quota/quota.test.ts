@@ -54,6 +54,30 @@ test("Antigravity and model-specific limits stay within their scope", () => {
   assert.deepEqual(windowsForModel({ fetchedAt: now, windows: [{ id: "one", remaining: 0.2, scope: "OPUS" }] }, "anthropic", "claude-opus-5-6").map(({ id }) => id), ["one"]);
 });
 
+test("opus and sonnet aliases match family-wide scopes without breaking version-specific scopes", () => {
+  assert.equal(subscriptionKeyFor("antigravity-cli", "opus"), "antigravity-cli:3p");
+  assert.equal(subscriptionKeyFor("antigravity-cli", "sonnet"), "antigravity-cli:3p");
+
+  const scoped: QuotaSnapshot = {
+    fetchedAt: now,
+    windows: [
+      { id: "all", remaining: 0.9 },
+      { id: "family-opus", remaining: 0.5, scope: "OPUS" },
+      { id: "family-sonnet", remaining: 0.6, scope: "sonnet" },
+      { id: "opus-5-5", remaining: 0.2, scope: "opus-5-5" },
+      { id: "dated-5-5", remaining: 0.1, scope: "claude-opus-5-5-20260501" },
+      { id: "dated-5-6", remaining: 0.4, scope: "claude-opus-5-6-20261201" },
+    ],
+  };
+  const ids = (model: string) => windowsForModel(scoped, "anthropic", model).map(({ id }) => id);
+  assert.deepEqual(ids("claude-opus-5-5"), ["all", "family-opus", "opus-5-5", "dated-5-5"]);
+  assert.deepEqual(ids("claude-opus-5-6"), ["all", "family-opus", "dated-5-6"]);
+  assert.deepEqual(ids("opus"), ["all", "family-opus", "dated-5-6"]);
+  assert.deepEqual(ids("claude-sonnet-5-5"), ["all", "family-sonnet"]);
+  assert.deepEqual(ids("claude-sonnet-5-6"), ["all", "family-sonnet"]);
+  assert.deepEqual(ids("sonnet"), ["all", "family-sonnet"]);
+});
+
 test("Anthropic and OpenAI headers preserve window ratios and reset times", () => {
   const anthropic = parseAnthropicRateLimitHeaders(new Headers({
     "anthropic-ratelimit-input-tokens-limit": "100",

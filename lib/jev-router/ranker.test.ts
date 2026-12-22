@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DEFAULT_CATALOG, MemoryLedger, catalogEntry, expectedCapability, inferModelFamily, normalizeSeat, rankCandidates } from "./index.ts";
+import {
+  DEFAULT_CATALOG, LATEST_MODEL_ALIASES, MemoryLedger, catalogEntry, expectedCapability, inferModelFamily, inferVendor, mergeCatalog,
+  modelLookupKey, normalizeModelKey, normalizeSeat, rankCandidates,
+} from "./index.ts";
 import type { QuotaSnapshot, RankOptions, SeatSpec } from "./index.ts";
 import { seats } from "./test-fixtures.ts";
 
@@ -15,7 +18,7 @@ function rank(inputs: SeatSpec[], options: Omit<Partial<RankOptions>, "seats"> =
   return rankCandidates({ seats: inputs.map((seat) => normalizeSeat(seat, DEFAULT_CATALOG)), catalog: DEFAULT_CATALOG, now, ...options });
 }
 
-test("DEFAULT_CATALOG includes claude-opus-5-6 with full capability and $20 price while keeping claude-opus-5-5", () => {
+test("DEFAULT_CATALOG includes claude-opus-5-6 and claude-sonnet-5-6 while keeping 5-5 entries", () => {
   const opus56 = DEFAULT_CATALOG.models["claude-opus-5-6"];
   assert.deepEqual(opus56, {
     short: "opus",
@@ -34,6 +37,84 @@ test("DEFAULT_CATALOG includes claude-opus-5-6 with full capability and $20 pric
     billingModel: "subscription",
   });
   assert.deepEqual(catalogEntry(DEFAULT_CATALOG, "claude-opus-5-5"), legacyOpus);
+
+  const sonnet56 = DEFAULT_CATALOG.models["claude-sonnet-5-6"];
+  assert.deepEqual(sonnet56, {
+    short: "sonnet",
+    capability: { frontend: 4, backend: 4, debug: 4, review: 4, research: 4, writing: 4 },
+    price: 10,
+    billingModel: "subscription",
+  });
+  for (const ref of ["claude-sonnet-5-6", "anthropic/claude-sonnet-5-6", "claude-sonnet-5-6-high"]) {
+    assert.deepEqual(catalogEntry(DEFAULT_CATALOG, ref), sonnet56, ref);
+  }
+  const legacySonnet = DEFAULT_CATALOG.models["claude-sonnet-5-5"];
+  assert.deepEqual(legacySonnet, {
+    short: "sonnet",
+    capability: { frontend: 4, backend: 3, debug: 3, review: 3, research: 3, writing: 4 },
+    price: 10,
+    billingModel: "subscription",
+  });
+  assert.deepEqual(catalogEntry(DEFAULT_CATALOG, "claude-sonnet-5-5"), legacySonnet);
+});
+
+test("opus and sonnet aliases resolve catalog entries, vendors, families, and catalog overrides", () => {
+  assert.deepEqual(LATEST_MODEL_ALIASES, {
+    opus: "claude-opus-5-6",
+    "claude-opus": "claude-opus-5-6",
+    sonnet: "claude-sonnet-5-6",
+    "claude-sonnet": "claude-sonnet-5-6",
+  });
+  assert.equal(normalizeModelKey("anthropic/opus-high"), "opus");
+  assert.equal(normalizeModelKey("claude-opus-xhigh"), "claude-opus");
+  assert.equal(normalizeModelKey("anthropic/sonnet-high"), "sonnet");
+  assert.equal(normalizeModelKey("claude-sonnet-high"), "claude-sonnet");
+
+  const opusCases = ["opus", "anthropic/opus", "opus-high", "claude-opus-xhigh", "claude-opus-5-6"];
+  const sonnetCases = ["sonnet", "anthropic/sonnet", "sonnet-high", "claude-sonnet-high", "claude-sonnet-5-6"];
+  for (const ref of opusCases) {
+    assert.equal(modelLookupKey(ref), "claude-opus-5-6", ref);
+    assert.deepEqual(catalogEntry(DEFAULT_CATALOG, ref), DEFAULT_CATALOG.models["claude-opus-5-6"], ref);
+    assert.equal(inferVendor({ agent: "claude", model: ref }), "anthropic", ref);
+    assert.equal(inferVendor({ agent: "antigravity", model: ref }), "anthropic", ref);
+    assert.equal(inferModelFamily(ref), "claude", ref);
+  }
+  for (const ref of sonnetCases) {
+    assert.equal(modelLookupKey(ref), "claude-sonnet-5-6", ref);
+    assert.deepEqual(catalogEntry(DEFAULT_CATALOG, ref), DEFAULT_CATALOG.models["claude-sonnet-5-6"], ref);
+    assert.equal(inferVendor({ agent: "claude", model: ref }), "anthropic", ref);
+    assert.equal(inferVendor({ agent: "antigravity", model: ref }), "anthropic", ref);
+    assert.equal(inferModelFamily(ref), "claude", ref);
+  }
+  for (const [legacy, expected] of [
+    ["claude-opus-5-5", DEFAULT_CATALOG.models["claude-opus-5-5"]],
+    ["claude-sonnet-5-5", DEFAULT_CATALOG.models["claude-sonnet-5-5"]],
+  ] as const) {
+    assert.equal(modelLookupKey(legacy), legacy);
+    assert.deepEqual(catalogEntry(DEFAULT_CATALOG, legacy), expected);
+    assert.equal(inferVendor({ agent: "claude", model: legacy }), "anthropic");
+    assert.equal(inferModelFamily(legacy), "claude");
+  }
+
+  const merged = mergeCatalog(DEFAULT_CATALOG, {
+    models: {
+      opus: { price: 25 },
+      sonnet: { capability: { backend: 5 } },
+    },
+  });
+  assert.equal(merged.models["claude-opus-5-6"].price, 25);
+  assert.deepEqual(merged.models["claude-opus-5-6"].capability, DEFAULT_CATALOG.models["claude-opus-5-6"].capability);
+  assert.equal(merged.models["claude-sonnet-5-6"].capability.backend, 5);
+  assert.equal(merged.models["claude-sonnet-5-6"].price, 10);
+  assert.equal(Object.hasOwn(merged.models, "opus"), false);
+  assert.equal(Object.hasOwn(merged.models, "sonnet"), false);
+
+  const opusAlias: SeatSpec = { key: "opus-alias", agent: "claude", model: "opus", efforts: ["high"] };
+  const sonnetAlias: SeatSpec = { key: "sonnet-alias", agent: "claude", model: "sonnet" };
+  const excluded = rank([opusAlias, sonnetAlias, seats[1]], { kind: "frontend", excludeVendor: "anthropic" });
+  assert.equal(excluded.picked.key, "neon");
+  assert.equal(excluded.candidates.find((c) => c.seat.key === "opus-alias")?.excludedBy, "exclude-vendor");
+  assert.equal(excluded.candidates.find((c) => c.seat.key === "sonnet-alias")?.excludedBy, "exclude-vendor");
 });
 
 test("healthy backend leader wins on capability before price", () => {

@@ -119,3 +119,26 @@ test("transport allows exactly two cloud hops and single receipts settle at hop 
   assert.deepEqual(planFailoverHop({ verdict: "deliverable", tried: [sol], policy }), { action: "accept", hop: 0 });
   assert.deepEqual(planFailoverHop({ verdict: "legitimate_blocker", tried: [sol], policy }), { action: "pass_through", hop: 0 });
 });
+
+test("opus and sonnet aliases infer anthropic vendor during failover", () => {
+  const aliasPolicy = parseTierPolicy({
+    mainTier: {
+      primary: [
+        { agent: "claude", model: "opus", efforts: ["high"] },
+        { agent: "claude", model: "sonnet", efforts: ["high"] },
+        { agent: "antigravity", model: "gemini-4-neon", efforts: ["high"] },
+      ],
+      backendPrimary: { agent: "codex", model: "gpt-6.2-sol", efforts: ["high"] },
+    },
+  }, DEFAULT_CATALOG);
+  assert.deepEqual(planFailoverHop({
+    verdict: "policy_refusal",
+    policy: aliasPolicy,
+    tried: ["claude:opus", sol],
+  }), {
+    action: "failover_cloud",
+    hop: 2,
+    route: { excludeSeat: ["claude:opus", sol], excludeVendor: ["anthropic", "openai"], failover: true },
+    chain: [neon, "claude:sonnet"],
+  });
+});

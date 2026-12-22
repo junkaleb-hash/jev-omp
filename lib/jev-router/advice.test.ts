@@ -95,6 +95,53 @@ test("pickSeat preserves caller order and returns 0-based indices for normal, re
   assert.deepEqual(await pickSeat(frontendRouter, dupSeats, { brief: "Build form UI", now }), { index: 0 });
 });
 
+test("pickSeat and CLI pick handle opus and sonnet latest aliases with anthropic quota and capability scoring", async (t) => {
+  const opusAlias: PickSeat = { agent: "claude", model: "opus", effort: "high" };
+  const sonnetAlias: PickSeat = { agent: "claude", model: "sonnet" };
+  const healthyQuota = [createStaticQuotaAdapter({
+    anthropic: snapshot(0.85),
+    "antigravity-cli": snapshot(0.85),
+  })];
+  const frontendRouter = createJevRouter({ ...baseOptions, quotaAdapters: healthyQuota, fetchImpl: responder({ kind: choice("frontend") }) });
+  assert.deepEqual(await pickSeat(frontendRouter, [neonSeat, opusAlias], { brief: "Build layout", now }), { index: 1 });
+  assert.deepEqual(await pickSeat(frontendRouter, [sonnetAlias, opusAlias], { brief: "Build layout", now }), { index: 1 });
+
+  const backendRouter = createJevRouter({ ...baseOptions, quotaAdapters: healthyQuota, fetchImpl: responder({ kind: choice("backend") }) });
+  assert.deepEqual(await pickSeat(backendRouter, [sonnetAlias, neonSeat, opusAlias], { brief: "Build API", now }), { index: 2 });
+
+  const spentAnthropic = createJevRouter({
+    ...baseOptions,
+    quotaAdapters: [createStaticQuotaAdapter({ anthropic: snapshot(0), "antigravity-cli": snapshot(0.9) })],
+    fetchImpl: responder({ kind: choice("frontend") }),
+  });
+  assert.deepEqual(await pickSeat(spentAnthropic, [opusAlias, sonnetAlias], { brief: "Build layout", now }), {
+    index: null, reason: "quota_exhausted",
+  });
+  assert.deepEqual(await pickSeat(spentAnthropic, [opusAlias, neonSeat], { brief: "Build layout", now }), { index: 1 });
+
+  const dir = fixtureDir(t);
+  const stateDir = join(dir, "state");
+  const configPath = join(dir, "config.json");
+  writeFileSync(configPath, JSON.stringify({ judges: [endpoint] }));
+  writeQuotaCache(stateDir, {
+    anthropic: { fetchedAt: Date.now(), windows: [{ id: "weekly", remaining: 0.9, durationMs: 7 * DAY, resetsAt: Date.now() + 3 * DAY }] },
+    "antigravity-cli": { fetchedAt: Date.now(), windows: [{ id: "weekly", remaining: 0.9, durationMs: 7 * DAY, resetsAt: Date.now() + 3 * DAY }] },
+  });
+  const fetchMock = mock.method(globalThis, "fetch", async () => Response.json({ answers: { kind: choice("frontend") } }));
+  t.after(() => fetchMock.mock.restore());
+  const out: string[] = [];
+  const code = await runCli(
+    ["pick", "--brief", "Build layout", "--seats", JSON.stringify([sonnetAlias, neonSeat, opusAlias]), "--config", configPath, "--json"],
+    {
+      env: { HOME: dir, XDG_CONFIG_HOME: join(dir, "config"), XDG_STATE_HOME: stateDir },
+      stdout: (text) => out.push(text),
+      stderr: (text) => assert.fail(text),
+    },
+  );
+  assert.equal(code, 0);
+  assert.deepEqual(JSON.parse(out[0]), { index: 2 });
+});
+
 test("pickSeat accepts omitted, null, empty, or string effort and rejects invalid non-string effort or bad inputs", async () => {
   const router = createJevRouter({ ...baseOptions, quotaAdapters: [], fetchImpl: responder({ kind: choice("frontend") }) });
   const validSeats: PickSeat[] = [
