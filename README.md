@@ -120,6 +120,21 @@ A reply that is exactly `NO_REPLY` is an Orca Bot choosing silence; it is neithe
 }
 ```
 
+### Per-directory overrides
+
+`<cwd>/.pi/redroute.json` overrides the global file for sessions in that directory, such as one Bot's home. Every field is optional: `cloudChain`, `localChain`, `powerModel`, `modelFallback`, `fallbackChains`, `refusalThreshold`. Each field resolves on its own: `REDROUTE_*` environment variables, then this file, then `pi-fallback.json`, then the built-in defaults. Malformed fields, or a malformed file, are ignored.
+
+```json
+{
+  "cloudChain": ["commandcode/meta/muse-ember-1.1", "commandcode/deepseek/deepseek-v4.1-flash"],
+  "localChain": ["dgx-spark/DeepSeek-V4.1-Flash-1214-DERISKED", "server123/qwen4-35b-uncensored"],
+  "powerModel": "commandcode/deepseek/deepseek-v4-pro",
+  "refusalThreshold": 0.65
+}
+```
+
+`cloudChain` (or `REDROUTE_CLOUD`) is an allowlist for refusals, 429s, and disconnects alike. At most two of its models are tried, other vendors first, and the global `fallbackChains` no longer apply; only `fallbackChains` in the same `.pi/redroute.json` can still route a 429 elsewhere. `[]` turns cloud hops off, and omitting it or using `null` keeps registry discovery. `powerModel` is separate: it runs the decompose-and-merge pass even when it is not in `cloudChain`.
+
 ## Quota and Health
 
 `pick`, `quota`, and `health` read quota the same way and share one cache, `~/.local/state/jev/quota-accounts.json` (`XDG_STATE_HOME`), so `jev-route quota` shows what `pick` sees.

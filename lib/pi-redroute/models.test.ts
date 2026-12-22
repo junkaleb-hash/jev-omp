@@ -10,7 +10,7 @@ import {
 } from "./config.ts";
 import { DEFAULT_FALLBACK_CHAINS } from "./model-fallback.ts";
 import { FLAGSHIP_MODEL_PRIORITY, callModel, inferPiModelVendor, isLocalModelRef, parseModelRef, resolveCloudCandidates } from "./models.ts";
-import { GROK, LOCAL1, LOCAL2, NEON, OPUS, SOL, createMockRegistry, testConfig } from "./test-fixtures.ts";
+import { GROK, LOCAL1, LOCAL2, NEON, OPUS, SOL, createMockRegistry, ctxFor, testConfig } from "./test-fixtures.ts";
 import type { RedrouteTraceEntry } from "./types.ts";
 
 const HERMETIC_ENV = { HOME: "/nonexistent/pi-redroute-test-home" };
@@ -254,4 +254,17 @@ test("collectRedactionSecrets gathers judge and environment keys without throwin
   assert.deepEqual(secrets.sort(), ["broken-url-key-789", "commandcode-key-456", "expanded-key-123"]);
   assert.deepEqual(collectRedactionSecrets({ env: HERMETIC_ENV }), []);
   assert.deepEqual(collectRedactionSecrets({ env: HERMETIC_ENV, configPath: "/nonexistent/jev.json" }), []);
+});
+
+test("the Bot allowlist keeps its order for every primary", () => {
+  const ember = "commandcode/meta/muse-ember-1.1";
+  const flash = "commandcode/deepseek/deepseek-v4.1-flash";
+  assert.deepEqual([ember, flash].map((ref) => inferPiModelVendor(ref)), ["meta", "deepseek"]);
+  const { registry } = createMockRegistry({ available: [OPUS, NEON, ember, flash] });
+  const walk = (current: string) => resolveCloudCandidates(ctxFor(registry), testConfig({ cloudChain: [ember, flash] }), current);
+  for (const current of ["google-ai-ultra/gemini-4-neon", "openai-codex/gpt-6.3-astra", "opencode-go/deepseek-v4.1-flash"]) {
+    assert.deepEqual(walk(current), [ember, flash], current);
+  }
+  assert.deepEqual(walk(ember), [flash]);
+  assert.deepEqual(walk(flash), [ember]);
 });

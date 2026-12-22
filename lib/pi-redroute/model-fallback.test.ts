@@ -3,15 +3,18 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { loadRedrouteConfig } from "./config.ts";
+import { DEFAULT_LOCAL_CHAIN, DEFAULT_POWER_MODEL, loadRedrouteConfig } from "./config.ts";
 import {
   DEFAULT_FALLBACK_CHAINS,
   isRateLimitError,
+  loadCwdOverrides,
   loadFallbackSettings,
+  parseCwdOverrides,
   parseFallbackSettings,
   resolveFallbackChain,
   stripThinkingSuffix,
 } from "./model-fallback.ts";
+import { cwdWith } from "./test-fixtures.ts";
 
 test("rate-limit errors are recognized without matching ordinary transport or auth failures", () => {
   for (const error of [
@@ -115,4 +118,76 @@ test("pi-fallback.json wins over built-in defaults, and OMP's config.yml is no l
   writeFileSync(explicit, "{ not json");
   assert.deepEqual(loadFallbackSettings({ ...env, PI_FALLBACK_CONFIG: explicit }), {}, "a broken file falls back to defaults");
   assert.deepEqual(loadFallbackSettings({ ...env, XDG_CONFIG_HOME: join(home, "absent") }), {}, "XDG_CONFIG_HOME moves the file");
+});
+
+test("cwd overrides keep only well-formed fields", () => {
+  const full = {
+    cloudChain: ["c/one", "c/two"], localChain: ["l/one"], powerModel: "p/one", modelFallback: false,
+    fallbackChains: { "a/*": ["b/c"] }, refusalThreshold: 0.8,
+  };
+  assert.deepEqual(parseCwdOverrides({ ...full, unknown: 1 }), full);
+  assert.deepEqual(parseCwdOverrides({ cloudChain: [], refusalThreshold: 1 }), { cloudChain: [], refusalThreshold: 1 });
+  assert.deepEqual(parseCwdOverrides({
+    cloudChain: null, localChain: [], powerModel: "  ", modelFallback: "no", fallbackChains: [], refusalThreshold: 0,
+  }), {});
+  assert.deepEqual(parseCwdOverrides({ cloudChain: "c/one", localChain: [1], powerModel: 7, refusalThreshold: "0.5" }), {});
+  for (const bad of [-1, 1.01]) assert.deepEqual(parseCwdOverrides({ refusalThreshold: bad }), {}, String(bad));
+  for (const raw of [null, [], "text", 3]) assert.deepEqual(parseCwdOverrides(raw), {}, JSON.stringify(raw));
+});
+
+test("each field resolves env, then .pi/redroute.json, then pi-fallback.json, then defaults", (t) => {
+  const home = cwdWith(t);
+  const env = { HOME: home };
+  const cwd = cwdWith(t, {
+    cloudChain: ["cwd/cloud"], localChain: ["cwd/local"], powerModel: "cwd/power", modelFallback: false, refusalThreshold: 0.8,
+  });
+  const bare = cwdWith(t);
+  const pick = ({ cloudChain, localChain, powerModel, autoMode, refusalThreshold }: ReturnType<typeof loadRedrouteConfig>) =>
+    [cloudChain, localChain, powerModel, autoMode, refusalThreshold];
+
+  assert.deepEqual(pick(loadRedrouteConfig(env, bare)), [null, [...DEFAULT_LOCAL_CHAIN], DEFAULT_POWER_MODEL, true, 0.65]);
+  mkdirSync(join(home, ".config", "jev"), { recursive: true });
+  writeFileSync(join(home, ".config", "jev", "pi-fallback.json"), JSON.stringify({
+    modelFallback: true, localChain: ["global/local"], fallbackChains: { "a/*": ["global/chain"] },
+    cloudChain: ["ignored/here"], powerModel: "ignored/here", refusalThreshold: 0.1,
+  }));
+  assert.deepEqual(pick(loadRedrouteConfig(env, bare)), [null, ["global/local"], DEFAULT_POWER_MODEL, true, 0.65], "global file keeps its own fields only");
+  assert.deepEqual(loadRedrouteConfig(env, bare).fallbackChains, { "a/*": ["global/chain"] });
+  assert.deepEqual(pick(loadRedrouteConfig(env, cwd)), [["cwd/cloud"], ["cwd/local"], "cwd/power", false, 0.8]);
+  assert.deepEqual(pick(loadRedrouteConfig({
+    ...env, REDROUTE_CLOUD: "env/cloud", REDROUTE_LOCAL: "env/local", REDROUTE_POWER: "env/power", REDROUTE_AUTO: "1",
+    REDROUTE_REFUSAL_THRESHOLD: "0.4",
+  }, cwd)), [["env/cloud"], ["env/local"], "env/power", true, 0.4]);
+  assert.equal(loadRedrouteConfig({ ...env, REDROUTE_REFUSAL_THRESHOLD: "2" }, cwd).refusalThreshold, 0.8, "an invalid env value does not count");
+
+  const partial = cwdWith(t, { powerModel: "cwd/power" });
+  assert.deepEqual(pick(loadRedrouteConfig(env, partial)), [null, ["global/local"], "cwd/power", true, 0.65], "absent fields defer");
+  assert.deepEqual(loadRedrouteConfig(env, partial).fallbackChains, { "a/*": ["global/chain"] });
+});
+
+test("a cloud allowlist hides the fallbackChains of lower layers only", (t) => {
+  const env = { HOME: cwdWith(t) };
+  const chains = { "a/*": ["cwd/chain"] };
+  const listed = cwdWith(t, { cloudChain: ["cwd/cloud"] });
+  const both = cwdWith(t, { cloudChain: ["cwd/cloud"], fallbackChains: chains });
+  const chainsOnly = cwdWith(t, { fallbackChains: chains });
+  assert.deepEqual(loadRedrouteConfig(env, listed).fallbackChains, {});
+  assert.deepEqual(loadRedrouteConfig(env, both).fallbackChains, chains, "the same file may still set its own 429 chains");
+  assert.deepEqual(loadRedrouteConfig(env, chainsOnly).fallbackChains, chains);
+  assert.deepEqual(loadRedrouteConfig({ ...env, REDROUTE_CLOUD: "env/cloud" }, both).fallbackChains, {}, "an env allowlist beats file chains");
+  assert.equal(loadRedrouteConfig(env, cwdWith(t, { cloudChain: null })).fallbackChains, DEFAULT_FALLBACK_CHAINS);
+});
+
+test("a missing, broken, or unreadable .pi/redroute.json never throws and changes nothing", (t) => {
+  const env = { HOME: cwdWith(t) };
+  const baseline = loadRedrouteConfig(env, cwdWith(t));
+  for (const content of ["", "{ not json", "null", "[]", '"text"']) {
+    const cwd = cwdWith(t, content);
+    assert.deepEqual(loadCwdOverrides(cwd), {}, content);
+    assert.deepEqual(loadRedrouteConfig(env, cwd), baseline, content);
+  }
+  const directory = cwdWith(t);
+  mkdirSync(join(directory, ".pi", "redroute.json"), { recursive: true });
+  assert.deepEqual(loadCwdOverrides(directory), {});
+  assert.deepEqual(loadCwdOverrides(join(directory, "absent")), {});
 });

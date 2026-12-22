@@ -120,6 +120,21 @@ echo '{"receipt":{"body":"...","error":"HTTP 429"},"tried":[{"agent":"claude","m
 }
 ```
 
+### ディレクトリごとの上書き
+
+`<cwd>/.pi/redroute.json` は、そのディレクトリで動くセッション（たとえば特定の Bot のホーム）に限りグローバル設定を上書きします。フィールドはすべて省略可能です：`cloudChain`、`localChain`、`powerModel`、`modelFallback`、`fallbackChains`、`refusalThreshold`。各フィールドは個別に、`REDROUTE_*` 環境変数、このファイル、`pi-fallback.json`、組み込みデフォルトの順で決まります。不正なフィールドや壊れたファイルは無視します。
+
+```json
+{
+  "cloudChain": ["commandcode/meta/muse-ember-1.1", "commandcode/deepseek/deepseek-v4.1-flash"],
+  "localChain": ["dgx-spark/DeepSeek-V4.1-Flash-1214-DERISKED", "server123/qwen4-35b-uncensored"],
+  "powerModel": "commandcode/deepseek/deepseek-v4-pro",
+  "refusalThreshold": 0.65
+}
+```
+
+`cloudChain`（または `REDROUTE_CLOUD`）は許可リストで、拒否、429、切断のすべてに同じように効きます。試すのは他ベンダー優先で最大 2 モデル、グローバルの `fallbackChains` は使われません。429 を別のモデルに回せるのは、同じ `.pi/redroute.json` にある `fallbackChains` だけです。`[]` はクラウドホップを無効にし、省略または `null` ならレジストリからの自動検出のままです。`powerModel` は対象外で、`cloudChain` になくても分解と統合に使われます。
+
 ## クォータとヘルスチェック
 
 `pick`、`quota`、`health` は同じ方法でクォータを読み、一つのキャッシュ `~/.local/state/jev/quota-accounts.json`（`XDG_STATE_HOME`）を共有します。`jev-route quota` は `pick` が見ているものをそのまま表示します。

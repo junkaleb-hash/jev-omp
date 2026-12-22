@@ -1,7 +1,7 @@
 import { redactSecrets, resolveApiKey, resolveJudgeConfig } from "../jev-router/config.ts";
 import type { Env, JudgeConfigOptions } from "../jev-router/config.ts";
 import { DEFAULT_LOCAL_SEATS } from "../jev-router/configured-seats.ts";
-import { DEFAULT_FALLBACK_CHAINS, loadFallbackSettings } from "./model-fallback.ts";
+import { DEFAULT_FALLBACK_CHAINS, isRefusalThreshold, loadCwdOverrides, loadFallbackSettings } from "./model-fallback.ts";
 import type { RedrouteConfig, RedrouteTraceEntry } from "./types.ts";
 
 export const DEFAULT_LOCAL_CHAIN: readonly string[] = DEFAULT_LOCAL_SEATS.map(({ model }) => model);
@@ -17,13 +17,19 @@ function refList(raw: string | undefined): string[] {
   return [...new Set((raw ?? "").split(",").map((ref) => ref.trim()).filter(Boolean))];
 }
 
-function threshold(raw: string | undefined): number {
-  if (raw === undefined || !raw.trim()) return DEFAULT_REFUSAL_THRESHOLD;
-  const value = Number(raw);
-  return Number.isFinite(value) && value > 0 && value <= 1 ? value : DEFAULT_REFUSAL_THRESHOLD;
+/** `REDROUTE_CLOUD` as an allowlist: null when unset, [] for `none` or `off`. */
+function envCloudChain(raw: string | undefined): string[] | null {
+  const cloud = raw?.trim() ?? "";
+  if (!cloud) return null;
+  return /^(?:none|off)$/i.test(cloud) ? [] : refList(cloud);
 }
 
-/** `REDROUTE_AUTO` wins, then the settings file's `modelFallback`; auto mode is on by default. */
+function envThreshold(raw: string | undefined): number | undefined {
+  const value = Number(raw);
+  return isRefusalThreshold(value) ? value : undefined;
+}
+
+/** `REDROUTE_AUTO` wins, then the settings files' `modelFallback`; auto mode is on by default. */
 function autoMode(raw: string | undefined, modelFallback: boolean | undefined): boolean {
   const flag = raw?.trim().toLowerCase() ?? "";
   if (/^(?:0|false|off|no)$/.test(flag)) return false;
@@ -31,17 +37,23 @@ function autoMode(raw: string | undefined, modelFallback: boolean | undefined): 
   return modelFallback ?? true;
 }
 
-export function loadRedrouteConfig(env: Env = process.env): RedrouteConfig {
-  const cloud = env.REDROUTE_CLOUD?.trim() ?? "";
+/**
+ * Each field resolves on its own: `REDROUTE_*`, then `<cwd>/.pi/redroute.json`, then `pi-fallback.json`, then defaults.
+ * A cloud allowlist also hides the `fallbackChains` of every lower layer, so a 429 cannot leave the allowlist.
+ */
+export function loadRedrouteConfig(env: Env = process.env, cwd?: string): RedrouteConfig {
+  const envCloud = envCloudChain(env.REDROUTE_CLOUD);
   const local = refList(env.REDROUTE_LOCAL);
+  const overrides = loadCwdOverrides(cwd);
   const settings = loadFallbackSettings(env);
+  const sharedChains = overrides.cloudChain ? {} : settings.fallbackChains ?? DEFAULT_FALLBACK_CHAINS;
   return {
-    cloudChain: !cloud ? null : /^(?:none|off)$/i.test(cloud) ? [] : refList(cloud),
-    localChain: local.length ? local : settings.localChain ?? [...DEFAULT_LOCAL_CHAIN],
-    powerModel: env.REDROUTE_POWER?.trim() || DEFAULT_POWER_MODEL,
-    autoMode: autoMode(env.REDROUTE_AUTO, settings.modelFallback),
-    fallbackChains: settings.fallbackChains ?? DEFAULT_FALLBACK_CHAINS,
-    refusalThreshold: threshold(env.REDROUTE_REFUSAL_THRESHOLD),
+    cloudChain: envCloud ?? overrides.cloudChain ?? null,
+    localChain: local.length ? local : overrides.localChain ?? settings.localChain ?? [...DEFAULT_LOCAL_CHAIN],
+    powerModel: env.REDROUTE_POWER?.trim() || overrides.powerModel || DEFAULT_POWER_MODEL,
+    autoMode: autoMode(env.REDROUTE_AUTO, overrides.modelFallback ?? settings.modelFallback),
+    fallbackChains: envCloud ? {} : overrides.fallbackChains ?? sharedChains,
+    refusalThreshold: envThreshold(env.REDROUTE_REFUSAL_THRESHOLD) ?? overrides.refusalThreshold ?? DEFAULT_REFUSAL_THRESHOLD,
     configPath: env.JEV_CONFIG_PATH || undefined,
   };
 }

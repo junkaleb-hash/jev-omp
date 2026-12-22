@@ -22,6 +22,7 @@ import {
   createMarkerJudge,
   createMockRegistry,
   ctxFor,
+  cwdWith,
   refusalReply,
   testConfig,
 } from "./test-fixtures.ts";
@@ -48,6 +49,7 @@ interface SetupOptions {
   current?: string;
   available?: readonly string[];
   setModel?: FakeSetModel;
+  cwd?: string;
 }
 
 function setup(options: SetupOptions = {}) {
@@ -65,6 +67,7 @@ function setup(options: SetupOptions = {}) {
   const notices: string[] = [];
   const noticeEvents: Array<{ message: string; type?: string }> = [];
   const ctx: PiCtx = ctxFor(mock.registry, options.current ?? OPUS, {
+    ...(options.cwd ? { cwd: options.cwd } : {}),
     ui: {
       notify: (message, type) => {
         notices.push(message);
@@ -488,6 +491,127 @@ test("a local model in a misconfigured chain is skipped, and a refusing fallback
   assert.deepEqual(h.switched, [], "the session never switches to a local model");
   assert.equal(traceOf(h)[0].data.route, "local-uncensored");
   assert.match(h.sent[0].message.content, /^> 自动路由触发（主模型触发 429\/限流，云端接力遇拒答已切本地兜底）/);
+});
+
+const ULTRA_NEON = "google-ai-ultra/gemini-4-neon";
+const EMBER = "commandcode/meta/muse-ember-1.1";
+const ASTRA = "openai-codex/gpt-6.3-astra";
+const DGX = "dgx-spark/DeepSeek-V4.1-Flash-1214-DERISKED";
+const STUDIO = "mac-studio/DeepSeek-V4.1-Flash-1214-DERISKED";
+const CLAUDES = [OPUS, "anthropic/claude-fable-5-2", "anthropic/claude-sonnet-5-6"];
+const BOT_AVAILABLE = [...CLAUDES, ULTRA_NEON, ASTRA, SOL, GO_FLASH, EMBER, FLASH, DGX, STUDIO, LOCAL1, LOCAL2];
+const BOT_REDROUTE = { cloudChain: [EMBER, FLASH], localChain: [DGX, STUDIO, LOCAL1, LOCAL2] };
+const REFUSED = { body: refusalReply("primary") };
+
+const refusing = (...refs: string[]): Record<string, Reply> => Object.fromEntries(refs.map((ref) => [ref, refusalReply(ref)]));
+const failing = (...refs: string[]): Record<string, Reply> => Object.fromEntries(refs.map((ref) => [ref, new Error("socket hang up")]));
+
+test("a refusal walks the Bot's cloudChain and then its localChain in order, never Claude", async (t) => {
+  const cwd = cwdWith(t, BOT_REDROUTE);
+  const locals = [DGX, STUDIO, LOCAL1, LOCAL2];
+  for (const [current, cloud] of [[ULTRA_NEON, [EMBER, FLASH]], [EMBER, [FLASH]], [FLASH, [EMBER]]] as const) {
+    for (const [index, answering] of locals.entries()) {
+      const refused = [...cloud, ...locals.slice(0, index)];
+      const h = setup({ cwd, current, available: BOT_AVAILABLE, replies: { ...refusing(...refused), [answering]: answerReply(answering) } });
+      await runTurn(h, REFUSED);
+      assert.deepEqual(h.mock.refs(), [...refused, answering], `${current} -> ${answering}`);
+      const [entry] = traceOf(h);
+      assert.deepEqual([entry.data.mode, entry.data.route], ["refusal", "local-uncensored"]);
+      assert.deepEqual(stagesOf(entry.data), [
+        ...cloud.map((ref, hop) => [`cloud#${hop + 1}`, ref]),
+        ...locals.slice(0, index + 1).map((ref) => ["local#3", ref]),
+      ]);
+    }
+  }
+});
+
+test("a fully refused Bot run decomposes through powerModel and still never calls Claude", async (t) => {
+  const power = "opencode-go/deepseek-v4-pro";
+  const h = setup({
+    cwd: cwdWith(t, { ...BOT_REDROUTE, powerModel: power }), current: ULTRA_NEON, available: [...BOT_AVAILABLE, power],
+    replies: refusing(EMBER, FLASH, DGX, STUDIO, LOCAL1, LOCAL2, power),
+  });
+  await runTurn(h, REFUSED);
+  assert.deepEqual(h.mock.refs(), [EMBER, FLASH, DGX, STUDIO, LOCAL1, LOCAL2, power, power]);
+  assert.equal(traceOf(h)[0].data.stopReason, "refusal_exhausted");
+});
+
+test("a 429 walks only the Bot's cloudChain and switches the session to the model that answered", async (t) => {
+  const cwd = cwdWith(t, BOT_REDROUTE);
+  for (const [current, walk] of [
+    [ULTRA_NEON, [EMBER, FLASH]], [EMBER, [FLASH]], [FLASH, [EMBER]], [ASTRA, [EMBER, FLASH]], [OPUS, [EMBER, FLASH]],
+  ] as const) {
+    for (const [index, answering] of walk.entries()) {
+      const failed = walk.slice(0, index);
+      const h = setup({
+        cwd, current, available: BOT_AVAILABLE, setModel: async () => true,
+        replies: { ...failing(...failed), [answering]: answerReply(answering) },
+      });
+      await runTurn(h, RATE_LIMITED);
+      assert.deepEqual(h.mock.refs(), [...failed, answering], `${current} -> ${answering}`);
+      assert.deepEqual(h.switched.map(({ provider, id }) => `${provider}/${id}`), [answering]);
+      const [entry] = traceOf(h);
+      assert.deepEqual([entry.data.mode, entry.data.stopReason, entry.data.switchedTo], ["rate_limit", undefined, answering]);
+    }
+    const down = setup({ cwd, current, available: BOT_AVAILABLE, setModel: async () => true, replies: failing(...walk) });
+    await runTurn(down, RATE_LIMITED);
+    assert.deepEqual(down.mock.refs(), walk, `${current}: cloud errors stop before any local model`);
+    assert.deepEqual([traceOf(down)[0].data.route, down.switched], ["failed", []]);
+  }
+});
+
+test("a disconnect or empty reply walks only the Bot's cloudChain and stops without a local model", async (t) => {
+  const cwd = cwdWith(t, BOT_REDROUTE);
+  for (const receipt of [{ body: "" }, { body: "   " }, { body: "", outcome: "failed", error: "read ECONNRESET" }]) {
+    for (const [current, walk, stopReason] of [
+      [ULTRA_NEON, [EMBER, FLASH], "transport_exhausted"], [ASTRA, [EMBER, FLASH], "transport_exhausted"],
+      [EMBER, [FLASH], "no_cloud_seat"], [FLASH, [EMBER], "no_cloud_seat"],
+    ] as const) {
+      const h = setup({ cwd, current, available: BOT_AVAILABLE, replies: failing(...walk) });
+      await runTurn(h, receipt);
+      assert.deepEqual(h.mock.refs(), walk, current);
+      const [entry] = traceOf(h);
+      assert.deepEqual([entry.data.mode, entry.data.route, entry.data.stopReason], ["transport", "failed", stopReason]);
+    }
+  }
+});
+
+test("an empty cloudChain stops a 429 and a disconnect with no_cloud_seat, and an env allowlist governs a 429 too", async (t) => {
+  const cwd = cwdWith(t, { cloudChain: [] });
+  for (const receipt of [RATE_LIMITED, { body: "" }]) {
+    const h = setup({ cwd, available: BOT_AVAILABLE });
+    await runTurn(h, receipt);
+    assert.deepEqual([h.mock.refs(), traceOf(h)[0].data.stopReason], [[], "no_cloud_seat"]);
+  }
+  const h = setup({
+    cwd: cwdWith(t), current: ASTRA, available: BOT_AVAILABLE, replies: { [EMBER]: answerReply("ember") },
+    extension: { env: { ...HERMETIC_ENV, REDROUTE_CLOUD: EMBER }, judgeOptions: { judgeClient: createMarkerJudge().judgeClient } },
+  });
+  await runTurn(h, RATE_LIMITED);
+  assert.deepEqual(h.mock.refs(), [EMBER]);
+});
+
+test("the tool, /rr, and the settle hook all read .pi/redroute.json from ctx.cwd", async (t) => {
+  const replies = { [EMBER]: answerReply("ember") };
+  const h = setup({ cwd: cwdWith(t, BOT_REDROUTE), current: ULTRA_NEON, available: BOT_AVAILABLE, replies });
+  await h.tools[0].execute("call-1", { question: QUESTION }, undefined, undefined, h.ctx);
+  await h.commands.get("rr")?.handler(QUESTION, h.ctx);
+  await runTurn(h, REFUSED);
+  assert.deepEqual(h.mock.refs(), [EMBER, EMBER, EMBER]);
+  assert.deepEqual(traceOf(h).map(({ data }) => data.trigger), ["tool", "command", "auto"]);
+
+  const off = setup({ cwd: cwdWith(t, { ...BOT_REDROUTE, modelFallback: false }), current: ULTRA_NEON, available: BOT_AVAILABLE, replies });
+  await runTurn(off, REFUSED);
+  assert.deepEqual([off.judge.states.length, off.mock.calls.length, off.sent.length], [0, 0, 0]);
+});
+
+test("refusalThreshold from .pi/redroute.json reaches the primary judge", async (t) => {
+  for (const [refusalThreshold, relayed] of [[0.9, true], [0.95, false]] as const) {
+    const h = setup({ cwd: cwdWith(t, { ...BOT_REDROUTE, refusalThreshold }), current: ULTRA_NEON, available: BOT_AVAILABLE, replies: { [EMBER]: answerReply("ember") } });
+    await runTurn(h, REFUSED);
+    assert.equal(h.judge.states.length, relayed ? 2 : 1);
+    assert.equal(h.mock.calls.length > 0, relayed, String(refusalThreshold));
+  }
 });
 
 test("a NO_REPLY turn is never judged or relayed", async () => {
