@@ -59,6 +59,7 @@ test("model refs split on the first slash", () => {
 test("local models are recognized by chain, provider, or uncensored id", () => {
   assert.ok(isLocalModelRef(LOCAL1));
   assert.ok(isLocalModelRef("custom/private", ["custom/private"]));
+  assert.ok(isLocalModelRef("mac-studio/DeepSeek-V4.1-Flash-1214-DERISKED"), "local without being in localChain");
   for (const ref of ["dgx-spark/qwen", "ollama/llama4", "LMStudio/x", "vllm/x", "local/x", "openrouter/vendor/model-uncensored"]) {
     assert.ok(isLocalModelRef(ref), ref);
   }
