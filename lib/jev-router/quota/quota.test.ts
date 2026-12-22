@@ -49,9 +49,9 @@ test("Antigravity and model-specific limits stay within their scope", () => {
     { id: "generic", remaining: 1 }, { id: "g", remaining: 0.5, scope: "gemini" }, { id: "third", remaining: 0.7, scope: "3p" },
   ] };
   assert.equal(subscriptionKeyFor("antigravity-cli", "google/gemini-4-neon-high"), "antigravity-cli:gemini");
-  assert.equal(subscriptionKeyFor("antigravity-cli", "claude-opus-5-5"), "antigravity-cli:3p");
+  assert.equal(subscriptionKeyFor("antigravity-cli", "claude-opus-5-6"), "antigravity-cli:3p");
   assert.deepEqual(windowsForModel(val, "antigravity-cli", "claude").map(({ id }) => id), ["generic", "third"]);
-  assert.deepEqual(windowsForModel({ fetchedAt: now, windows: [{ id: "one", remaining: 0.2, scope: "OPUS" }] }, "anthropic", "claude-opus-5-5").map(({ id }) => id), ["one"]);
+  assert.deepEqual(windowsForModel({ fetchedAt: now, windows: [{ id: "one", remaining: 0.2, scope: "OPUS" }] }, "anthropic", "claude-opus-5-6").map(({ id }) => id), ["one"]);
 });
 
 test("Anthropic and OpenAI headers preserve window ratios and reset times", () => {
@@ -694,7 +694,7 @@ test("long-window comfort zone keeps high-remaining windows healthy, ignores sho
     assert.equal(withLowShort?.windows.length, 2);
   }
 
-  const cooling = summarizeStanding("anthropic", "claude-opus-5-5", {
+  const cooling = summarizeStanding("anthropic", "claude-opus-5-6", {
     fetchedAt: now, retryAfterAt: now + 60_000,
     windows: [win("seven_day", 0.86, 0.953), win("five_hour", 0.05, 0.8, 5 * HOUR)],
   }, DEFAULT_QUOTA_POLICY, now);

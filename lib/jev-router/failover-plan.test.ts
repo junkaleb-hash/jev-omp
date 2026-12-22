@@ -8,7 +8,7 @@ import { parseTierPolicy } from "./tier-policy.ts";
 const policy = parseTierPolicy(POLICY, DEFAULT_CATALOG);
 const sol = "codex:gpt-6.2-sol";
 const neon = "antigravity:gemini-4-neon";
-const opus = "claude:claude-opus-5-5";
+const opus = "claude:claude-opus-5-6";
 const local = "pi:server123/qwen4-35b-uncensored";
 const second = "pi:colab-g4/qwen3.8-27b-uncensored";
 const refusal = { verdict: "policy_refusal", policy } as const;

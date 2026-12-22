@@ -6,8 +6,9 @@ export const LOCAL_PROVIDERS: ReadonlySet<string> = new Set(["server123", "colab
 
 export const FLAGSHIP_MODEL_PRIORITY: readonly string[] = [
   "gemini-4-neon",
-  "claude-opus-5-5",
+  "claude-opus-5-6",
   "gpt-6.2-sol",
+  "claude-opus-5-5",
   "claude-opus-5",
   "claude-opus-4.8",
   "gpt-6.3-astra",

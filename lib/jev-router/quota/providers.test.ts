@@ -272,13 +272,13 @@ test("Claude ignores unknown limit kinds and matches dated or verbose model scop
       limits: [
         { kind: "monthly_spend", utilization: 99 },
         { kind: "weekly_scoped", scope: { model: { display_name: "Claude Fable" } }, utilization: 40 },
-        { kind: "weekly_scoped", scope: { model: { id: "claude-opus-5-5-20260501" } }, utilization: 10 },
+        { kind: "weekly_scoped", scope: { model: { id: "claude-opus-5-6-20261201" } }, utilization: 10 },
       ],
     })),
   });
   const snap = from(await adapter.fetch({ providers: ["anthropic"], now }), "anthropic");
   assert.equal(snap.windows.some((w) => w.remaining < 0.05), false);
-  assert.deepEqual(snap.windows.map((w) => w.scope), [undefined, "fable", "opus-5-5"]);
+  assert.deepEqual(snap.windows.map((w) => w.scope), [undefined, "fable", "opus-5-6"]);
 });
 
 function goFixture(home: string, options: OpenCodeGoQuotaOptions = {}) {

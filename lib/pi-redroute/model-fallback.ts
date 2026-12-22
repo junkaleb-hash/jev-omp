@@ -12,6 +12,7 @@ export const DEFAULT_FALLBACK_CHAINS: FallbackChains = {
   "commandcode/meta/muse-ember-1.1": ["opencode-go/deepseek-v4.1-flash"],
   "commandcode/deepseek/deepseek-v4.1-flash": ["opencode-go/deepseek-v4.1-flash"],
   "anthropic/claude-fable-5-2": ["openai-codex/gpt-6.3-astra"],
+  "anthropic/claude-opus-5-6": ["openai-codex/gpt-6.2-sol"],
   "anthropic/claude-opus-5-5": ["openai-codex/gpt-6.2-sol"],
   "anthropic/claude-sonnet-5-5": ["openai-codex/gpt-6.1-sol"],
   "anthropic/claude-haiku-5-5": ["openai-codex/gpt-6.1-terra"],

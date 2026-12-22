@@ -25,6 +25,9 @@ export const DEFAULT_CATALOG: Catalog = {
   difficultyOrder: ["trivial", "scoped", "substantial", "hard"],
   defaultDifficulty: "substantial",
   models: {
+    // Anthropic Dec 2026 pricing ($20/MTok output) and Artificial Analysis benchmarks
+    // (Intelligence Index #1 = 65, Terminal-Bench 4.1 ~73%, FrontierCode 2.0 ~57.6%, Terminal-Bench-Science ~78%).
+    "claude-opus-5-6": model("opus", [5, 5, 5, 5, 5, 5], 20),
     "claude-opus-5-5": model("opus", [5, 4, 4, 5, 4, 5], 20),
     "claude-fable-5-2": model("fable", [5, 5, 5, 5, 5, 5], 40),
     "claude-sonnet-5-5": model("sonnet", [4, 3, 3, 3, 3, 4], 10),

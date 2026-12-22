@@ -15,7 +15,7 @@ test("stdin envelope returns JSON with the receipt judgement and planner output"
   const profiles = join(home, ".config", "orca-worker-profile", "profiles.json");
   mkdirSync(join(profiles, ".."), { recursive: true });
   writeFileSync(profiles, JSON.stringify({ profiles: [{ name: "only", workers: [
-    { agent: "antigravity", model: "gemini-4-neon" }, { agent: "claude", model: "claude-opus-5-5" },
+    { agent: "antigravity", model: "gemini-4-neon" }, { agent: "claude", model: "claude-opus-5-6" },
   ] }] }));
   const output: string[] = [];
   const errors: string[] = [];
@@ -34,7 +34,7 @@ test("stdin envelope returns JSON with the receipt judgement and planner output"
   assert.equal(result.judgement.verdict, "transport_or_empty");
   assert.deepEqual(result.nextHop, {
     action: "failover_cloud", hop: 1,
-    route: { excludeSeat: [sol, neon], excludeVendor: [], failover: true }, chain: ["claude:claude-opus-5-5"],
+    route: { excludeSeat: [sol, neon], excludeVendor: [], failover: true }, chain: ["claude:claude-opus-5-6"],
     seatSource: { cloud: "profile", profile: { profile: "only", list: "workers" }, uncensored: "default" },
   });
   assert.ok(!output[0].includes(privateBody));

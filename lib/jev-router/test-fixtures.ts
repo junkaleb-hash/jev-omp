@@ -17,7 +17,7 @@ const efforts = ["low", "medium", "high", "xhigh"];
 /** A full policy for failover tests: Opus and Neon, Sol for pure backend work, a light tier, and two local seats. */
 export const POLICY: TierPolicy = {
   mainTier: {
-    primary: [{ agent: "claude", model: "claude-opus-5-5", efforts }, { agent: "antigravity", model: "gemini-4-neon", efforts }],
+    primary: [{ agent: "claude", model: "claude-opus-5-6", efforts }, { agent: "antigravity", model: "gemini-4-neon", efforts }],
     backendPrimary: { agent: "codex", model: "gpt-6.2-sol", efforts },
     backendFallback: { agent: "antigravity", model: "gemini-4-neon", efforts },
   },

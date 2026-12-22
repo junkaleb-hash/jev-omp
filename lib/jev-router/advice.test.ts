@@ -46,7 +46,7 @@ function writeQuotaCache(stateDir: string, byPool: Record<string, QuotaSnapshot>
   writeFileSync(join(dir, "quota-accounts.json"), JSON.stringify({ version: 1, byPool: entries }));
 }
 
-const opusSeat: PickSeat = { agent: "claude", model: "claude-opus-5-5", effort: "high" };
+const opusSeat: PickSeat = { agent: "claude", model: "claude-opus-5-6", effort: "high" };
 const neonSeat: PickSeat = { agent: "antigravity", model: "gemini-4-neon", effort: "xhigh" };
 const solSeat: PickSeat = { agent: "codex", model: "gpt-6.2-sol" };
 const emberSeat: PickSeat = { agent: "pi", model: "commandcode/meta/muse-ember-1.1", effort: "high" };
@@ -77,20 +77,20 @@ test("pickSeat preserves caller order and returns 0-based indices for normal, re
     "antigravity-cli": snapshot(0.8),
     "openai-codex": snapshot(0.8),
   })];
-  const debugRouter = createJevRouter({ ...baseOptions, quotaAdapters, fetchImpl: responder({ kind: choice("debug") }) });
-  // Opus has debug=4, Neon has debug=5, so Neon wins regardless of order.
-  assert.deepEqual(await pickSeat(debugRouter, [opusSeat, neonSeat], { brief: "Isolate crash", now }), { index: 1 });
-  assert.deepEqual(await pickSeat(debugRouter, [neonSeat, opusSeat], { brief: "Isolate crash", now }), { index: 0 });
-  assert.deepEqual(await pickSeat(debugRouter, [opusSeat, solSeat, neonSeat], { brief: "Isolate crash", now }), { index: 1 });
+  const backendRouter = createJevRouter({ ...baseOptions, quotaAdapters, fetchImpl: responder({ kind: choice("backend") }) });
+  // Neon has backend=4 while Opus 5.6 and Sol have backend=5, so the higher-capability seat wins regardless of order.
+  assert.deepEqual(await pickSeat(backendRouter, [neonSeat, opusSeat], { brief: "Add migration", now }), { index: 1 });
+  assert.deepEqual(await pickSeat(backendRouter, [opusSeat, neonSeat], { brief: "Add migration", now }), { index: 0 });
+  assert.deepEqual(await pickSeat(backendRouter, [neonSeat, solSeat, opusSeat], { brief: "Add migration", now }), { index: 1 });
 
-  // Frontend favors Opus (5) over Neon (4) and Sol (3).
+  // Frontend favors Opus 5.6 (5) over Neon (4) and Sol (3).
   const frontendRouter = createJevRouter({ ...baseOptions, quotaAdapters, fetchImpl: responder({ kind: choice("frontend") }) });
   assert.deepEqual(await pickSeat(frontendRouter, [solSeat, neonSeat, opusSeat], { brief: "Build form UI", now }), { index: 2 });
 
   // Duplicate agent/model entries with distinct efforts remain uniquely addressable by index.
   const dupSeats: PickSeat[] = [
-    { agent: "claude", model: "claude-opus-5-5", effort: "high" },
-    { agent: "claude", model: "claude-opus-5-5", effort: "xhigh" },
+    { agent: "claude", model: "claude-opus-5-6", effort: "high" },
+    { agent: "claude", model: "claude-opus-5-6", effort: "xhigh" },
   ];
   assert.deepEqual(await pickSeat(frontendRouter, dupSeats, { brief: "Build form UI", now }), { index: 0 });
 });
@@ -98,7 +98,7 @@ test("pickSeat preserves caller order and returns 0-based indices for normal, re
 test("pickSeat accepts omitted, null, empty, or string effort and rejects invalid non-string effort or bad inputs", async () => {
   const router = createJevRouter({ ...baseOptions, quotaAdapters: [], fetchImpl: responder({ kind: choice("frontend") }) });
   const validSeats: PickSeat[] = [
-    { agent: "claude", model: "claude-opus-5-5" },
+    { agent: "claude", model: "claude-opus-5-6" },
     { agent: "antigravity", model: "gemini-4-neon", effort: null },
     { agent: "codex", model: "gpt-6.2-sol", effort: "   " },
   ];
@@ -106,13 +106,13 @@ test("pickSeat accepts omitted, null, empty, or string effort and rejects invali
 
   for (const badEffort of [123, true, ["high"], { level: "high" }]) {
     await assert.rejects(
-      pickSeat(router, [{ agent: "claude", model: "claude-opus-5-5", effort: badEffort as unknown as string }], { brief: "Task", now }),
+      pickSeat(router, [{ agent: "claude", model: "claude-opus-5-6", effort: badEffort as unknown as string }], { brief: "Task", now }),
       /Seat effort must be a string\./,
     );
   }
   await assert.rejects(pickSeat(router, [], { brief: "Task", now }), /At least one seat is required\./);
   await assert.rejects(
-    pickSeat(router, [{ agent: "", model: "claude-opus-5-5" }], { brief: "Task", now }),
+    pickSeat(router, [{ agent: "", model: "claude-opus-5-6" }], { brief: "Task", now }),
     /Each seat needs an agent and a model\./,
   );
   await assert.rejects(
@@ -136,17 +136,17 @@ test("non-subscription agents do not inherit vendor subscription quota unless mo
 
   // Cursor running a bare claude-* model uses the `cursor` quota pool (unknown = available), not exhausted `anthropic`.
   assert.deepEqual(
-    await pickSeat(router, [{ agent: "cursor", model: "claude-opus-5-5" }], { brief: "Edit UI", now }),
+    await pickSeat(router, [{ agent: "cursor", model: "claude-opus-5-6" }], { brief: "Edit UI", now }),
     { index: 0 },
   );
   assert.deepEqual(
-    await pickSeat(router, [opusSeat, { agent: "cursor", model: "claude-opus-5-5" }], { brief: "Edit UI", now }),
+    await pickSeat(router, [opusSeat, { agent: "cursor", model: "claude-opus-5-6" }], { brief: "Edit UI", now }),
     { index: 1 },
   );
 
   // Slash-prefixed models keep their provider prefix pool.
   assert.deepEqual(
-    await pickSeat(router, [{ agent: "pi", model: "anthropic/claude-opus-5-5" }], { brief: "Edit UI", now }),
+    await pickSeat(router, [{ agent: "pi", model: "anthropic/claude-opus-5-6" }], { brief: "Edit UI", now }),
     { index: null, reason: "quota_exhausted" },
   );
   assert.deepEqual(
@@ -154,13 +154,13 @@ test("non-subscription agents do not inherit vendor subscription quota unless mo
     { index: null, reason: "quota_exhausted" },
   );
   assert.deepEqual(
-    await pickSeat(router, [{ agent: "pi", model: "openrouter/claude-opus-5-5" }], { brief: "Edit UI", now }),
+    await pickSeat(router, [{ agent: "pi", model: "openrouter/claude-opus-5-6" }], { brief: "Edit UI", now }),
     { index: 0 },
   );
 
   // Every subscription agent alias still maps to its vendor pool.
   for (const agent of ["claude", "codex", "antigravity", "antigravity-cli", "agy"]) {
-    const model = agent === "claude" ? "claude-opus-5-5" : agent === "codex" ? "gpt-6.2-sol" : "gemini-4-neon";
+    const model = agent === "claude" ? "claude-opus-5-6" : agent === "codex" ? "gpt-6.2-sol" : "gemini-4-neon";
     assert.deepEqual(
       await pickSeat(router, [{ agent, model }], { brief: "Edit UI", now }),
       { index: null, reason: "quota_exhausted" },
@@ -188,14 +188,14 @@ test("partial quota exhaustion skips exhausted seats, preserves indices, and fal
   const middleSpentRouter = createJevRouter({
     ...baseOptions,
     quotaAdapters: [createStaticQuotaAdapter({
+      "antigravity-cli": snapshot(0.9),
+      "openai-codex": snapshot(0),
       anthropic: snapshot(0.9),
-      "antigravity-cli": snapshot(0),
-      "openai-codex": snapshot(0.9),
     })],
-    fetchImpl: responder({ kind: choice("backend") }),
+    fetchImpl: responder({ kind: choice("frontend") }),
   });
-  // Backend: Opus=4, Sol=5 -> picks Sol at original index 2 (skipping Neon at index 1).
-  assert.deepEqual(await pickSeat(middleSpentRouter, [opusSeat, neonSeat, solSeat], { brief: "Add migration", now }), { index: 2 });
+  // Frontend: Neon=4, Opus 5.6=5 -> picks Opus 5.6 at original index 2 (skipping Sol at index 1).
+  assert.deepEqual(await pickSeat(middleSpentRouter, [neonSeat, solSeat, opusSeat], { brief: "Build form UI", now }), { index: 2 });
 
   // 3 seats, seat 0 exhausted, seats 1 and 2 open, judge picks index 2.
   const firstSpentJudgeRouter = createJevRouter({
@@ -295,7 +295,7 @@ test("judge degradation returns no_judgement with detail when seat 0 is open, di
     ["low_signal", createJevRouter({ ...baseOptions, quotaAdapters: openQuota, fetchImpl: responder({ kind: flat }) })],
     ["malformed_answer", createJevRouter({ ...baseOptions, quotaAdapters: openQuota, fetchImpl: responder({}) })],
     ["router_error", createJevRouter({
-      ...baseOptions, quotaAdapters: openQuota, fetchImpl: responder({ kind: choice("backend") }),
+      ...baseOptions, quotaAdapters: openQuota, fetchImpl: responder({ kind: choice("debug") }),
       ledger: { pick() { throw new Error("Turn ledger is busy."); } },
     })],
   ] as const;
@@ -312,7 +312,7 @@ test("pickSeat never borrows models outside --seats and never sends candidate se
     ...baseOptions,
     seatFallbacks: {
       "0": { agent: "codex", model: "gpt-6.2-sol" },
-      "claude:claude-opus-5-5": { agent: "codex", model: "gpt-6.2-sol" },
+      "claude:claude-opus-5-6": { agent: "codex", model: "gpt-6.2-sol" },
     },
     quotaAdapters: [createStaticQuotaAdapter({
       anthropic: snapshot(0.08),
@@ -352,7 +352,7 @@ test("pickSeat never borrows models outside --seats and never sends candidate se
   payloads.length = 0;
   assert.deepEqual(await pickSeat(openRouter, [opusSeat, neonSeat], { brief: "Adjust button spacing", now }), { index: 0 });
   assert.equal(payloads.length, 1);
-  assert.doesNotMatch(payloads[0], /claude-opus-5-5|gemini-4-neon|antigravity/);
+  assert.doesNotMatch(payloads[0], /claude-opus-5-6|gemini-4-neon|antigravity/);
   assert.match(payloads[0], /Adjust button spacing/);
 });
 
@@ -519,8 +519,8 @@ test("CLI pick supports JSON, text, --brief-file, --seats file, --timeout-ms, an
 
   writeFileSync(configPath, JSON.stringify({ judges: [endpoint] }));
   writeFileSync(briefPath, "Build responsive settings page");
-  writeFileSync(seatsPath, JSON.stringify([opusSeat, neonSeat]));
-  writeFileSync(badSeatsPath, JSON.stringify({ agent: "claude", model: "claude-opus-5-5" }));
+  writeFileSync(seatsPath, JSON.stringify([neonSeat, opusSeat]));
+  writeFileSync(badSeatsPath, JSON.stringify({ agent: "claude", model: "claude-opus-5-6" }));
   writeQuotaCache(stateDir, {
     anthropic: { fetchedAt: Date.now(), windows: [{ id: "weekly", remaining: 0.9, durationMs: 7 * DAY, resetsAt: Date.now() + 3 * DAY }] },
     "antigravity-cli": { fetchedAt: Date.now(), windows: [{ id: "weekly", remaining: 0.9, durationMs: 7 * DAY, resetsAt: Date.now() + 3 * DAY }] },
@@ -544,7 +544,7 @@ test("CLI pick supports JSON, text, --brief-file, --seats file, --timeout-ms, an
   assert.doesNotMatch(help.out[0], /jev-route (?:route|mode) /);
 
   // Mock fetch for live CLI calls.
-  let kindReply: unknown = choice("debug");
+  let kindReply: unknown = choice("frontend");
   let hangJudge = false;
   const fetchMock = mock.method(globalThis, "fetch", async (_url: unknown, init?: RequestInit) => {
     if (hangJudge) {
@@ -556,13 +556,13 @@ test("CLI pick supports JSON, text, --brief-file, --seats file, --timeout-ms, an
   });
   t.after(() => fetchMock.mock.restore());
 
-  // pick --json and text output with --brief-file and --seats <file>
+  // pick --json and text output with --brief-file and --seats <file> (picks Opus 5.6 at index 1 for frontend)
   const pickJson = await run(["pick", "--brief-file", briefPath, "--seats", seatsPath, "--config", configPath, "--timeout-ms", "2000", "--json"]);
   assert.equal(pickJson.code, 0, pickJson.errors.join("\n"));
   assert.deepEqual(JSON.parse(pickJson.out[0]), { index: 1 });
   assert.equal(existsSync(join(stateDir, "jev", "quota.json")), false);
 
-  const pickText = await run(["pick", "--brief", "Debug issue", "--seats", JSON.stringify([opusSeat, neonSeat]), "--config", configPath]);
+  const pickText = await run(["pick", "--brief", "Build responsive settings page", "--seats", JSON.stringify([neonSeat, opusSeat]), "--config", configPath]);
   assert.equal(pickText.code, 0);
   assert.equal(pickText.out[0], "Seat 1");
 
@@ -610,7 +610,7 @@ test("CLI pick supports JSON, text, --brief-file, --seats file, --timeout-ms, an
     [["pick", "--brief", "Task", "--seats", badSeatsPath], /--seats must contain a JSON array\./],
     [["pick", "--brief", "Task", "--seats", "[]"], /At least one seat is required\./],
     [["pick", "--brief", "Task", "--seats", JSON.stringify([{ agent: "claude" }])], /Each seat needs an agent and a model\./],
-    [["pick", "--brief", "Task", "--seats", JSON.stringify([{ agent: "claude", model: "claude-opus-5-5", effort: 9 }])], /Seat effort must be a string\./],
+    [["pick", "--brief", "Task", "--seats", JSON.stringify([{ agent: "claude", model: "claude-opus-5-6", effort: 9 }])], /Seat effort must be a string\./],
     [["pick", "--brief", "Task", "--seats", seatsPath, "--timeout-ms", "0"], /--timeout-ms must be a positive number\./],
     [["tier", "--brief", "Task", "--timeout-ms", "-5"], /--timeout-ms must be a positive number\./],
     [["tier", "--brief", "Task", "--timeout-ms", "abc"], /--timeout-ms must be a positive number\./],

@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DEFAULT_CATALOG, MemoryLedger, expectedCapability, inferModelFamily, normalizeSeat, rankCandidates } from "./index.ts";
+import { DEFAULT_CATALOG, MemoryLedger, catalogEntry, expectedCapability, inferModelFamily, normalizeSeat, rankCandidates } from "./index.ts";
 import type { QuotaSnapshot, RankOptions, SeatSpec } from "./index.ts";
 import { seats } from "./test-fixtures.ts";
 
-const opus: SeatSpec = { key: "opus", agent: "claude", model: "claude-opus-5-5" };
+const opus: SeatSpec = { key: "opus", agent: "claude", model: "claude-opus-5-6" };
+const opus55: SeatSpec = { key: "opus-5-5", agent: "claude", model: "claude-opus-5-5" };
 const haiku: SeatSpec = { key: "haiku", agent: "claude", model: "claude-haiku-5-5" };
 const now = 1_814_000_000_000;
 const quota = (remaining: number, time = 1): QuotaSnapshot => ({
@@ -13,6 +14,27 @@ const quota = (remaining: number, time = 1): QuotaSnapshot => ({
 function rank(inputs: SeatSpec[], options: Omit<Partial<RankOptions>, "seats"> = {}) {
   return rankCandidates({ seats: inputs.map((seat) => normalizeSeat(seat, DEFAULT_CATALOG)), catalog: DEFAULT_CATALOG, now, ...options });
 }
+
+test("DEFAULT_CATALOG includes claude-opus-5-6 with full capability and $20 price while keeping claude-opus-5-5", () => {
+  const opus56 = DEFAULT_CATALOG.models["claude-opus-5-6"];
+  assert.deepEqual(opus56, {
+    short: "opus",
+    capability: { frontend: 5, backend: 5, debug: 5, review: 5, research: 5, writing: 5 },
+    price: 20,
+    billingModel: "subscription",
+  });
+  for (const ref of ["claude-opus-5-6", "anthropic/claude-opus-5-6", "claude-opus-5-6-high"]) {
+    assert.deepEqual(catalogEntry(DEFAULT_CATALOG, ref), opus56, ref);
+  }
+  const legacyOpus = DEFAULT_CATALOG.models["claude-opus-5-5"];
+  assert.deepEqual(legacyOpus, {
+    short: "opus",
+    capability: { frontend: 5, backend: 4, debug: 4, review: 5, research: 4, writing: 5 },
+    price: 20,
+    billingModel: "subscription",
+  });
+  assert.deepEqual(catalogEntry(DEFAULT_CATALOG, "claude-opus-5-5"), legacyOpus);
+});
 
 test("healthy backend leader wins on capability before price", () => {
   const result = rank(seats, {
@@ -24,22 +46,24 @@ test("healthy backend leader wins on capability before price", () => {
 
 test("tight leader yields to a qualified healthy seat and keeps weak models outside the floor", () => {
   const result = rank([...seats, opus, haiku], {
-    kind: "backend", quotaSnapshots: { "openai-codex": quota(0.33), "antigravity-cli": quota(1), anthropic: quota(1) },
+    kind: "backend", quotaSnapshots: { "openai-codex": quota(0.33), "antigravity-cli": quota(1), anthropic: quota(0.33) },
   });
   assert.notEqual(result.picked.key, "sol");
+  assert.notEqual(result.picked.key, "opus");
   assert.notEqual(result.picked.key, "haiku");
-  assert.ok(result.steps.some((step) => step.name === "quota-relief" && step.removed.includes("sol")));
+  assert.ok(result.steps.some((step) => step.name === "quota-relief" && step.removed.includes("sol") && step.removed.includes("opus")));
   assert.equal(result.candidates.find((c) => c.seat.key === "haiku")?.excludedBy, "capability-floor");
 });
 
 test("mixed debug and backend probabilities are normalized for expected capability", () => {
-  const result = rank([...seats, opus], {
+  const result = rank([...seats, opus, opus55], {
     kind: "debug", probabilities: { debug: 0.65, backend: 0.34 },
-    quotaSnapshots: { "openai-codex": quota(0.33), "antigravity-cli": quota(1), anthropic: quota(1) },
+    quotaSnapshots: { "openai-codex": quota(0.33), "antigravity-cli": quota(1), anthropic: quota(0.33) },
   });
   assert.equal(result.picked.key, "neon");
   assert.equal(result.candidates.find((c) => c.seat.key === "neon")?.capability.toFixed(2), "4.66");
-  assert.equal(result.candidates.find((c) => c.seat.key === "opus")?.capability, 4);
+  assert.equal(result.candidates.find((c) => c.seat.key === "opus")?.capability, 5);
+  assert.equal(result.candidates.find((c) => c.seat.key === "opus-5-5")?.capability, 4);
   assert.equal(expectedCapability(undefined, null, null, DEFAULT_CATALOG.kinds), 3);
 });
 
@@ -48,7 +72,7 @@ test("subscription price is skipped and smooth rotation follows pool pace", () =
   const counts = { opus: 0, neon: 0 };
   for (let turn = 0; turn < 110; turn++) {
     const result = rank([opus, seats[1], { ...opus, key: "opus-2" }], {
-      kind: "backend", ledger, role: "main",
+      kind: "debug", ledger, role: "main",
       quotaSnapshots: { "antigravity-cli": quota(1), anthropic: quota(0.96, 0.8) },
     });
     assert.equal(result.rule, "quota");
@@ -61,8 +85,8 @@ test("subscription price is skipped and smooth rotation follows pool pace", () =
 test("price applies between pools for pay-as-you-go and free seats", () => {
   const paid = { ...opus, billingModel: "payg" as const };
   const neon = { ...seats[1], billingModel: "payg" as const };
-  assert.equal(rank([paid, neon], { kind: "backend" }).picked.key, "neon");
-  assert.equal(rank([{ ...paid, billingModel: "free" }, neon], { kind: "backend" }).picked.key, "opus");
+  assert.equal(rank([paid, neon], { kind: "debug" }).picked.key, "neon");
+  assert.equal(rank([{ ...paid, billingModel: "free" }, neon], { kind: "debug" }).picked.key, "opus");
 });
 
 test("review avoids wave authors until every other candidate is held", () => {
@@ -85,7 +109,7 @@ test("tight pools in the capability band share turns in proportion to their pace
   const ledger = new MemoryLedger();
   const counted = { opus: 0, neon: 0 };
   for (let turn = 0; turn < 30; turn++) {
-    const result = rank([opus, seats[1]], { kind: "backend", ledger, quotaSnapshots: { "antigravity-cli": quota(0.4), anthropic: quota(0.2) } });
+    const result = rank([opus, seats[1]], { kind: "debug", ledger, quotaSnapshots: { "antigravity-cli": quota(0.4), anthropic: quota(0.2) } });
     counted[result.picked.key as keyof typeof counted]++;
   }
   assert.deepEqual(counted, { opus: 10, neon: 20 });
@@ -110,18 +134,17 @@ test("excludeVendor applies directly and same-pool tie favors higher capability"
   const excluded = rank(seats, { kind: "backend", excludeVendor: "openai" });
   assert.equal(excluded.picked.key, "neon");
   assert.equal(excluded.steps.find((step) => step.name === "exclude-vendor")?.status, "applied");
-  const fable: SeatSpec = { key: "fable", agent: "claude", model: "claude-fable-5-2" };
-  const samePool = rank([opus, fable], { kind: "frontend", probabilities: { frontend: 0.8, backend: 0.2 } });
-  assert.equal(samePool.picked.key, "fable");
-  assert.equal(samePool.candidates.find((c) => c.seat.key === "fable")?.weight, 1);
-  assert.equal(samePool.candidates.find((c) => c.seat.key === "opus")?.weight, 0);
+  const samePool = rank([opus55, opus], { kind: "frontend", probabilities: { frontend: 0.8, backend: 0.2 } });
+  assert.equal(samePool.picked.key, "opus");
+  assert.equal(samePool.candidates.find((c) => c.seat.key === "opus")?.weight, 1);
+  assert.equal(samePool.candidates.find((c) => c.seat.key === "opus-5-5")?.weight, 0);
 });
 
 test("model families match across channels, vendors, letter case and effort suffixes", () => {
   for (const [model, family] of [
     ["deepseek-v4.1-flash", "deepseek"], ["opencode-go/deepseek-v4.1-flash", "deepseek"],
     ["commandcode/deepseek/deepseek-v4.1-flash", "deepseek"], ["meta/muse-ember-1.1:free", "muse"],
-    ["GLM-5.3", "glm"], ["glm-5.3-high", "glm"], ["claude-opus-5-5", "claude"], ["gpt-6.2-sol", "gpt"],
+    ["GLM-5.3", "glm"], ["glm-5.3-high", "glm"], ["claude-opus-5-6", "claude"], ["claude-opus-5-5", "claude"], ["gpt-6.2-sol", "gpt"],
     ["gemini-4-neon", "gemini"], ["acme/novel-9-mini", "novel"], ["solo:free", "solo"], ["deepseek", "deepseek"],
   ]) {
     assert.equal(inferModelFamily(model), family, model);

@@ -9,7 +9,7 @@ import {
   sanitizeTraceEntry,
 } from "./config.ts";
 import { DEFAULT_FALLBACK_CHAINS } from "./model-fallback.ts";
-import { callModel, inferPiModelVendor, isLocalModelRef, parseModelRef, resolveCloudCandidates } from "./models.ts";
+import { FLAGSHIP_MODEL_PRIORITY, callModel, inferPiModelVendor, isLocalModelRef, parseModelRef, resolveCloudCandidates } from "./models.ts";
 import { GROK, LOCAL1, LOCAL2, NEON, OPUS, SOL, createMockRegistry, testConfig } from "./test-fixtures.ts";
 import type { RedrouteTraceEntry } from "./types.ts";
 
@@ -67,7 +67,8 @@ test("local models are recognized by chain, provider, or uncensored id", () => {
 
 test("vendors come from the model family, across direct providers and aggregators", () => {
   const cases: Record<string, string> = {
-    [OPUS]: "anthropic", "devin/claude-opus-5.5": "anthropic", "antigravity/claude-opus-5-5": "anthropic",
+    [OPUS]: "anthropic", "devin/claude-opus-5.6": "anthropic", "antigravity/claude-opus-5-6": "anthropic",
+    "anthropic/claude-opus-5-5": "anthropic", "devin/claude-opus-5.5": "anthropic",
     [NEON]: "google", "devin/gemini-4-neon": "google", "antigravity/gemini-4-neon-xhigh": "google",
     [SOL]: "openai", "devin/gpt-6.2-sol": "openai",
     [DEFAULT_POWER_MODEL]: "deepseek", "openrouter/deepseek/deepseek-v4.1-flash": "deepseek",
@@ -78,7 +79,7 @@ test("vendors come from the model family, across direct providers and aggregator
 
 test("derived cloud seats skip the current and local models and put other vendors first", () => {
   const { registry } = createMockRegistry({
-    available: [OPUS, "anthropic/claude-sonnet-5-5", NEON, SOL, LOCAL1, LOCAL2, "ollama/claude-opus-5-5"],
+    available: [OPUS, "anthropic/claude-sonnet-5-5", NEON, SOL, LOCAL1, LOCAL2, "ollama/claude-opus-5-6"],
   });
   assert.deepEqual(resolveCloudCandidates({ modelRegistry: registry }, testConfig(), OPUS), [NEON, SOL, "anthropic/claude-sonnet-5-5"]);
   assert.deepEqual(resolveCloudCandidates({ modelRegistry: registry }, testConfig(), NEON), [OPUS, SOL]);
@@ -86,10 +87,31 @@ test("derived cloud seats skip the current and local models and put other vendor
 });
 
 test("derived cloud seats work through an aggregator such as devin", () => {
-  const { registry } = createMockRegistry({ available: ["devin/claude-opus-5.5", "devin/gemini-4-neon", "devin/gpt-6.2-sol"] });
+  const { registry } = createMockRegistry({ available: ["devin/claude-opus-5.6", "devin/gemini-4-neon", "devin/gpt-6.2-sol"] });
   assert.deepEqual(
-    resolveCloudCandidates({ modelRegistry: registry }, testConfig(), "devin/claude-opus-5.5"),
+    resolveCloudCandidates({ modelRegistry: registry }, testConfig(), "devin/claude-opus-5.6"),
     ["devin/gemini-4-neon", "devin/gpt-6.2-sol"],
+  );
+});
+
+test("FLAGSHIP_MODEL_PRIORITY and cloud derivation rank claude-opus-5-6 ahead of gpt-6.2-sol and claude-opus-5-5", () => {
+  const rankOf = (model: string) => FLAGSHIP_MODEL_PRIORITY.indexOf(model);
+  assert.ok(rankOf("gemini-4-neon") >= 0);
+  assert.ok(rankOf("gemini-4-neon") < rankOf("claude-opus-5-6"));
+  assert.ok(rankOf("claude-opus-5-6") < rankOf("gpt-6.2-sol"));
+  assert.ok(rankOf("gpt-6.2-sol") < rankOf("claude-opus-5-5"));
+  assert.ok(rankOf("claude-opus-5-5") < rankOf("claude-opus-5"));
+
+  const direct = createMockRegistry({ available: ["anthropic/claude-opus-5-5", SOL, OPUS] });
+  assert.deepEqual(resolveCloudCandidates({ modelRegistry: direct.registry }, testConfig(), NEON), [OPUS, SOL]);
+
+  const legacy = createMockRegistry({ available: ["anthropic/claude-opus-5-5", SOL] });
+  assert.deepEqual(resolveCloudCandidates({ modelRegistry: legacy.registry }, testConfig(), NEON), [SOL, "anthropic/claude-opus-5-5"]);
+
+  const aggregator = createMockRegistry({ available: ["devin/claude-opus-5.5", "devin/gpt-6.2-sol", "devin/claude-opus-5.6"] });
+  assert.deepEqual(
+    resolveCloudCandidates({ modelRegistry: aggregator.registry }, testConfig(), "devin/gemini-4-neon"),
+    ["devin/claude-opus-5.6", "devin/gpt-6.2-sol"],
   );
 });
 

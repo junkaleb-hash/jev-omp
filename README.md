@@ -5,7 +5,7 @@
 **English** · [日本語](README.ja.md) · [中文](README.zh-CN.md)
 
 [![TypeSafe Jev](https://img.shields.io/badge/classifier-jev--1.14.0-059669?style=flat-square&labelColor=27272A)](https://typesafe.ai)
-[![Tests](https://img.shields.io/badge/tests-309_passing-0284C7?style=flat-square&labelColor=27272A)](package.json)
+[![Tests](https://img.shields.io/badge/tests-311_passing-0284C7?style=flat-square&labelColor=27272A)](package.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-B45309?style=flat-square&labelColor=27272A)](LICENSE)
 
 [Setup](#setup) · [Pick a Seat](#pick-a-seat-pick-and-tier) · [Failover](#failover-judge-receipt-and-failover-plan) · [Pi Redroute](#pi-redroute) · [Quota](#quota-and-health)
@@ -51,12 +51,12 @@ Without a config file, `COMMANDCODE_API_KEY`, `TYPESAFE_API_KEY`, or `JEV_URL` w
 
 ```sh
 jev-route pick --brief "Add CSV export to the settings page" --json --seats '[
-  {"agent":"claude","model":"claude-opus-5-5","effort":"high"},
+  {"agent":"claude","model":"claude-opus-5-6","effort":"high"},
   {"agent":"antigravity","model":"gemini-4-neon"}
 ]'
 jev-route pick --brief "Find where quota adapters are registered" --json --tiers '{
   "explore": [{"agent":"pi","model":"commandcode/meta/muse-ember-1.1"}, {"agent":"pi","model":"commandcode/deepseek/deepseek-v4.1-flash"}],
-  "complex": [{"agent":"antigravity","model":"gemini-4-neon"}, {"agent":"claude","model":"claude-opus-5-5"}]
+  "complex": [{"agent":"antigravity","model":"gemini-4-neon"}, {"agent":"claude","model":"claude-opus-5-6"}]
 }' --tier explore
 ```
 
@@ -85,7 +85,7 @@ jev-route pick --brief "Find where quota adapters are registered" --json --tiers
 jev-route failover-plan --verdict policy_refusal --tried pi:commandcode/meta/muse-ember-1.1 --json
 # {"action":"failover_cloud","hop":1,...,"chain":["pi:commandcode/deepseek/deepseek-v4.1-flash"],
 #  "seatSource":{"cloud":"profile","profile":{"profile":"daily","list":"explore"},"uncensored":"default"}}
-echo '{"receipt":{"body":"...","error":"HTTP 429"},"tried":[{"agent":"claude","model":"claude-opus-5-5"}]}' | jev-route judge-receipt
+echo '{"receipt":{"body":"...","error":"HTTP 429"},"tried":[{"agent":"claude","model":"claude-opus-5-6"}]}' | jev-route judge-receipt
 ```
 
 Seats come from the first source that names any, and `seatSource` in the JSON output says which:
@@ -111,7 +111,7 @@ Seats come from the first source that names any, and `seatSource` in the JSON ou
   "modelFallback": true,
   "fallbackChains": {
     "commandcode/meta/muse-ember-1.1": ["opencode-go/deepseek-v4.1-flash"],
-    "anthropic/claude-opus-5-5": ["openai-codex/gpt-6.2-sol"],
+    "anthropic/claude-opus-5-6": ["openai-codex/gpt-6.2-sol"],
     "openai-codex/*": []
   },
   "localChain": ["server123/qwen4-35b-uncensored", "colab-g4/qwen3.8-27b-uncensored"]
@@ -141,7 +141,7 @@ bun test
 npm run test:node
 ```
 
-Both run **309 tests** with zero network calls and a throwaway home directory, covering judge config and key commands, fake-judge `pick` and `tier` advice, quota adapters and the shared cache, receipt judging, failover plans and their seat sources, and the Pi extension's 429 and refusal paths.
+Both run **311 tests** with zero network calls and a throwaway home directory, covering judge config and key commands, fake-judge `pick` and `tier` advice, quota adapters and the shared cache, receipt judging, failover plans and their seat sources, and the Pi extension's 429 and refusal paths.
 
 ## Thank You
 
