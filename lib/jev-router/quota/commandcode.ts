@@ -1,6 +1,7 @@
+import { join } from "node:path";
 import { resolveJudgeConfig } from "../config.ts";
 import type { JudgeConfigOptions } from "../config.ts";
-import { DAY, HOUR, getJson, liveReset, onHttpsHost, providerSignal, quotaError, reading, resolveKey, timeMs } from "./provider-io.ts";
+import { DAY, HOUR, getJson, liveReset, onHttpsHost, providerHome, providerSignal, quotaError, readJson, reading, resolveKey, timeMs } from "./provider-io.ts";
 import type { KeyOptions } from "./provider-io.ts";
 import type { QuotaFetchContext, QuotaFetchError, QuotaSnapshot, QuotaSourceAdapter, QuotaWindow } from "./types.ts";
 
@@ -14,6 +15,8 @@ export interface CommandCodeAccountConfig {
 }
 
 export interface CommandCodeQuotaOptions extends KeyOptions, JudgeConfigOptions {
+  /** Use Pi's enabled scheduler accounts for the unnumbered commandcode pool. */
+  piAccounts?: boolean;
   /** Accounts by quota pool name. Omit to use the Command Code judges from the Jev config. */
   accounts?: Readonly<Record<string, CommandCodeAccountConfig>>;
 }
@@ -24,7 +27,7 @@ interface Account {
   key(signal?: AbortSignal): Promise<string | undefined>;
 }
 
-function accountsOf(options: CommandCodeQuotaOptions): Map<string, Account> {
+function accountsOf(options: CommandCodeQuotaOptions, pools: Map<string, string[]>): Map<string, Account> {
   if (options.accounts) {
     return new Map(Object.entries(options.accounts).map(([pool, { apiKey, apiKeyCommand, baseUrl, monthlyCap }]) => [pool, {
       baseUrl: baseUrl ?? "https://api.commandcode.ai", monthlyCap,
@@ -33,8 +36,32 @@ function accountsOf(options: CommandCodeQuotaOptions): Map<string, Account> {
     }]));
   }
   const { activeJudges } = resolveJudgeConfig(options);
-  return new Map(activeJudges.filter(({ url }) => onHttpsHost(url, "commandcode.ai"))
-    .map(({ name, url, apiKey }) => [name, { baseUrl: url, key: async () => apiKey }]));
+  const judges = new Map(activeJudges.filter(({ url }) => onHttpsHost(url, "commandcode.ai")).map((judge) => [judge.name, judge]));
+  const accounts = new Map<string, Account>();
+  for (const [name, { url, apiKey }] of judges) accounts.set(name, { baseUrl: url, key: async () => apiKey });
+  if (!options.piAccounts) return accounts;
+  const stored = readJson(join(providerHome(options), ".config", "pi-commandcode", "credentials.json"))?.commandcode?.accounts;
+  if (!Array.isArray(stored)) return accounts;
+
+  // Match by key in memory only. Scheduler IDs and array order need not match judge names.
+  const enabled = new Map<string, string>();
+  for (const entry of stored) {
+    if (!Number.isSafeInteger(entry?.id) || entry.id <= 0) continue;
+    if (entry.disabled_cause != null && (typeof entry.disabled_cause !== "string" || entry.disabled_cause.trim())) continue;
+    const key = typeof entry.key === "string" ? entry.key.trim() : "";
+    if (!key || enabled.has(key)) continue;
+    const judge = [...judges.values()].find(({ apiKey }) => apiKey === key);
+    if (judge) enabled.set(key, judge.name);
+    else {
+      // A scheduler account can serve seats without being a Jev judge.
+      let name = `commandcode-account-${entry.id}`;
+      while (accounts.has(name)) name += "-pi";
+      accounts.set(name, { baseUrl: "https://api.commandcode.ai", key: async () => key });
+      enabled.set(key, name);
+    }
+  }
+  pools.set("commandcode", [...enabled.values()]);
+  return accounts;
 }
 
 const finite = (value: unknown): number | undefined => typeof value === "number" && Number.isFinite(value) ? value : undefined;
@@ -86,10 +113,11 @@ async function accountQuota(options: CommandCodeQuotaOptions, account: Account, 
 }
 
 export function createCommandCodeQuotaAdapter(options: CommandCodeQuotaOptions = {}): QuotaSourceAdapter {
-  const accounts = accountsOf(options);
-  const providers = [...accounts.keys()];
+  const accountPools = new Map<string, string[]>();
+  const accounts = accountsOf(options, accountPools);
+  const providers = [...new Set([...accounts.keys(), ...accountPools.keys()])];
   return {
-    id: "commandcode-usage", providers, standard: "provider-api",
+    id: "commandcode-usage", providers, accountPools, standard: "provider-api",
     async fetch(context) {
       const wanted = [...accounts].filter(([pool]) => !context || context.providers.includes(pool));
       return Object.fromEntries(await Promise.all(wanted.map(async ([pool, account]) => [pool, await accountQuota(options, account, context)])));

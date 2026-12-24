@@ -843,3 +843,59 @@ test("package ./advice export and a clean installed release directory without te
   assert.deepEqual(JSON.parse(pick.stdout), { index: 0 });
   assert.equal(existsSync(join(home, ".omp")), false);
 });
+
+test("CLI pick and quota use only enabled Pi Command Code accounts, even with a warm per-judge cache", async (t) => {
+  const home = fixtureDir(t);
+  const env = { HOME: home, XDG_STATE_HOME: home, JEV_CONFIG_PATH: join(home, "jev.json") };
+  const dir = join(home, ".config", "pi-commandcode");
+  mkdirSync(dir, { recursive: true });
+  const first = { id: 1, key: "fixture-first" };
+  const second = { id: 2, key: "fixture-second" };
+  const configure = (accounts: object[]) => writeFileSync(join(dir, "credentials.json"), JSON.stringify({ commandcode: { accounts } }));
+  writeFileSync(env.JEV_CONFIG_PATH, JSON.stringify({ judges: [first, second].map(({ id, key }) => ({
+    name: id === 1 ? "commandcode" : "commandcode-2", apiKey: key, model: "jev", url: "https://api.commandcode.ai/v1",
+  })) }));
+  const run = async (...args: string[]) => {
+    const out: string[] = [];
+    assert.equal(await runCli([...args, "--json"], { env, stdout: (s) => out.push(s), stderr: (s) => assert.fail(s) }), 0);
+    return JSON.parse(out.join(""));
+  };
+  const pick = (seat = emberSeat) => run("pick", "--brief", "Task", "--seats", JSON.stringify([seat]));
+  const spent = { index: null, reason: "quota_exhausted" };
+  const monthly = (remaining: number) => ({ fetchedAt: Date.now(), windows: [{ id: "monthly", remaining }] });
+  const cache = (a: number, b: number) => writeQuotaCache(home, { commandcode: monthly(a), "commandcode-2": monthly(b) });
+  cache(0.001, 0.492);
+  assert.deepEqual(await pick(), spent);
+  configure([{ ...second, disabled_cause: " " }, first, second]);
+  for (const seat of [emberSeat, flashSeat]) assert.deepEqual(await pick(seat), { index: 0 });
+  const quota = await run("quota", "--providers", "commandcode");
+  assert.equal(quota.commandcode.snapshot.windows[0].remaining, 0.492);
+  assert.equal(quota.commandcode.snapshot.accounts.length, 2);
+  configure([first, { ...second, disabled_cause: "paused" }]);
+  assert.deepEqual(await pick(), spent);
+  configure([first, second]);
+  cache(0, 0);
+  assert.deepEqual(await pick(), spent);
+  cache(0, 0.05);
+  assert.deepEqual(await pick(), spent);
+  cache(0.8, 0);
+  configure([{ ...first, disabled_cause: "paused" }, second]);
+  assert.deepEqual(await pick(), spent);
+  configure([]);
+  assert.deepEqual(await pick(), spent);
+
+  // A scheduler-only account must be refreshed even when the first judge is cached.
+  cache(0, 0.8);
+  configure([first, { ...second, disabled_cause: "paused" }, { id: 3, key: "fixture-third" }]);
+  const calls: string[] = [];
+  const fetchMock = mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    calls.push(new Headers(init?.headers).get("authorization") ?? "");
+    return Response.json(url.endsWith("/credits") ? { credits: { monthlyCredits: 10 } } : { totalMonthlyCredits: 10 });
+  });
+  t.after(() => fetchMock.mock.restore());
+  assert.deepEqual(await pick(), { index: 0 });
+  assert.deepEqual(calls, Array(3).fill("Bearer fixture-third"));
+  const refreshed = await run("quota", "--providers", "commandcode");
+  assert.equal(refreshed.commandcode.snapshot.windows[0].remaining, 0.5);
+  assert.ok(!JSON.stringify(refreshed).includes("fixture-"));
+});

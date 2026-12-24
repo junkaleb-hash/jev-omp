@@ -31,6 +31,8 @@ export type QuotaFetchResult = Record<string, QuotaSnapshot | QuotaFetchError | 
 export interface QuotaSourceAdapter {
   id: string;
   providers: readonly string[];
+  /** Logical pools backed by separately cached provider readings. */
+  accountPools?: ReadonlyMap<string, readonly string[]>;
   standard: "provider-api" | "provider-cli" | "http-headers" | "custom";
   fetch(context?: QuotaFetchContext): QuotaFetchResult | Promise<QuotaFetchResult>;
   clearCooldown?(provider: string): void;
