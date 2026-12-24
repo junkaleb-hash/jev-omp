@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { isAllowedModelSeat, stripThinkingSuffix } from "../jev-router/catalog.ts";
 import type { Env } from "../jev-router/config.ts";
 import { piFallbackPath, selectorList } from "../jev-router/configured-seats.ts";
 
@@ -32,12 +33,7 @@ export function isRateLimitError(errorMessage: string | undefined): boolean {
   return !!errorMessage && RATE_LIMIT_ERRORS.some((pattern) => pattern.test(errorMessage));
 }
 
-const THINKING_SUFFIX = /:(?:off|none|minimal|low|medium|high|xhigh|max|auto)$/i;
-
-/** Drops an OMP thinking suffix (`:high`, `:auto`) but keeps model tags such as Ollama's `qwen3:8b`. */
-export function stripThinkingSuffix(selector: string): string {
-  return selector.trim().replace(THINKING_SUFFIX, "");
-}
+export { stripThinkingSuffix };
 
 /**
  * The fallback refs configured for `currentRef`, or null when no key matches. An exact key beats the longest matching
@@ -58,7 +54,7 @@ export function resolveFallbackChain(chains: FallbackChains, currentRef: string)
   return [...new Set(chains[key].map((selector) => {
     const target = stripThinkingSuffix(selector);
     return target.endsWith("/*") ? target.slice(0, -1) + bareId : target;
-  }))];
+  }).filter(isAllowedModelSeat))];
 }
 
 export interface FallbackSettings {

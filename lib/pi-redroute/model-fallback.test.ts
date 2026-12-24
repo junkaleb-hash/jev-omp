@@ -191,3 +191,15 @@ test("a missing, broken, or unreadable .pi/redroute.json never throws and change
   assert.deepEqual(loadCwdOverrides(directory), {});
   assert.deepEqual(loadCwdOverrides(join(directory, "absent")), {});
 });
+
+test("GLM-5.4 fallback filters explicit and expanded wildcard targets without reopening an empty chain", () => {
+  const chains = {
+    "source/*": ["opencode-go/*", "CommandCode_2/zai-org/*:high", "zai-coding-cn/*"],
+    "source/exact": ["commandcode/zai-org/GLM-5.4:high", "opencode-go/glm-5.4-flash"],
+  };
+  assert.deepEqual(resolveFallbackChain(chains, "source/glm-5.4:max"), ["zai-coding-cn/glm-5.4"]);
+  assert.deepEqual(resolveFallbackChain(chains, "source/exact"), []);
+  assert.deepEqual(resolveFallbackChain(chains, "source/glm-5.3"), [
+    "opencode-go/glm-5.3", "CommandCode_2/zai-org/glm-5.3", "zai-coding-cn/glm-5.3",
+  ]);
+});

@@ -628,3 +628,25 @@ test("a NO_REPLY turn is never judged or relayed", async () => {
     assert.deepEqual(h.mock.refs(), [NEON, SOL], JSON.stringify(receipt));
   }
 });
+
+test("GLM-5.4 rate-limit fallback only calls and switches to the allowed Coding Plan seat", async () => {
+  const chain = ["commandcode/zai-org/GLM-5.4", "opencode-go/glm-5.4", "zai-coding-cn/glm-5.4"];
+  const h = setup({
+    available: chain, setModel: async () => true,
+    extension: { config: testConfig({ autoMode: true, fallbackChains: { [OPUS]: chain } }) },
+  });
+  await runTurn(h, RATE_LIMITED);
+  assert.deepEqual(h.mock.refs(), [chain[2]]);
+  assert.deepEqual(h.switched, [{ provider: "zai-coding-cn", id: "glm-5.4" }]);
+});
+
+test("GLM-5.4 session switching rejects a disabled model if the registry changes after completion", async () => {
+  const h = setup({ replies: { [SOL]: answerReply("sol") }, setModel: async () => true });
+  const find = h.ctx.modelRegistry.find;
+  h.ctx.modelRegistry.find = (provider, id) => h.mock.calls.length
+    ? { provider: "opencode-go", id: "glm-5.4" }
+    : find(provider, id);
+  await runTurn(h, RATE_LIMITED);
+  assert.deepEqual(h.mock.refs(), [SOL]);
+  assert.deepEqual(h.switched, []);
+});

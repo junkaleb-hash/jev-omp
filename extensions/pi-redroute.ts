@@ -1,8 +1,9 @@
+import { isAllowedModelSeat } from "../lib/jev-router/catalog.ts";
 import type { Env } from "../lib/jev-router/config.ts";
 import { judgeReceipt } from "../lib/jev-router/receipt-judge.ts";
 import type { ReceiptJudgeOptions, ReceiptVerdict } from "../lib/jev-router/receipt-judge.ts";
 import { collectRedactionSecrets, loadRedrouteConfig, sanitizeText, sanitizeTraceEntry } from "../lib/pi-redroute/config.ts";
-import { parseModelRef } from "../lib/pi-redroute/models.ts";
+import { formatModelRef, parseModelRef } from "../lib/pi-redroute/models.ts";
 import { renderResult, routeQuestion } from "../lib/pi-redroute/router.ts";
 import { createTurnTracker } from "../lib/pi-redroute/turn-state.ts";
 import type {
@@ -79,7 +80,7 @@ export function createRedrouteExtension(options: RedrouteExtensionOptions = {}):
       const ref = result.steps.at(-1)?.model;
       const parsed = ref ? parseModelRef(ref) : null;
       const model = parsed && ctx.modelRegistry.find(parsed.provider, parsed.modelId);
-      if (!pi.setModel || !model) return undefined;
+      if (!pi.setModel || !model || !isAllowedModelSeat(formatModelRef(model))) return undefined;
       return (await pi.setModel(model).catch(() => false)) ? ref : undefined;
     };
 

@@ -1,4 +1,4 @@
-import { normalizeSeat, validateSeat } from "./catalog.ts";
+import { isAllowedModelSeat, normalizeSeat, validateSeat } from "./catalog.ts";
 import { choiceOutcome } from "./classifier.ts";
 import type { ChoiceQuestion } from "./client.ts";
 import type { JevRouter } from "./router.ts";
@@ -8,6 +8,8 @@ import type { DegradedCode, NormalizedSeat, RouteRequest } from "./types.ts";
 export interface PickSeat {
   agent: string;
   model: string;
+  channel?: string;
+  quotaPool?: string;
   effort?: string | null;
 }
 
@@ -19,7 +21,7 @@ interface NoJudgement {
 
 /**
  * `index` is the 0-based position in the caller's list.
- * `quota_exhausted` means every listed seat is spent or cooling down, so the caller's first seat is not a way out.
+ * `quota_exhausted` means every listed seat is disabled, spent or cooling down, so the caller's first seat is not a way out.
  */
 export type SeatPick = { index: number } | { index: null; reason: "quota_exhausted" } | ({ index: null } & NoJudgement);
 
@@ -52,15 +54,16 @@ function toSeat(value: PickSeat, index: number, router: JevRouter): NormalizedSe
   const { agent, model, effort } = value;
   const trimmedEffort = effort?.trim();
   // An agent such as Cursor bills a bare `claude-*` model to its own plan, so the vendor's quota says nothing about it.
-  const quotaPool = SUBSCRIPTION_AGENTS.includes(agent) || model.includes("/") ? undefined : agent;
-  return normalizeSeat({ key: String(index), agent, model, quotaPool, efforts: trimmedEffort ? [trimmedEffort] : [] }, router.catalog);
+  const quotaPool = value.quotaPool ?? (SUBSCRIPTION_AGENTS.includes(agent) || model.includes("/") ? undefined : agent);
+  return normalizeSeat({ key: String(index), agent, model, channel: value.channel, quotaPool, efforts: trimmedEffort ? [trimmedEffort] : [] }, router.catalog);
 }
 
 /** Recommends one of the listed seats. It never adds a seat, changes one, or starts a worker. */
 export async function pickSeat(router: JevRouter, values: readonly PickSeat[], request: AdviceRequest): Promise<SeatPick> {
   if (!Array.isArray(values) || !values.length) throw new Error("At least one seat is required.");
   if (typeof request.brief !== "string") throw new Error("The task brief must be a string.");
-  const seats = values.map((value, index) => toSeat(value, index, router));
+  const seats = values.map((value, index) => toSeat(value, index, router)).filter(isAllowedModelSeat);
+  if (!seats.length) return { index: null, reason: "quota_exhausted" };
   const quotaSnapshots = await router.quotaStore.refresh(seats.map(({ quotaPool }) => quotaPool));
   const now = request.now ?? Date.now();
   const open = seats.filter((seat) => !seatExhaustion(
@@ -72,7 +75,7 @@ export async function pickSeat(router: JevRouter, values: readonly PickSeat[], r
     ...request, seats: open, quotaSnapshots, now, ledgerKey: "pick", seatFallbacks: {},
   }).catch(() => undefined);
   if (decision && !decision.degraded) return { index: Number(decision.seat.key) };
-  // Callers answer a missing judgement with their first seat. When that seat is spent, name the next open one instead.
+  // Callers retry their first seat on a missing judgement. Name the next open one if the first is unavailable.
   const first = Number(open[0].key);
   if (first > 0) return { index: first };
   return { index: null, reason: "no_judgement", detail: decision?.degradedReasons[0]?.code ?? "router_error" };

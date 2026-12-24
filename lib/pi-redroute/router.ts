@@ -1,3 +1,4 @@
+import { isAllowedModelSeat } from "../jev-router/catalog.ts";
 import { planFailoverHop, relayPolicy } from "../jev-router/failover-plan.ts";
 import type { FailoverPlan } from "../jev-router/failover-plan.ts";
 import { judgeReceipt } from "../jev-router/receipt-judge.ts";
@@ -103,7 +104,7 @@ export async function routeQuestion(ctx: PiCtx, question: string, options: Relay
   if (chain?.length === 0) return done("failed", "", "fallback_disabled");
   const cloud = chain?.filter((ref) => ref !== currentRef && !isLocalModelRef(ref, config.localChain))
     ?? resolveCloudCandidates(ctx, config, currentRef);
-  const locals = config.localChain.filter((ref) => ref !== currentRef);
+  const locals = config.localChain.filter((ref) => ref !== currentRef && isAllowedModelSeat(ref));
   const seat = (ref: string) => seatFor(ref, config.localChain);
   const policy = relayPolicy(cloud.map(seat), locals.map(seat));
   const tried: SeatSpec[] = [currentRef
@@ -151,6 +152,7 @@ export async function routeQuestion(ctx: PiCtx, question: string, options: Relay
   };
 
   const decomposeAndMerge = async (): Promise<RedrouteResult> => {
+    if (!isAllowedModelSeat(config.powerModel)) return done("failed", "", "refusal_exhausted");
     const decompose: RedrouteStep = { stage: "decompose", model: config.powerModel, verdict: "error", excerpt: "" };
     const raw = await call(decompose, DECOMP_SYS, question);
     const parsed = raw === null ? [] : parseJsonArray(raw);

@@ -1,4 +1,4 @@
-import { inferQuotaPool, modelLookupKey, normalizeSeat, validateSeat } from "./catalog.ts";
+import { inferQuotaPool, isAllowedModelSeat, modelLookupKey, normalizeSeat, validateSeat } from "./catalog.ts";
 import { isCoolingDown, primaryWindows, summarizeStanding } from "./quota/balance.ts";
 import type { QuotaPolicy, QuotaSnapshot } from "./quota/types.ts";
 import { DEFAULT_SEAT_FALLBACK_THRESHOLD } from "./types.ts";
@@ -47,10 +47,14 @@ export function seatExhaustion(
     : { exhausted: false, reason: null, remaining };
 }
 
+function allowedChain(config: FallbackConfig, seat: NormalizedSeat): SeatSpec[] {
+  return config.chains.get(seat.key)?.filter(isAllowedModelSeat) ?? [];
+}
+
 export function fallbackQuotaPools(seats: readonly NormalizedSeat[], config: FallbackConfig): string[] {
-  return seats.flatMap((seat) => {
-    const chain = config.chains.get(seat.key);
-    return chain ? [seat.quotaPool, ...chain.map(inferQuotaPool)] : [];
+  return seats.filter(isAllowedModelSeat).flatMap((seat) => {
+    const chain = allowedChain(config, seat);
+    return chain.length ? [seat.quotaPool, ...chain.map(inferQuotaPool)] : [];
   });
 }
 
@@ -72,12 +76,14 @@ function authorsAcrossChannels(
 }
 
 export function applySeatFallbacks(
-  seats: readonly NormalizedSeat[], context: FallbackContext, reserved: readonly NormalizedSeat[] = [],
+  candidates: readonly NormalizedSeat[], context: FallbackContext, reserved: readonly NormalizedSeat[] = [],
 ) {
-  const { config: { chains, threshold }, catalog, now, quota, quotaPolicy, request } = context;
+  const { config, catalog, now, quota, quotaPolicy, request } = context;
+  const { threshold } = config;
+  const seats = candidates.filter(isAllowedModelSeat);
   const standIns = new Map(seats.flatMap((seat) => {
-    const chain = chains.get(seat.key);
-    return chain ? [[seat, chain.map((spec) => normalizeSeat({ ...spec, efforts: spec.efforts ?? seat.efforts }, catalog))] as const] : [];
+    const chain = allowedChain(config, seat);
+    return chain.length ? [[seat, chain.map((spec) => normalizeSeat({ ...spec, efforts: spec.efforts ?? seat.efforts }, catalog))] as const] : [];
   }));
   const authorSeats = [...seats, ...reserved, ...[...standIns.values()].flat()];
   const waveAuthors = request.waveAuthors && authorsAcrossChannels(request.waveAuthors, authorSeats, [...standIns].flat(2));

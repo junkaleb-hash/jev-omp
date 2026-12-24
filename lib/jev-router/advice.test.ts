@@ -899,3 +899,43 @@ test("CLI pick and quota use only enabled Pi Command Code accounts, even with a 
   assert.equal(refreshed.commandcode.snapshot.windows[0].remaining, 0.5);
   assert.ok(!JSON.stringify(refreshed).includes("fixture-"));
 });
+
+test("GLM-5.4 pickSeat preserves indices and skips disabled pools even when classification degrades", async () => {
+  const coding = { agent: "pi", model: "zai-coding-cn/glm-5.4" };
+  for (const model of ["opencode-go/glm-5.4", "commandcode/zai-org/GLM-5.4"]) {
+    const read: string[] = [];
+    const asked: string[] = [];
+    const router = createJevRouter({
+      ...baseOptions, fetchImpl: judge({}, asked),
+      quotaAdapters: [meteredQuota({
+        "opencode-go": snapshot(1), commandcode: snapshot(1), "zai-coding-cn": snapshot(1), anthropic: snapshot(1),
+      }, read)],
+    });
+    const seats = [{ agent: "pi", model }, coding];
+    assert.deepEqual(await pickSeat(router, seats, { brief: "Task", now }), { index: 1 });
+    assert.deepEqual(read, ["zai-coding-cn"]);
+    assert.deepEqual(asked, []);
+    assert.deepEqual(await pickSeat(router, [...seats, opusSeat], { brief: "Task", now }), { index: 1 });
+    assert.deepEqual(asked, ["kind"]);
+  }
+});
+
+test("GLM-5.4 all-disabled picks never suggest a first-seat retry or refresh quota", async (t) => {
+  const seats = [
+    { agent: "pi", model: "opencode-go/glm-5.4" }, { agent: "pi", model: "commandcode/zai-org/GLM-5.4" },
+    { agent: "pi", model: "glm-5.4", quotaPool: "commandcode-2" }, { agent: "pi", model: "glm-5.4", channel: "opencode-go" },
+  ];
+  const router = createJevRouter({ judges: [], quotaAdapters: [] });
+  const refresh = mock.method(router.quotaStore, "refresh", async () => ({}));
+  t.after(() => refresh.mock.restore());
+  const none = { index: null, reason: "quota_exhausted" };
+  assert.deepEqual(await pickSeat(router, seats, { brief: "Task" }), none);
+  assert.deepEqual(await pickTierSeat(router, { complex: seats }, { brief: "Task", tier: "complex" }), { tier: "complex", ...none });
+  assert.equal(refresh.mock.callCount(), 0);
+  const out: string[] = [];
+  const code = await runCli(["pick", "--brief", "Task", "--seats", JSON.stringify(seats), "--json"], {
+    env: { HOME: fixtureDir(t) }, stdout: (text) => out.push(text), stderr: (text) => assert.fail(text),
+  });
+  assert.equal(code, 0);
+  assert.deepEqual(JSON.parse(out[0]), none);
+});

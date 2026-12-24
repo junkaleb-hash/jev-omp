@@ -293,3 +293,14 @@ test("judge-receipt envelopes accept the same seats and uncensored fields", asyn
   });
   assert.ok(!output[0].includes(privateBody));
 });
+
+test("GLM-5.4 CLI failover preserves channel and quota pool restrictions from worker profiles", async (t) => {
+  const coding = "pi:zai-coding-cn/glm-5.4";
+  const workers = [
+    { agent: "pi", model: "glm-5.4", quotaPool: "commandcode-2" },
+    { agent: "pi", model: "glm-5.4-flash", channel: "opencode-go" },
+    seat(coding),
+  ];
+  const env = home(t, { profiles: { profiles: [{ workers }] } });
+  assert.deepEqual((await plan(env, refusal(sol))).chain, [coding]);
+});

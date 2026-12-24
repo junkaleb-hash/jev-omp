@@ -53,10 +53,14 @@ export interface ProfileSeats {
 
 function profileSeat(value: unknown): SeatSpec | undefined {
   if (!isRecord(value)) return undefined;
-  const { agent, model, effort } = value;
+  const { agent, model, effort, channel, quotaPool } = value;
   if (typeof agent !== "string" || !agent.trim() || typeof model !== "string" || !model.trim()) return undefined;
   if (effort !== undefined && (typeof effort !== "string" || !effort.trim())) return undefined;
-  return { agent, model, ...(typeof effort === "string" && { efforts: [effort] }) };
+  return {
+    agent, model, ...(typeof effort === "string" && { efforts: [effort] }),
+    ...(typeof channel === "string" && channel.trim() && { channel }),
+    ...(typeof quotaPool === "string" && quotaPool.trim() && { quotaPool }),
+  };
 }
 
 function seatList(value: unknown): SeatSpec[] | undefined {

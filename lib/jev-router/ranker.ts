@@ -1,4 +1,4 @@
-import { catalogEntry, expectedCapability, inferModelFamily } from "./catalog.ts";
+import { catalogEntry, expectedCapability, inferModelFamily, requireAllowedSeats } from "./catalog.ts";
 import { MemoryLedger } from "./ledger.ts";
 import type { TurnLedger } from "./ledger.ts";
 import { DEFAULT_QUOTA_POLICY, summarizeStanding } from "./quota/balance.ts";
@@ -49,7 +49,7 @@ function filter(options: Filters & { kind?: string | null }, current: () => Cand
 
 function pipeline(options: RankOptions) {
   const { catalog, kind = null, probabilities, quotaSnapshots, quotaPolicy = DEFAULT_QUOTA_POLICY, now } = options;
-  const candidates = options.seats.map((seat): CandidateTrace => {
+  const candidates = requireAllowedSeats(options.seats).map((seat): CandidateTrace => {
     const entry = catalogEntry(catalog, seat.model);
     const snapshot = quotaSnapshots && Object.hasOwn(quotaSnapshots, seat.quotaPool) ? quotaSnapshots[seat.quotaPool] : undefined;
     return {
@@ -57,7 +57,6 @@ function pipeline(options: RankOptions) {
       quota: summarizeStanding(seat.quotaPool, seat.model, snapshot, quotaPolicy, now), eligible: true,
     };
   });
-  if (!candidates.length) throw new Error("At least one seat is required.");
   let active = candidates;
   const steps: RankStepTrace[] = [];
   const apply: Step = (name, suitable, detail) => {

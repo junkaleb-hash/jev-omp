@@ -1,4 +1,4 @@
-import { DEFAULT_CATALOG, inferVendor, normalizeSeat, seatKey } from "./catalog.ts";
+import { DEFAULT_CATALOG, inferVendor, isAllowedModelSeat, normalizeSeat, seatKey } from "./catalog.ts";
 import type { ReceiptVerdict } from "./receipt-judge.ts";
 import { mainTierSeats } from "./tier-policy.ts";
 import type { NormalizedSeat, ResolvedTierPolicy, SeatSpec } from "./types.ts";
@@ -45,7 +45,7 @@ export function planFailoverHop({ verdict, tried, policy, pureBackend, unavailab
   const excludeSeat = tried.map((seat) => typeof seat === "string" ? seat : seatKey(seat));
   const excluded = new Set([...excludeSeat, ...unavailable]);
   if (hop === 3) {
-    const remaining = policy.uncensored.filter(({ key }) => !excluded.has(key));
+    const remaining = policy.uncensored.filter((seat) => !excluded.has(seat.key) && isAllowedModelSeat(seat));
     if (!remaining.length) return { action: "stop", hop, reason: "no_uncensored_seat" };
     return { action: "failover_uncensored", hop, seat: remaining[0], chain: remaining.map(({ key }) => key) };
   }
@@ -62,7 +62,7 @@ export function planFailoverHop({ verdict, tried, policy, pureBackend, unavailab
   const order = pureBackend
     ? [policy.backendPrimary, policy.backendFallback, ...policy.primary]
     : [...policy.primary, policy.backendPrimary, policy.backendFallback];
-  const remaining = order.filter((seat): seat is NormalizedSeat => seat !== null && !excluded.has(seat.key));
+  const remaining = order.filter((seat): seat is NormalizedSeat => seat !== null && !excluded.has(seat.key) && isAllowedModelSeat(seat));
   const chain = [
     ...remaining.filter(({ vendor }) => !excludeVendor.has(vendor)),
     ...remaining.filter(({ vendor }) => excludeVendor.has(vendor)),

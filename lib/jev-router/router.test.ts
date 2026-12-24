@@ -216,3 +216,18 @@ test("an empty HOME can import the package and run the CLI without OMP", (t) => 
   assert.equal(JSON.parse(health.stdout).status, "degraded");
   assert.equal(existsSync(join(home, ".omp")), false);
 });
+
+test("GLM-5.4 policy applies before static, shadow and live routing, even when all seats are disabled", async () => {
+  const blocked = [{ agent: "pi", model: "opencode-go/glm-5.4" }, { agent: "pi", model: "commandcode-2/zai-org/GLM-5.4" }];
+  const coding = { agent: "pi", model: "zai-coding-cn/glm-5.4" };
+  const router = createJevRouter({ judges: [], quotaAdapters: [] });
+  for (const jevMode of ["on", "off", "shadow"] as const) {
+    const decision = await router.route({ ...request, jevMode, seats: [...blocked, coding] });
+    assert.equal(decision.seat.model, coding.model);
+    assert.deepEqual(decision.candidates.map(({ seat }) => seat.model), [coding.model]);
+    if (jevMode === "shadow") assert.equal(decision.shadowChoice?.seat.model, coding.model);
+    await assert.rejects(router.route({ ...request, jevMode, seats: blocked }), {
+      message: "GLM-5.4 is disabled on opencode-go; use zai-coding-cn/glm-5.4 (Coding Plan) instead.",
+    });
+  }
+});

@@ -1,4 +1,4 @@
-import { DEFAULT_CATALOG, mergeCatalog, normalizeSeat, validateSeat } from "./catalog.ts";
+import { DEFAULT_CATALOG, mergeCatalog, normalizeSeat, requireAllowedSeats, validateSeat } from "./catalog.ts";
 import { DEFAULT_CLASSIFICATION_POLICY, buildClassificationQuestions, choiceOutcome, pickEffortFromOutcome } from "./classifier.ts";
 import { ChainJudgeClient } from "./client.ts";
 import type { ChoiceQuestion, ClientOptions, JudgeCall, JudgeClient } from "./client.ts";
@@ -118,10 +118,10 @@ export class JevRouter {
 
   private async routeClassic(request: RouteRequest, config: FallbackConfig): Promise<RouteDecision> {
     if (!Array.isArray(request.seats) || !request.seats.length) throw new Error("At least one seat is required.");
-    const seats = request.seats.map((seat): NormalizedSeat => {
+    const seats = requireAllowedSeats(request.seats.map((seat): NormalizedSeat => {
       validateSeat(seat);
       return normalizeSeat(seat, this.catalog);
-    });
+    }));
     if (new Set(seats.map((seat) => seat.key)).size !== seats.length) throw new Error("Seat keys must be unique.");
     if (request.effort && !seats.some((seat) => seat.efforts.includes(request.effort!))) throw new Error("Requested effort is not allowed by any seat.");
     const jevMode = routeMode(request);

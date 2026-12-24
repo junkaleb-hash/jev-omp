@@ -1,4 +1,4 @@
-import { inferVendor, normalizeModelKey } from "../jev-router/catalog.ts";
+import { disallowedSeatError, inferVendor, isAllowedModelSeat, normalizeModelKey } from "../jev-router/catalog.ts";
 import { extractMessageText } from "./turn-state.ts";
 import type { PiCtx, PiModelLike, RedrouteConfig } from "./types.ts";
 
@@ -22,7 +22,7 @@ export const FLAGSHIP_MODEL_PRIORITY: readonly string[] = [
 
 export const DIRECT_PROVIDER_PRIORITY: readonly string[] = [
   "anthropic", "openai", "openai-codex", "google", "antigravity-cli", "antigravity",
-  "devin", "openrouter", "opencode-go", "commandcode",
+  "zai-coding-cn", "zai", "devin", "openrouter", "opencode-go", "commandcode",
 ];
 
 const rawFamilyKey = (modelId: string) => normalizeModelKey(modelId).replaceAll(".", "-");
@@ -98,7 +98,7 @@ function rankAvailable(models: readonly PiModelLike[], localChain: readonly stri
     if (typeof model?.provider !== "string" || typeof model.id !== "string") continue;
     const ref = formatModelRef(model);
     const rank = resolveFlagshipRank(model.id);
-    if (ref === currentRef || rank === null || isLocalModelRef(ref, localChain)) continue;
+    if (ref === currentRef || rank === null || !isAllowedModelSeat(ref) || isLocalModelRef(ref, localChain)) continue;
     ranked.push({
       ref, family: rank.family, version: rank.version, vendor: inferPiModelVendor(ref, localChain),
       provider: PROVIDER_RANK.get(model.provider.toLowerCase()) ?? DIRECT_PROVIDER_PRIORITY.length,
@@ -115,7 +115,8 @@ export function resolveCloudCandidates(ctx: Pick<PiCtx, "modelRegistry">, config
     ...refs.filter((ref) => inferPiModelVendor(ref, config.localChain) === currentVendor),
   ];
   if (config.cloudChain !== null) {
-    const refs = [...new Set(config.cloudChain)].filter((ref) => ref !== currentRef && !isLocalModelRef(ref, config.localChain));
+    const refs = [...new Set(config.cloudChain)].filter((ref) =>
+      ref !== currentRef && isAllowedModelSeat(ref) && !isLocalModelRef(ref, config.localChain));
     return crossVendorFirst(refs);
   }
   const available = ctx.modelRegistry.getAvailable?.() ?? [];
@@ -133,10 +134,14 @@ export async function callModel(
   userText: string,
   signal?: AbortSignal,
 ): Promise<string> {
+  const error = disallowedSeatError(ref);
+  if (error) throw new Error(error);
   const parsed = parseModelRef(ref);
   if (!parsed) throw new Error(`模型引用格式应为 provider/model: ${ref}`);
   const model = ctx.modelRegistry.find(parsed.provider, parsed.modelId);
   if (!model) throw new Error(`模型未找到或未启用: ${ref}`);
+  const resolvedError = disallowedSeatError(formatModelRef(model));
+  if (resolvedError) throw new Error(resolvedError);
   const reply = await ctx.modelRegistry.complete(
     model,
     { systemPrompt, messages: [{ role: "user", content: userText, timestamp: Date.now() }] },
