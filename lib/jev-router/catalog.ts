@@ -101,6 +101,33 @@ export function normalizeModelKey(model: string): string {
   return (model.split("/").at(-1) ?? model).toLowerCase().replace(/-(?:(?:low|medium|high|xhigh|max|ultra)(?:-fast)?|fast)$/, "");
 }
 
+/** Drops an OMP thinking suffix but keeps model tags such as Ollama's qwen3:8b. */
+export function stripThinkingSuffix(selector: string): string {
+  return selector.trim().replace(/:(?:off|none|minimal|low|medium|high|xhigh|max|auto)$/i, "");
+}
+
+/** A full Pi ref identifies its own provider. Bare models can carry the channel in seat metadata. */
+export function disallowedSeatError(seat: SeatSpec | string): string | undefined {
+  const model = stripThinkingSuffix(typeof seat === "string" ? seat : seat.model);
+  const key = normalizeModelKey(model);
+  if (key !== "glm-5.4" && !key.startsWith("glm-5.4-")) return;
+  const sources = model.includes("/") ? [model.split("/")[0]]
+    : typeof seat === "string" ? [] : [seat.agent, seat.channel, seat.quotaPool];
+  const provider = sources.find((source) => source && /^(?:opencode-go$|commandcode(?:$|[-_]))/i.test(source.trim()));
+  if (provider) return `GLM-5.4 is disabled on ${provider.trim()}; use zai-coding-cn/glm-5.4 (Coding Plan) instead.`;
+}
+
+export function isAllowedModelSeat(seat: SeatSpec | string): boolean {
+  return disallowedSeatError(seat) === undefined;
+}
+
+/** Routing and standalone ranking both promise a concrete seat. */
+export function requireAllowedSeats(seats: readonly NormalizedSeat[]): NormalizedSeat[] {
+  const allowed = seats.filter(isAllowedModelSeat);
+  if (!allowed.length) throw new Error(seats.length ? disallowedSeatError(seats[0]) : "At least one seat is required.");
+  return allowed;
+}
+
 export function modelLookupKey(model: string): string {
   const key = normalizeModelKey(model);
   return Object.hasOwn(LATEST_MODEL_ALIASES, key) ? LATEST_MODEL_ALIASES[key] : key;
@@ -125,6 +152,7 @@ export function inferQuotaPool(seat: SeatSpec): string {
   if (["antigravity", "antigravity-cli", "agy"].includes(seat.agent)) return "antigravity-cli";
   if (seat.agent === "codex") return "openai-codex";
   if (seat.agent === "claude") return "anthropic";
+  if (!prefix && ["zai-coding-cn", "zai"].includes(seat.agent)) return seat.agent;
   return prefix ?? inferVendor(seat);
 }
 
@@ -134,7 +162,8 @@ export function quotaPoolFamily(pool: string): string {
 
 export function inferBillingModel(seat: SeatSpec, entry?: ModelCatalogEntry): BillingModel {
   if (seat.billingModel) return seat.billingModel;
-  if (["anthropic", "openai-codex", "antigravity-cli", "opencode-go", "google-ai-ultra", "commandcode"].includes(quotaPoolFamily(inferQuotaPool(seat)))) return "subscription";
+  const pool = quotaPoolFamily(inferQuotaPool(seat));
+  if (["anthropic", "openai-codex", "antigravity-cli", "opencode-go", "google-ai-ultra", "commandcode", "zai-coding-cn", "zai"].includes(pool)) return "subscription";
   return entry?.billingModel ?? "payg";
 }
 

@@ -142,3 +142,25 @@ test("opus and sonnet aliases infer anthropic vendor during failover", () => {
     chain: [neon, "claude:sonnet"],
   });
 });
+
+test("GLM-5.4 disabled seats never enter cloud, backend or third-hop failover chains", () => {
+  const blocked = { agent: "pi", model: "commandcode-2/zai-org/GLM-5.4" };
+  const go = { agent: "opencode-go", model: "glm-5.4-flash" };
+  const coding = { agent: "pi", model: "zai-coding-cn/glm-5.4" };
+  const allowed = { agent: "pi", model: "opencode-go/glm-5.3" };
+  const mixed = parseTierPolicy({
+    mainTier: { primary: [blocked, coding], backendPrimary: go, backendFallback: blocked },
+    uncensoredFallback: [go, blocked, allowed],
+  }, DEFAULT_CATALOG);
+  const input = { ...refusal, policy: mixed, pureBackend: true };
+  for (const tried of [[sol], [sol, neon]]) {
+    const plan = planFailoverHop({ ...input, tried });
+    assert.ok(plan.action === "failover_cloud");
+    assert.deepEqual(plan.chain, [`pi:${coding.model}`]);
+    assert.equal(planFailoverHop({ ...input, tried, unavailable: plan.chain }).action, "stop");
+  }
+  const third = planFailoverHop({ ...input, tried: [sol, neon, opus] });
+  assert.ok(third.action === "failover_uncensored");
+  assert.equal(third.seat.model, allowed.model);
+  assert.deepEqual(third.chain, [`pi:${allowed.model}`]);
+});

@@ -386,3 +386,15 @@ test("renderResult shows the route, the answer or failure note, and a trace", as
   assert.match(text, /### 路由 trace\n- \[cloud#1\] google\/gemini-4-neon → deliverable ｜ \[answer\]/);
   assert.match(renderResult({ route: "failed", mode: "refusal", answer: "", steps: [] }), /（未得到回答）[\s\S]*（无）$/);
 });
+
+test("GLM-5.4 disabled local and power overrides cannot become relay hops", async () => {
+  const localChain = ["commandcode/zai-org/GLM-5.4"];
+  const powerModel = "opencode-go/glm-5.4";
+  const mock = createMockRegistry({ available: [...localChain, powerModel] });
+  const result = await routeQuestion(ctxFor(mock.registry), QUESTION, {
+    config: testConfig({ cloudChain: [], localChain, powerModel }), judgeOptions: createMarkerJudge(),
+  });
+  assert.equal(result.route, "failed");
+  assert.deepEqual(mock.refs(), []);
+  assert.deepEqual(result.steps, []);
+});

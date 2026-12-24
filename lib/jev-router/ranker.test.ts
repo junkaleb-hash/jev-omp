@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   DEFAULT_CATALOG, LATEST_MODEL_ALIASES, MemoryLedger, catalogEntry, expectedCapability, inferModelFamily, inferVendor, mergeCatalog,
-  modelLookupKey, normalizeModelKey, normalizeSeat, rankCandidates,
+  disallowedSeatError, isAllowedModelSeat, modelLookupKey, normalizeModelKey, normalizeSeat, rankCandidates,
 } from "./index.ts";
 import type { QuotaSnapshot, RankOptions, SeatSpec } from "./index.ts";
 import { seats } from "./test-fixtures.ts";
@@ -345,4 +345,39 @@ test("classic routing keeps high-remaining long-window leaders instead of trigge
     quotaSnapshots: { commandcode: monthly, "commandcode-2": quota(1) },
   });
   assert.equal(researchPick.candidates.find(({ seat }) => seat.key === "deepseek-1")?.quota.tier, "healthy");
+});
+
+test("GLM-5.4 standalone ranking never revives disabled seats through soft exclusions", () => {
+  const disabled = { agent: "pi", model: "opencode-go/glm-5.4" };
+  const coding = { agent: "pi", model: "zai-coding-cn/glm-5.4" };
+  assert.equal(rank([disabled, coding], { excludeSeat: "pi:zai-coding-cn/glm-5.4" }).picked.model, coding.model);
+  assert.throws(() => rank([disabled]), /zai-coding-cn\/glm-5\.4/);
+});
+
+test("GLM-5.4 catalog policy uses the provider first and recognizes bare seat sources", () => {
+  for (const model of [
+    "opencode-go/glm-5.4", "OpenCode-Go/GLM-5.4-high-fast", "commandcode/zai-org/GLM-5.4",
+    "commandcode-2/z-ai/glm-5.4-flash", "COMMANDCODE_alt/zai-org/GLM-5.4-preview",
+  ]) {
+    const seat = { agent: "zai", model, quotaPool: "zai-coding-cn" };
+    assert.equal(isAllowedModelSeat(seat), false, model);
+    assert.equal(disallowedSeatError(seat), `GLM-5.4 is disabled on ${model.split("/")[0]}; use zai-coding-cn/glm-5.4 (Coding Plan) instead.`);
+  }
+  for (const source of [{ agent: "COMMANDCODE" }, { quotaPool: "commandcode_3" }, { channel: "opencode-go" }]) {
+    assert.equal(isAllowedModelSeat({ agent: "pi", model: "glm-5.4", ...source }), false);
+  }
+  for (const model of [
+    "zai-coding-cn/glm-5.4", "zai/glm-5.4", "opencode-go/glm-5.3", "opencode-go/glm-5.3-flash",
+    "commandcode/zai-org/GLM-5.3", "commandcode/z-ai/glm-5.3-flash", "commandcode/deepseek/deepseek-v4.1-flash",
+    "commandcode/meta/muse-ember-1.1", "commandcoder/glm-5.4", "opencode-go/glm-5.40",
+  ]) assert.equal(isAllowedModelSeat({ agent: "commandcode", quotaPool: "opencode-go", model }), true, model);
+});
+
+test("GLM-5.4 Coding Plan seats use subscription billing", () => {
+  for (const provider of ["zai-coding-cn", "zai"]) {
+    const seat = normalizeSeat({ agent: "pi", model: `${provider}/glm-5.4` }, DEFAULT_CATALOG);
+    assert.equal(seat.billingModel, "subscription");
+    assert.equal(seat.quotaPool, provider);
+    assert.equal(normalizeSeat({ agent: provider, model: "glm-5.4" }, DEFAULT_CATALOG).billingModel, "subscription");
+  }
 });

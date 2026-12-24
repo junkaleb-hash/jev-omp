@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   DEFAULT_CATALOG, DEFAULT_QUOTA_POLICY, DEFAULT_SEAT_FALLBACK_THRESHOLD, QuotaStore,
-  createJevRouter, inferBillingModel, normalizeSeat, parseSeatFallbacks, routeTask, seatExhaustion, seatKey,
+  applySeatFallbacks, createJevRouter, fallbackQuotaPools, inferBillingModel, normalizeSeat, parseSeatFallbacks, routeTask, seatExhaustion, seatKey,
 } from "./index.ts";
 import { choice } from "./test-fixtures.ts";
 import type {
@@ -354,4 +354,21 @@ test("off and disabled live quota skip reads while shadow swaps only its live ch
 test("Ultra seats infer a subscription even when there is no catalog entry", () => {
   assert.equal(inferBillingModel(ultra), "subscription");
   assert.equal(inferBillingModel({ ...ultra, model: "unknown-provider/unknown-model" }), "payg");
+});
+
+test("GLM-5.4 seat fallback skips disabled stand-ins and their quota pools", async () => {
+  const coding = { agent: "pi", model: "zai-coding-cn/glm-5.4" };
+  const blocked = [{ agent: "pi", model: "opencode-go/glm-5.4" }, { agent: "pi", model: "commandcode_2/zai-org/GLM-5.4" }];
+  const seatFallbacks = { [neonKey]: [...blocked, coding] };
+  const decision = await routeTask({ ...request, seatFallbacks, quotaSnapshots: { [agyPool]: reading(0) } }, options());
+  assert.equal(decision.seat.model, coding.model);
+  assert.equal(decision.seatFallback?.to, seatKey(coding));
+  const primary = normalizeSeat(neon, DEFAULT_CATALOG);
+  const config = parseSeatFallbacks(seatFallbacks);
+  assert.deepEqual(fallbackQuotaPools([primary], config), [agyPool, "zai-coding-cn"]);
+  const direct = applySeatFallbacks([normalizeSeat(blocked[0], DEFAULT_CATALOG), primary], {
+    config: { ...config, chains: new Map(Object.entries(seatFallbacks)) }, catalog: DEFAULT_CATALOG,
+    quotaPolicy: DEFAULT_QUOTA_POLICY, quota: decision.quota, now, request,
+  });
+  assert.deepEqual(direct.seats.map(({ model }) => model), [coding.model]);
 });

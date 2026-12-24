@@ -268,3 +268,44 @@ test("the Bot allowlist keeps its order for every primary", () => {
   assert.deepEqual(walk(ember), [flash]);
   assert.deepEqual(walk(flash), [ember]);
 });
+
+test("GLM-5.4 discovery prefers Coding Plan, then zai, and excludes disabled providers even without either", () => {
+  const coding = "zai-coding-cn/glm-5.4";
+  const zai = "zai/glm-5.4";
+  const other = "openrouter/z-ai/glm-5.4";
+  const blocked = ["opencode-go/glm-5.4", "commandcode/zai-org/GLM-5.4", "CommandCode_2/z-ai/glm-5.4-high"];
+  const derive = (...refs: string[]) =>
+    resolveCloudCandidates(ctxFor(createMockRegistry({ available: [...blocked, ...refs] }).registry), testConfig(), OPUS);
+  assert.deepEqual(derive(), []);
+  assert.deepEqual(derive(other, zai), [zai]);
+  assert.deepEqual(derive(other, zai, coding), [coding]);
+  const allowed = [coding, "opencode-go/glm-5.3", "commandcode/z-ai/glm-5.3-flash"];
+  const config = testConfig({ cloudChain: [...blocked, "opencode-go/glm-5.4:high", ...allowed] });
+  assert.deepEqual(resolveCloudCandidates(ctxFor(createMockRegistry().registry), config, OPUS), allowed);
+});
+
+test("GLM-5.4 callModel rejects disabled refs before registry lookup or completion", async () => {
+  const blocked = ["opencode-go/glm-5.4", "commandcode/zai-org/GLM-5.4", "CommandCode-2/z-ai/GLM-5.4-flash"];
+  const allowed = ["zai-coding-cn/glm-5.4", "commandcode/zai-org/GLM-5.3"];
+  const mock = createMockRegistry({ available: [...blocked, ...allowed] });
+  const lookups: string[] = [];
+  const ctx = ctxFor({ ...mock.registry, find(provider, id) {
+    lookups.push(provider);
+    return mock.registry.find(provider, id);
+  } });
+  for (const ref of blocked) {
+    await assert.rejects(callModel(ctx, ref, "sys", "q"), {
+      message: `GLM-5.4 is disabled on ${ref.split("/")[0]}; use zai-coding-cn/glm-5.4 (Coding Plan) instead.`,
+    });
+  }
+  assert.deepEqual(lookups, []);
+  for (const ref of allowed) await callModel(ctx, ref, "sys", "q");
+  assert.deepEqual(mock.refs(), allowed);
+});
+
+test("GLM-5.4 callModel rechecks the model resolved by a registry alias", async () => {
+  const mock = createMockRegistry();
+  const ctx = ctxFor({ ...mock.registry, find: () => ({ provider: "commandcode-2", id: "zai-org/GLM-5.4" }) });
+  await assert.rejects(callModel(ctx, "alias/default", "sys", "q"), /disabled on commandcode-2/);
+  assert.deepEqual(mock.refs(), []);
+});
