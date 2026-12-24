@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { delay, readState, tryFileLock, waitForFileLock, writeState } from "../file-state.ts";
 import type { FileLock } from "../file-state.ts";
 import { resolveProviderSetting } from "./balance.ts";
+import { aggregateAccountSnapshots } from "./orca-accounts.ts";
 import { followingError, groupByAdapter, quotaError } from "./provider-io.ts";
 import { copyQuotaSnapshot, isQuotaSnapshot, measuredQuota } from "./types.ts";
 import type { QuotaCacheEntry, QuotaCacheFile, QuotaFetchError, QuotaFetchResult, QuotaSnapshot, QuotaSourceAdapter, QuotaWindow } from "./types.ts";
@@ -211,10 +212,37 @@ export class QuotaStore {
     }
   }
 
+  private poolEntry(provider: string): QuotaCacheEntry | undefined {
+    const adapter = this.adapterList(provider)[0];
+    const members = adapter?.accountPools?.get(provider);
+    if (!members) return this.data[provider];
+    const now = (this.options.now ?? Date.now)();
+    if (!members.length) {
+      return { adapterId: adapter.id, snapshot: { fetchedAt: now, windows: [{ id: "no-enabled-accounts", remaining: 0 }] } };
+    }
+    const snapshots: QuotaSnapshot[] = [];
+    // A missing reading is unknown, so the other accounts cannot prove exhaustion.
+    for (const member of members) {
+      const entry = this.data[member];
+      if (!entry?.snapshot || members.length === 1) return entry;
+      snapshots.push(entry.snapshot);
+    }
+    return { adapterId: adapter.id, snapshot: aggregateAccountSnapshots(provider, snapshots, undefined, now) };
+  }
+
   getEntries(providers?: readonly string[]): Record<string, QuotaCacheEntry> {
     this.load();
-    return Object.fromEntries((providers ?? Object.keys(this.data)).flatMap((provider) =>
-      this.data[provider] ? [[provider, structuredClone(this.data[provider])]] : []));
+    // Keep disk entries per account so a disabled member stops contributing immediately.
+    const names = new Set(providers ?? Object.keys(this.data));
+    if (!providers) {
+      for (const adapter of this.listAdapters()) {
+        for (const pool of adapter.accountPools?.keys() ?? []) names.add(pool);
+      }
+    }
+    return Object.fromEntries([...names].flatMap((provider) => {
+      const entry = this.poolEntry(provider);
+      return entry ? [[provider, structuredClone(entry)]] : [];
+    }));
   }
 
   getQuota(providers?: readonly string[]): Record<string, QuotaSnapshot> {
@@ -225,8 +253,9 @@ export class QuotaStore {
   async refresh(providers?: readonly string[], options: { force?: boolean } = {}): Promise<Record<string, QuotaSnapshot>> {
     const force = options.force === true;
     const selected = [...new Set(providers ?? this.listAdapters().flatMap((adapter) => [...adapter.providers]))];
-    await this.syncHeaderAdapters(selected);
-    const relevant = selected.filter((provider) => this.adapterList(provider).length > 0);
+    const accounts = [...new Set(selected.flatMap((provider) => this.adapterList(provider)[0]?.accountPools?.get(provider) ?? [provider]))];
+    await this.syncHeaderAdapters(accounts);
+    const relevant = accounts.filter((provider) => this.adapterList(provider).length > 0);
     const revision = this.revision;
     if (force) {
       const nonForced = new Set(relevant.flatMap((provider) => {

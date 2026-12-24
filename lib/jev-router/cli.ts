@@ -99,7 +99,7 @@ function cliRouter(env: Env, configPath: string | undefined) {
   const stateDir = join(env.XDG_STATE_HOME || join(env.HOME || homedir(), ".local", "state"), "jev");
   return createJevRouter({
     env, configPath, quotaStoreOptions: { cachePath: join(stateDir, "quota-accounts.json") },
-    defaultQuotaOptions: { orcaAccounts: true }, ledger: new FileLedger(join(stateDir, "turns.json")),
+    defaultQuotaOptions: { orcaAccounts: true, commandCode: { piAccounts: true } }, ledger: new FileLedger(join(stateDir, "turns.json")),
   });
 }
 
