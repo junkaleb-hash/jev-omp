@@ -15,7 +15,6 @@ export const seats: SeatSpec[] = [
   { key: "neon", agent: "antigravity", model: "gemini-4-neon", efforts: ["low", "medium", "high", "max"] },
 ];
 const efforts = ["low", "medium", "high", "xhigh"];
-/** A full tier policy for parser tests: Opus and Neon, Sol for pure backend work, a light tier, and two local seats. */
 export const POLICY: TierPolicy = {
   mainTier: {
     primary: [{ agent: "claude", model: "claude-opus-5-6", efforts }, { agent: "antigravity", model: "gemini-4-neon", efforts }],

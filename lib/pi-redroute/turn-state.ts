@@ -152,7 +152,7 @@ export function createTurnTracker() {
           taskSummary: (question ?? "").slice(0, 500),
           outcome: failed ? "failed" : "succeeded",
           toolCalls: state.run.toolCalls,
-          error: failed ? state.reply.error : undefined,
+          error: state.reply.error,
         },
       };
     },

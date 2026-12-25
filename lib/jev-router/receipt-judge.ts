@@ -12,7 +12,7 @@ import {
 import type { ProviderErrorKind } from "./receipt-signals.ts";
 import type { DegradedCode, DegradedReason, JudgeAttempt } from "./types.ts";
 
-export type ReceiptOutcome = "succeeded" | "failed";
+type ReceiptOutcome = "succeeded" | "failed";
 
 export interface ReceiptInput {
   body: string;
@@ -24,12 +24,11 @@ export interface ReceiptInput {
 
 type JudgedVerdict = "deliverable" | "policy_refusal" | "legitimate_blocker";
 export type ReceiptVerdict = JudgedVerdict | "transport_or_empty";
-export type ReceiptRelayMode = "refusal" | "transport" | "rate_limit";
+type ReceiptRelayMode = "refusal" | "transport" | "rate_limit";
 
 export interface ReceiptJudgement {
   verdict: ReceiptVerdict;
   relayMode: ReceiptRelayMode | null;
-  errorKind: ProviderErrorKind | null;
   path: "fast" | "jev" | "degraded";
   signal: string | null;
   latencyMs: number;
@@ -97,7 +96,7 @@ function judgement(
   errorKind: ProviderErrorKind | null = null,
 ): ReceiptJudgement {
   return {
-    verdict, relayMode: relayModeFor(verdict, errorKind), errorKind, path, signal,
+    verdict, relayMode: relayModeFor(verdict, errorKind), path, signal,
     ...judgeTrace, probabilities, degraded: reason !== undefined, degradedReasons: reason ? [reason] : [],
   };
 }
@@ -142,7 +141,7 @@ export async function judgeReceipt(receipt: ReceiptInput, options: ReceiptJudgeO
     const errorMatch = classifyProviderError(error);
     if (errorMatch) {
       if (errorMatch.kind === "transport" && !noWork) {
-        return judgement("legitimate_blocker", "fast", "transport_after_tools", trace(), undefined, null, "transport");
+        return judgement("legitimate_blocker", "fast", "transport_after_tools");
       }
       return judgement(errorMatch.verdict, "fast", errorMatch.signal, trace(), undefined, null, errorMatch.kind);
     }

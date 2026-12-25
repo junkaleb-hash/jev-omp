@@ -90,7 +90,6 @@ export function createRedrouteExtension(options: RedrouteExtensionOptions = {}):
       return (await pi.setModel(model).catch(() => false)) ? ref : undefined;
     };
 
-    /** Classifies the primary reply and maps relayable outcomes to their relay mode. */
     const classifyPrimary = async (snapshot: SettleSnapshot, ctx: PiCtx, config: RedrouteConfig): Promise<{ mode: RedrouteMode; verdict: ReceiptVerdict } | null> => {
       const result = await judgeReceipt(snapshot.receipt, {
         refusalThreshold: config.refusalThreshold, ...judgeOptions, ...(ctx.signal ? { signal: ctx.signal } : {}),

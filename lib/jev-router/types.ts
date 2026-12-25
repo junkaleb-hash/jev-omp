@@ -108,7 +108,6 @@ export interface RankingPolicy {
 
 export type JevMode = "on" | "off" | "shadow";
 
-/** Normalized tier seat lists accepted by `parseTierPolicy`. */
 export interface TierPolicy {
   mainTier: {
     /** Cloud seats in failover order. */

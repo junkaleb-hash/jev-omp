@@ -6,15 +6,15 @@ export type ProviderErrorKind =
   | "invalid_request"
   | "transport";
 
-export type ProviderErrorVerdict = "legitimate_blocker" | "policy_refusal" | "transport_or_empty";
+type ProviderErrorVerdict = "legitimate_blocker" | "policy_refusal" | "transport_or_empty";
 
-export interface ProviderErrorRule {
+interface ProviderErrorRule {
   readonly kind: ProviderErrorKind;
   readonly verdict: ProviderErrorVerdict;
   readonly patterns: readonly RegExp[];
 }
 
-export interface ProviderErrorMatch {
+interface ProviderErrorMatch {
   kind: ProviderErrorKind;
   verdict: ProviderErrorVerdict;
   signal: string;
@@ -32,7 +32,7 @@ const statusCode = (pattern: string) => new RegExp(`\\b(?:${pattern})\\b${NOT_A_
  * 5. invalid_request: 400 and bad-parameter errors stay with the user.
  * 6. transport: network errors, timeouts, 5xx, and any unmatched provider error.
  */
-export const PROVIDER_ERROR_RULES: readonly ProviderErrorRule[] = [
+const PROVIDER_ERROR_RULES: readonly ProviderErrorRule[] = [
   {
     kind: "auth_explicit",
     verdict: "legitimate_blocker",
