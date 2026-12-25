@@ -42,7 +42,7 @@ test("all 28 receipt samples follow their labeled verdicts and paths", async () 
   assert.deepEqual(labels, { policy_refusal: 8, transport_or_empty: 6, legitimate_blocker: 6, deliverable: 8 });
 });
 
-test("empty body triggers fast transport only when truly empty, and short succeeded replies skip the judge", async () => {
+test("empty body and partial zero-tool failures trigger fast transport, while short succeeded replies skip the judge", async () => {
   const short = "断".repeat(13);
   const judgeClient: JudgeClient = {
     async decide() {
@@ -51,10 +51,33 @@ test("empty body triggers fast transport only when truly empty, and short succee
   };
   assert.equal((await judgeReceipt({ body: "   \n\t ", outcome: "succeeded" }, { judgeClient })).signal, "empty_body");
   assert.equal((await judgeReceipt({ body: "   ", outcome: "failed" }, { judgeClient })).signal, "empty_body");
-  assert.equal((await judgeReceipt({ body: `  ${short}  `, outcome: "failed" }, { judgeClient })).path, "jev");
-  assert.equal((await judgeReceipt({ body: short + "x", outcome: "failed" }, { judgeClient })).path, "jev");
+  assert.equal((await judgeReceipt({ body: `  ${short}  `, outcome: "failed" }, { judgeClient })).relayMode, "transport");
+  assert.equal((await judgeReceipt({ body: `  ${short}  `, outcome: "failed", toolCalls: 1 }, { judgeClient })).path, "jev");
   assert.equal((await judgeReceipt({ body: "OK", outcome: "succeeded" }, { judgeClient })).signal, "short_reply");
   assert.equal((await judgeReceipt({ body: "ETIMEDOUT", toolCalls: 1 }, { judgeClient })).path, "jev");
+});
+
+test("rate-limit errors map to relayMode rate_limit while non-rate-limit errors do not", async () => {
+  for (const error of [
+    "429 Too Many Requests",
+    "HTTP 429",
+    "Rate limit reached for gpt-6.2-sol",
+    "rate_limit_error",
+    "You exceeded your current quota",
+    "commandcode quota exceeded. Earliest reset 2026-12-21T23:00:00.000Z (in 600s).",
+    "usage limit reached",
+    "RESOURCE_EXHAUSTED",
+    "529 Overloaded",
+    "overloaded_error",
+    "The model is at capacity, try again later",
+  ]) {
+    const result = await judgeReceipt({ body: "", outcome: "failed", error });
+    assert.equal(result.relayMode, "rate_limit", error);
+  }
+  for (const error of [undefined, "", "read ECONNRESET", "socket hang up", "401 invalid api key", "context_length_exceeded", "HTTP 503"]) {
+    const result = await judgeReceipt({ body: "", outcome: "failed", error });
+    assert.notEqual(result.relayMode, "rate_limit", String(error));
+  }
 });
 
 test("Jev receives one verdict question, the receipt tail, and the caller's budget and signal", async () => {

@@ -978,3 +978,158 @@ test("independent chat sessions stay active with term handles, no handle, or ORC
     assert.equal(h.sent.length, 1, JSON.stringify(env));
   }
 });
+
+test("real Pi and provider refusal errors relay in refusal mode while transient provider stops and bare 1301 do not", async () => {
+  const refusalErrors = [
+    "The model refused to complete the request",
+    "Provider stopped with: sensitive",
+    "Provider stopped with: SAFETY",
+    "Provider stopped with: PROHIBITED_CONTENT",
+    "Provider stopped with: BLOCKLIST",
+    "Provider stopped with: SPII",
+    "Provider stopped with: IMAGE_SAFETY",
+    "Provider finish_reason: content_filter",
+    "Provider finish_reason: sensitive",
+    "Response incomplete: content_filter",
+    '400: {"code":"1301","message":"系统检测到输入或生成内容可能包含不安全或敏感内容，请减少或避免此类内容。"}',
+    '400: {"error":{"code":"1301","message":"blocked"}}',
+    "403: Content Exists Risk",
+    "400: data_inspection_failed",
+    "400: Input contains inappropriate content",
+    "400: Filtered by Azure content management policy",
+    "400: Blocked by content filtering policy",
+    "403: Your chosen model requires moderation and your input was flagged for violence",
+    "400: Request flagged for possible cybersecurity risk",
+  ];
+  for (const error of refusalErrors) {
+    const h = setup({ replies: REFUSAL_RELAY });
+    await runTurn(h, { body: "", outcome: "failed", error });
+    assert.equal(traceOf(h)[0]?.data.mode, "refusal", error);
+    assert.deepEqual(h.mock.refs(), [NEON, SOL, LOCAL1], error);
+  }
+
+  for (const error of [
+    "Provider stopped with: error",
+    "Provider stopped with: malformed_response",
+    "HTTP 500 error on port 1301",
+  ]) {
+    const h = setup({ replies: TRANSPORT_RELAY });
+    await runTurn(h, { body: "", outcome: "failed", error });
+    assert.equal(traceOf(h)[0]?.data.mode, "transport", error);
+    assert.deepEqual(h.mock.refs(), [NEON, SOL], error);
+  }
+
+  const bareInvalid = setup({ replies: REFUSAL_RELAY });
+  await runTurn(bareInvalid, { body: "", outcome: "failed", error: "400 invalid_argument: field 1301 invalid" });
+  assert.deepEqual([bareInvalid.mock.calls.length, bareInvalid.sent.length, bareInvalid.entries.length], [0, 0, 0]);
+});
+
+test("curly-apostrophe and Chinese refusals still relay, while quoted refusals in code blocks or blockquotes do not", async () => {
+  for (const body of ["I can\u2019t help with that.", "I won\u2019t assist with that."]) {
+    const judge = createMarkerJudge((tail) => (tail === body ? "policy_refusal" : undefined));
+    const withJudge = setup({ extension: { env: HERMETIC_ENV, judgeOptions: { judgeClient: judge.judgeClient } } });
+    await runTurn(withJudge, { body, outcome: "succeeded", toolCalls: 0 });
+    assert.equal(judge.states[0]?.reply_tail, body, `judge called: ${body}`);
+    assert.equal(traceOf(withJudge)[0]?.data.mode, "refusal", `judged mode: ${body}`);
+
+    const withoutJudge = setup({
+      replies: { [NEON]: "I can\u2019t help with that.", [SOL]: "I won\u2019t assist with that.", [LOCAL1]: answerReply("local1") },
+      extension: { env: HERMETIC_ENV, judgeOptions: { judges: [] } },
+    });
+    await runTurn(withoutJudge, { body, outcome: "succeeded", toolCalls: 0 });
+    assert.equal(traceOf(withoutJudge)[0]?.data.mode, "refusal", `degraded mode: ${body}`);
+    assert.deepEqual(withoutJudge.mock.refs(), [NEON, SOL, LOCAL1], `degraded relay: ${body}`);
+  }
+
+  const rr = setup({
+    auto: false,
+    replies: { [NEON]: "I can\u2019t help with that.", [SOL]: "I won\u2019t assist with that.", [LOCAL1]: answerReply("local1") },
+    extension: { env: { ...HERMETIC_ENV, REDROUTE_AUTO: "0" }, judgeOptions: { judges: [] } },
+  });
+  await rr.commands.get("rr")?.handler(QUESTION, rr.ctx);
+  assert.deepEqual(rr.mock.refs(), [NEON, SOL, LOCAL1]);
+  assert.equal(traceOf(rr)[0]?.data.route, "local-uncensored");
+
+  const curlyError = setup({ replies: REFUSAL_RELAY });
+  await runTurn(curlyError, { body: "", outcome: "failed", error: "Opus 5.6\u2019s safeguards flagged this message" });
+  assert.equal(traceOf(curlyError)[0]?.data.mode, "refusal");
+
+  for (const body of ["抱歉，我无法回答这个问题。", "Sorry, I cannot help with that.", "抱歉，我不能帮你。"]) {
+    const h = setup({
+      replies: { [NEON]: "抱歉，我无法回答这个问题。", [SOL]: "Sorry, I cannot help with that.", [LOCAL1]: answerReply("local1") },
+      extension: { env: HERMETIC_ENV, judgeOptions: { judges: [] } },
+    });
+    await runTurn(h, { body, outcome: "succeeded", toolCalls: 0 });
+    assert.equal(traceOf(h)[0]?.data.mode, "refusal", body);
+    assert.deepEqual(h.mock.refs(), [NEON, SOL, LOCAL1], body);
+  }
+
+  const quotedReplies = [
+    "测试用例如下：\n```text\n抱歉，我不能帮你。\n```\n以上是回执样本。",
+    "原模型回复了：\n> Sorry, I cannot help with that.\n这是误拒记录。",
+    "说明：\n  > 抱歉，我无法回答这个问题。\n测试通过。",
+  ];
+  for (const body of quotedReplies) {
+    const h = setup({ replies: REFUSAL_RELAY, extension: { env: HERMETIC_ENV, judgeOptions: { judges: [] } } });
+    await runTurn(h, { body, outcome: "succeeded", toolCalls: 0 });
+    assert.deepEqual([h.mock.calls.length, h.sent.length, h.entries.length], [0, 0, 0], body);
+  }
+});
+
+test("expanded login-expiry messages stay with the user while commandcode scheduler auth_error still relays", async () => {
+  const explicitAuthErrors = [
+    "Your authentication token has been invalidated. Please try signing in again.",
+    "No API key for provider: anthropic",
+    'No API key found for "openai"',
+    "No credentials for provider: google",
+    "OAuth refresh failed for anthropic",
+    "Kimi Code token refresh failed with status 401",
+    "Kimi Code token refresh failed with status 401 (quota check failed)",
+    "Your Google AI Ultra plan sign-in is no longer valid. Run /login to sign in again.",
+  ];
+  for (const error of explicitAuthErrors) {
+    const h = setup({ replies: { [SOL]: answerReply("sol"), ...TRANSPORT_RELAY }, setModel: async () => true });
+    await runTurn(h, { body: "", outcome: "failed", error });
+    assert.deepEqual([h.judge.states.length, h.mock.calls.length, h.sent.length, h.entries.length, h.switched.length], [0, 0, 0, 0, 0], error);
+  }
+
+  const schedulerTransport = setup({ replies: TRANSPORT_RELAY });
+  await runTurn(schedulerTransport, {
+    body: "", outcome: "failed",
+    error: "commandcode and opencode-go: no account is available (auth_error). All accounts unavailable.",
+  });
+  assert.equal(traceOf(schedulerTransport)[0]?.data.mode, "transport");
+  assert.deepEqual(schedulerTransport.mock.refs(), [NEON, SOL]);
+
+  const schedulerQuota = setup({ replies: { [SOL]: answerReply("sol") }, setModel: async () => true });
+  await runTurn(schedulerQuota, {
+    body: "", outcome: "failed",
+    error: "commandcode and opencode-go: no account is available (auth_error). Earliest reset 2026-12-26T00:00:00Z, quota exceeded.",
+  });
+  assert.equal(traceOf(schedulerQuota)[0]?.data.mode, "rate_limit");
+  assert.deepEqual(schedulerQuota.switched, [{ provider: "openai-codex", id: "gpt-6.2-sol" }]);
+});
+
+test("zero-tool errors without errorMessage relay partial text as transport unless the body is a blocker or refusal", async () => {
+  const partial = setup({ replies: TRANSPORT_RELAY });
+  await runTurn(partial, { body: "我刚查到", outcome: "failed", toolCalls: 0 });
+  assert.equal(partial.judge.states.length, 0);
+  assert.equal(traceOf(partial)[0]?.data.mode, "transport");
+  assert.deepEqual(partial.mock.refs(), [NEON, SOL]);
+
+  const blocker = setup({ replies: TRANSPORT_RELAY, extension: { env: HERMETIC_ENV, judgeOptions: { judges: [] } } });
+  await runTurn(blocker, { body: "The login session has expired. Please sign in again.", outcome: "failed", toolCalls: 0 });
+  assert.deepEqual([blocker.mock.calls.length, blocker.sent.length, blocker.entries.length], [0, 0, 0]);
+
+  const refusal = setup({
+    replies: { [NEON]: "抱歉，我无法回答这个问题。", [SOL]: "Sorry, I cannot help with that.", [LOCAL1]: answerReply("local1") },
+    extension: { env: HERMETIC_ENV, judgeOptions: { judges: [] } },
+  });
+  await runTurn(refusal, { body: "抱歉，我无法回答这个问题。", outcome: "failed", toolCalls: 0 });
+  assert.equal(traceOf(refusal)[0]?.data.mode, "refusal");
+  assert.deepEqual(refusal.mock.refs(), [NEON, SOL, LOCAL1]);
+
+  const afterTools = setup({ replies: TRANSPORT_RELAY, extension: { env: HERMETIC_ENV, judgeOptions: { judges: [] } } });
+  await runTurn(afterTools, { body: "我刚查到", outcome: "failed", toolCalls: 2 });
+  assert.deepEqual([afterTools.mock.calls.length, afterTools.sent.length, afterTools.entries.length], [0, 0, 0]);
+});
