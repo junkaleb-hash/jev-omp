@@ -588,7 +588,7 @@ test("CLI pick supports JSON, text, --brief-file, --seats file, --timeout-ms, an
   const help = await run(["--help"]);
   assert.equal(help.code, 0);
   assert.match(help.out[0], /jev-route pick /);
-  assert.doesNotMatch(help.out[0], /jev-route (?:route|mode) /);
+  assert.doesNotMatch(help.out[0], /jev-route (?:route|mode|judge-receipt|failover-plan) /);
 
   // Mock fetch for live CLI calls.
   let kindReply: unknown = choice("frontend");
@@ -827,7 +827,14 @@ test("package ./advice export and a clean installed release directory without te
   const help = spawnSync(link, ["--help"], { env, encoding: "utf8" });
   assert.equal(help.status, 0, help.stderr);
   assert.match(help.stdout, /jev-route pick /);
-  assert.match(help.stdout, /jev-route failover-plan /);
+  assert.match(help.stdout, /jev-route health /);
+  assert.doesNotMatch(help.stdout, /jev-route (?:judge-receipt|failover-plan) /);
+
+  for (const removed of ["judge-receipt", "failover-plan"]) {
+    const unknown = spawnSync(link, [removed], { env, encoding: "utf8" });
+    assert.notEqual(unknown.status, 0, removed);
+    assert.match(unknown.stderr, /Unknown command/, removed);
+  }
 
   const tier = spawnSync(link, ["tier", "--brief", "Sort these notes", "--json"], { env, encoding: "utf8" });
   assert.equal(tier.status, 0, tier.stderr);

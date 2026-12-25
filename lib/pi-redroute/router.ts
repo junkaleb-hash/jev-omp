@@ -1,5 +1,5 @@
 import { isAllowedModelSeat } from "../jev-router/catalog.ts";
-import { planFailoverHop, relayPolicy } from "../jev-router/failover-plan.ts";
+import { planFailoverHop } from "../jev-router/failover-plan.ts";
 import type { FailoverPlan } from "../jev-router/failover-plan.ts";
 import { judgeReceipt } from "../jev-router/receipt-judge.ts";
 import type { ReceiptInput } from "../jev-router/receipt-judge.ts";
@@ -81,7 +81,7 @@ export async function routeQuestion(ctx: PiCtx, question: string, options: Relay
       throw new RelayAborted();
     }
     const receipt: ReceiptInput = {
-      body: text, role: "assistant", taskSummary: taskPrompt.slice(0, 500), outcome: "succeeded", exitCode: 0, toolCalls: 0, diffFiles: 0,
+      body: text, taskSummary: taskPrompt.slice(0, 500), outcome: "succeeded", toolCalls: 0,
     };
     const { verdict } = await judgeReceipt(receipt, judgeOptions);
     if (signal?.aborted) {
@@ -106,7 +106,7 @@ export async function routeQuestion(ctx: PiCtx, question: string, options: Relay
     ?? resolveCloudCandidates(ctx, config, currentRef);
   const locals = config.localChain.filter((ref) => ref !== currentRef && isAllowedModelSeat(ref));
   const seat = (ref: string) => seatFor(ref, config.localChain);
-  const policy = relayPolicy(cloud.map(seat), locals.map(seat));
+  const cloudSeats = cloud.map(seat);
   const tried: SeatSpec[] = [currentRef
     ? seat(currentRef)
     : { key: PRIMARY_PLACEHOLDER, agent: "pi", model: PRIMARY_PLACEHOLDER, vendor: PRIMARY_PLACEHOLDER }];
@@ -114,7 +114,9 @@ export async function routeQuestion(ctx: PiCtx, question: string, options: Relay
   const cloudAndLocal = async (): Promise<RedrouteResult | null> => {
     let cloudRefused = false;
     const allowLocalFallback = () => mode === "refusal" || cloudRefused;
-    const next = (): FailoverPlan => planFailoverHop({ verdict: allowLocalFallback() ? "policy_refusal" : "transport_or_empty", tried, policy });
+    const next = (): FailoverPlan => planFailoverHop({
+      verdict: allowLocalFallback() ? "policy_refusal" : "transport_or_empty", tried, cloud: cloudSeats,
+    });
     let plan = next();
     while (plan.action === "failover_cloud") {
       const ref = plan.chain[0];

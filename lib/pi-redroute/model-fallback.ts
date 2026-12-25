@@ -23,16 +23,6 @@ export const DEFAULT_FALLBACK_CHAINS: FallbackChains = {
   "openai-codex/*": [],
 };
 
-const RATE_LIMIT_ERRORS = [
-  /\b429\b/, /\b529\b/, /rate[ _-]?limit/i, /too many requests/i, /quota/i, /usage[ _-]?limit/i,
-  /resource[ _-]?exhausted/i, /overloaded/i, /\bcapacity\b/i,
-];
-
-/** A provider error that another account or model could serve: 429, quota, overload, or capacity. */
-export function isRateLimitError(errorMessage: string | undefined): boolean {
-  return !!errorMessage && RATE_LIMIT_ERRORS.some((pattern) => pattern.test(errorMessage));
-}
-
 export { stripThinkingSuffix };
 
 /**

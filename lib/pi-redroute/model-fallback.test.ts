@@ -6,7 +6,6 @@ import { test } from "node:test";
 import { DEFAULT_LOCAL_CHAIN, DEFAULT_POWER_MODEL, loadRedrouteConfig } from "./config.ts";
 import {
   DEFAULT_FALLBACK_CHAINS,
-  isRateLimitError,
   loadCwdOverrides,
   loadFallbackSettings,
   parseCwdOverrides,
@@ -15,17 +14,6 @@ import {
   stripThinkingSuffix,
 } from "./model-fallback.ts";
 import { cwdWith } from "./test-fixtures.ts";
-
-test("rate-limit errors are recognized without matching ordinary transport or auth failures", () => {
-  for (const error of [
-    "429 Too Many Requests", "HTTP 429", "Rate limit reached for gpt-6.2-sol", "rate_limit_error", "You exceeded your current quota",
-    "commandcode quota exceeded. Earliest reset 2026-12-21T23:00:00.000Z (in 600s).", "usage limit reached", "RESOURCE_EXHAUSTED",
-    "529 Overloaded", "overloaded_error", "The model is at capacity, try again later",
-  ]) assert.equal(isRateLimitError(error), true, error);
-  for (const error of [undefined, "", "read ECONNRESET", "socket hang up", "401 invalid api key", "context_length_exceeded", "HTTP 503"]) {
-    assert.equal(isRateLimitError(error), false, String(error));
-  }
-});
 
 test("thinking suffixes are stripped but model tags stay", () => {
   assert.equal(stripThinkingSuffix(" openai-codex/gpt-6.3-astra:high "), "openai-codex/gpt-6.3-astra");

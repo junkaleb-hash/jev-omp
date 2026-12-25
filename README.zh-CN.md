@@ -5,26 +5,23 @@
 [English](README.md) · [日本語](README.ja.md) · **中文**
 
 [![TypeSafe Jev](https://img.shields.io/badge/classifier-jev--1.14.0-059669?style=flat-square&labelColor=27272A)](https://typesafe.ai)
-[![Tests](https://img.shields.io/badge/tests-316_passing-0284C7?style=flat-square&labelColor=27272A)](package.json)
+[![Tests](https://img.shields.io/badge/tests-346_passing-0284C7?style=flat-square&labelColor=27272A)](package.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-B45309?style=flat-square&labelColor=27272A)](LICENSE)
 
-[配置](#配置) · [挑席位](#挑席位pick-与-tier) · [接力](#接力judge-receipt-与-failover-plan) · [Pi Redroute](#pi-redroute) · [额度](#额度与健康检查)
+[配置](#配置) · [挑席位](#挑席位pick-与-tier) · [Pi Redroute](#pi-redroute) · [额度](#额度与健康检查)
 
 </div>
 
 ---
 
-`jev-route` 是一个小 CLI，用 [**TypeSafe 的 Jev**](https://typesafe.ai) System One 分类器对任务或 Worker 的回执做封闭选择题。它为 Orca Worker 做两件事，只给建议，Worker 由你启动。
+`jev-route` 是一个小 CLI，用 [**TypeSafe 的 Jev**](https://typesafe.ai) System One 分类器对任务大意做封闭选择题。它只负责挑席位（`pick`、`tier`）和读额度（`quota`、`health`），Worker 由调用方自己启动。
 
-- **席位建议：** `pick` 从你传入的列表里挑一个席位，同时看任务大意和每个账号的额度。
-- **接力：** `judge-receipt` 分清拒答、429 或断流、真卡点；`failover-plan` 给出下一跳。
-
-`extensions/pi-redroute.ts` 把同一套接力带进 Pi 会话，遇 429 时热切换模型。
+`extensions/pi-redroute.ts` 为独立 Pi 聊天会话提供自动拒答、限流、断链接力，以及手工 `/rr` 命令和 `redroute` 工具。
 
 > [!TIP]
 > Jev 约一秒给出带校准概率的选择题答案，每次约 **$0.00008**，不产生输出 token。
 
-早先的 OMP 扩展（`jev-subagent-router`、`jev-context`）和 `route`、`mode` 命令已下线，可在 git 历史中找到。
+早先的 OMP 扩展（`jev-subagent-router`、`jev-context`）以及 `route`、`mode`、`judge-receipt`、`failover-plan` 命令已下线，可在 git 历史中找到。
 
 ## 配置
 
@@ -41,13 +38,13 @@ jev-route health
 | `apiKey` | 来源 |
 | :--- | :--- |
 | `"${COMMANDCODE_API_KEY}"` | 环境变量。 |
-| `"!security find-generic-password -s commandcode -w"` | 一条 shell 命令的输出，与 Pi 的写法相同。每个进程只读一次；命令失败视为缺少密钥。 |
+| `"!security find-generic-password -s commandcode -w"` | 一条 shell 命令的输出，与 Pi 的写法相同。每个进程只读一次。命令失败视为缺少密钥。 |
 
 没有配置文件时，由 `COMMANDCODE_API_KEY`、`TYPESAFE_API_KEY`，或 `JEV_URL` 加 `JEV_API_KEY` 配置判官。
 
 ## 挑席位：`pick` 与 `tier`
 
-`pick` 从你的列表里推荐一个席位。`tier` 判断直派 Worker 只读（`explore`）还是要改东西（`complex`）。两者都不读配置、不启动 Worker。
+`pick` 从你的列表里推荐一个席位。`tier` 判断直派 Worker 只读（`explore`）还是要改东西（`complex`）。两者都不读配置，也不启动 Worker。
 
 ```sh
 jev-route pick --brief "Add CSV export to the settings page" --json --seats '[
@@ -64,49 +61,48 @@ jev-route pick --brief "Find where quota adapters are registered" --json --tiers
 
 | 输出 | 调用方怎么做 |
 | :--- | :--- |
-| `{"index":1}` | 用这个席位。序号从 0 起，按你传入的顺序。 |
+| `{"index":1}` | 用这个席位。序号从 0 起，按传入顺序计数。 |
 | `{"index":null,"reason":"quota_exhausted"}` | 停下并报告。列出的席位全部耗尽或在冷却。 |
-| `{"index":null,"reason":"no_judgement","detail":"timeout"}` | 用你的第一个席位。 |
+| `{"index":null,"reason":"no_judgement","detail":"timeout"}` | 用第一个席位。 |
 | `{"tier":"explore","index":1}` 等 `pick --tiers` 的结果 | 同上，范围限于该层列表。遇 `quota_exhausted` 停下报告，不换层。 |
 | `{"tier":null,"index":null,"reason":"no_judgement","detail":"..."}` | 没判出层。自己选一层，再带 `--tier` 调用 `pick`。 |
-| `tier` 输出的 `{"tier":"explore","reason":"..."}` | 用只读席位；是 `complex` 就用改东西的席位。`unknown` 表示自己定。 |
+| `tier` 输出的 `{"tier":"explore","reason":"..."}` | 用只读席位。是 `complex` 就用改东西的席位。`unknown` 表示自己定。 |
 | 命令不存在，或非 0 退出 | 视为没有判断。 |
 
-- **顺序：** 没有判断时第一个席位胜出，除非已知它额度耗尽，此时 `pick` 返回下一个可用席位。
-- **重试：** 席位启动失败就把它去掉，用同一列表剩下的部分再调用 `pick`。新序号对应缩短后的列表。
-- **分层：** `--tiers` 替代 `--seats`。`--tier <名>` 在该层内挑。不带它时判官先判 `explore` 还是 `complex`，所以两层都要给，等待最长可达两倍 `--timeout-ms`。
-- **隐私：** 任务大意会发给判官服务商，先去掉密钥和隐私数据。席位不会发出。
-
-## 接力：`judge-receipt` 与 `failover-plan`
-
-`judge-receipt` 把 Worker 的回执判为 `deliverable`、`policy_refusal`、`transport_or_empty` 或 `legitimate_blocker`。`failover-plan` 拿已有判定给出下一跳：最多两跳云端，跳过试过的席位，第 2 跳再避开试过的厂商；仅拒答还有一跳无审查本地模型。
-
-```sh
-jev-route failover-plan --verdict policy_refusal --tried pi:commandcode/meta/muse-ember-1.1 --json
-# {"action":"failover_cloud","hop":1,...,"chain":["pi:commandcode/deepseek/deepseek-v4.1-flash"],
-#  "seatSource":{"cloud":"profile","profile":{"profile":"daily","list":"explore"},"uncensored":"default"}}
-echo '{"receipt":{"body":"...","error":"HTTP 429"},"tried":[{"agent":"claude","model":"opus"}]}' | jev-route judge-receipt
-```
-
-席位取自第一个给出席位的来源，JSON 输出里的 `seatSource` 写明用的是哪个：
-
-| 跳 | 来源（按顺序） |
-| :--- | :--- |
-| 云端（1–2） | `--seats` → `--tier-policy` → `~/.config/orca-worker-profile/profiles.json`（`JEV_PROFILES_PATH`）的第一套配置：含第一个已试席位的那一层，否则 `complex`；单层配置用 `workers`。都没有时 `cloud` 为 `none`，云端跳以 `no_cloud_seat` 停下，不凭空编出内置席位。 |
-| 无审查（3） | `--uncensored` → tier policy 的 `uncensoredFallback` → `~/.config/jev/pi-fallback.json` 的 `localChain` → 两个内置本地席位。 |
-
-`--input <path|->` 接收 `{ "verdict", "tried", "seats"?, "tierPolicy"?, "uncensored"?, "unavailable"?, "pureBackend"? }`，命令行参数逐项覆盖其中字段。`--tried` 是 JSON 数组或逗号分隔的席位键（`agent:model`）。`--seats`、`--tier-policy`、`--uncensored` 接受内联 JSON 或文件。`judge-receipt` 的信封（`{ "receipt", "tried", ... }`）接受同样字段，返回判定和 `nextHop`。
+- **顺序。** 没有判断时第一个席位胜出，除非已知它额度耗尽，此时 `pick` 返回下一个可用席位。
+- **重试。** 席位启动失败就把它去掉，用同一列表剩下的部分再调用 `pick`。新序号对应缩短后的列表。
+- **分层。** `--tiers` 替代 `--seats`。`--tier <名>` 在该层内挑。不带它时判官先判 `explore` 还是 `complex`，所以两层都要给，等待最长可达两倍 `--timeout-ms`。
+- **隐私。** 任务大意会发给判官服务商，先去掉密钥和隐私数据。席位不会发出。
 
 ## Pi Redroute
 
-`extensions/pi-redroute.ts` 默认开启；`REDROUTE_AUTO=0` 或 `"modelFallback": false` 关闭。在 Pi 自身重试、Command Code 调度器轮换账号之后，它处理落定的回复：
+`extensions/pi-redroute.ts` 在独立 Pi 聊天窗里默认开启。设置 `REDROUTE_AUTO=0` 或 `"modelFallback": false` 只关闭自动接力，`/rr` 和 `redroute` 工具仍保留。
 
-- **429、额度、过载或容量错误：** 不调用判官。按该模型的 `fallbackChains` 条目接力提问，再把会话切到答出的云端模型。没有条目的模型最多两跳云端。`[]` 表示不回退。限流永不落到本地模型。
-- **拒答：** 两跳其他厂商的云端，然后本地无审查链，最后拆解再汇总。
+### 受管工人里自动让位
 
-回复恰好是 `NO_REPLY` 时，表示 Orca Bot 主动静默，不判定也不接力。
+只要 `ORCA_TERMINAL_HANDLE` 以 `structworker_` 开头，扩展什么都不注册，不挂 settle 钩子，也不注册 `redroute` 工具和 `/rr`。这条规则优先于 `REDROUTE_AUTO` 和所有配置文件，把换模型完全交给外层派工方。`term_` 句柄、没有该变量，或只有 `ORCA_STRUCTURED_SESSION=1` 的会话都属于独立聊天窗，行为照旧。
 
-`PI_FALLBACK_CONFIG` 或 `~/.config/jev/pi-fallback.json` 替换内置链。内置链覆盖 `commandcode/meta/muse-ember-1.1` 和 `commandcode/deepseek/deepseek-v4.1-flash`（都接到 `opencode-go/deepseek-v4.1-flash`），以及 Claude 和 GLM 模型。键支持 `provider/model` 或前缀通配符（`provider/prefix*` / `provider/*`），目标模型使用完整的 Pi `provider/model` ID，`:high` 等思考后缀会被忽略。`/rr <问题>` 和 `redroute` 工具按需走拒答路径。
+### 哪些情况会接力
+
+在 Pi 自身重试、Command Code 调度器轮换账号之后，扩展按结构化的回复状态和报错决定是否接力：
+
+- **429、额度、余额、计费限额、过载或容量错误（`429`、`529`、`402`、quota、insufficient credits/balance/funds、余额不足、billing、out of budget、key/daily/weekly/monthly/plan/spend limit、过载）。** 不调判官。按该模型的 `fallbackChains` 接力提问，再把会话热切到答出的云端模型。没有条目的模型最多两跳云端。`[]` 表示不回退。限流永不落到本地模型。
+- **拒答。** 包含正常结束里的拒答（包括 `"I can't help with that."`、`"抱歉，我不能帮你。"` 这类短拒答，先走 Jev 判官，无判官时走降级短语）以及服务商拒答报错（`safeguards flagged`、`model_refusal_no_fallback`、`content/usage policy`）。最多两跳其他厂商云端，再走 `localChain`，最后由 `powerModel` 拆解汇总。
+- **断链和真正为空的回复（仅 0 工具调用）。** 0 工具调用时的 `ECONNRESET`、超时、`5xx`、未知服务商报错，或 0 工具调用且正文真为空的 `stop` 回复。最多两跳云端，除非云端跳本身拒答，否则不切本地模型。
+
+### 哪些情况不会接力
+
+- **正常短回复。** 正常结束且不足 40 字节、不含拒答或阻塞线索的正文（如 `"OK"`、`"好的"`、`"收到"`、`"Done."`、`"42"`）直接放行，不接力也不调判官。
+- **正文里提到报错词。** 正常结束的正文里出现 `429`、`rate limit`、`timed out`、`ETIMEDOUT`，不当作断线证据。
+- **关闭 Pi 自带重试时，动过工具后的断链。** 仅在关闭 Pi 自带重试时，本轮调用过工具之后再断网或空失败，才直接不接力也不调判官。Pi 默认开启自带重试，每次重试会作为新的一次运行把工具计数清零，重试用尽后仍断线会照常接力。用过工具后遇到额度/限流或明确拒答，一律照旧接力。
+- **登录、权限或参数错误。** 明说密钥或登录失效（invalid api key、token expired、not logged in、未登录、登录失效），裸 `401`/`403`、forbidden、permission denied，以及 `400`、`invalid_argument`、`invalid_request` 不接力，原报错留给用户。
+- **主动静默。** 正常结束且正文恰好是 `NO_REPLY` 时，不判定也不接力。
+
+一条报错同时命中多类时，按 6 级顺序表判定：明说登录或密钥失效优先，其次拒答，其次额度与限流，其次裸 `401`/`403` 与权限不足，其次参数错，最后断链。比如带 `quota` 提示的 `Invalid API key` 仍按密钥失效处理不接力，`403 insufficient_quota` 或 `403 Key limit exceeded` 走限流接力并热切，`403 content policy` 或带 `safeguards flagged` 的 `400` 走拒答接力。
+
+### 配置
+
+`PI_FALLBACK_CONFIG` 或 `~/.config/jev/pi-fallback.json` 替换内置链。内置链覆盖 `commandcode/meta/muse-ember-1.1` 和 `commandcode/deepseek/deepseek-v4.1-flash`（都接到 `opencode-go/deepseek-v4.1-flash`），以及 Claude 和 GLM 模型。键支持 `provider/model` 或前缀通配符（`provider/prefix*` 或 `provider/*`），目标模型使用完整的 Pi `provider/model` ID，`:high` 等思考后缀会被忽略。`/rr <问题>` 和 `redroute` 工具按需走拒答路径。
 
 ```json
 {
@@ -133,7 +129,7 @@ echo '{"receipt":{"body":"...","error":"HTTP 429"},"tried":[{"agent":"claude","m
 }
 ```
 
-`cloudChain`（或 `REDROUTE_CLOUD`）是白名单，对拒答、429 和断链一视同仁。最多试其中两个模型，其他厂商优先，全局 `fallbackChains` 不再生效；只有同一份 `.pi/redroute.json` 里的 `fallbackChains` 还能把 429 引到别处。`[]` 关闭云端接力，省略或写 `null` 则沿用注册表自动发现。`powerModel` 不受它约束：即使不在 `cloudChain` 里，拆解汇总也会用它。
+`cloudChain`（或 `REDROUTE_CLOUD`）是白名单，对拒答、429 和断链一视同仁。最多试其中两个模型，其他厂商优先，全局 `fallbackChains` 不再生效。只有同一份 `.pi/redroute.json` 里的 `fallbackChains` 还能把 429 引到别处。`[]` 关闭云端接力，省略或写 `null` 则沿用注册表自动发现。`powerModel` 不受它约束，即使不在 `cloudChain` 里，拆解汇总也会用它。
 
 ## 额度与健康检查
 
@@ -141,7 +137,7 @@ echo '{"receipt":{"body":"...","error":"HTTP 429"},"tried":[{"agent":"claude","m
 
 | 服务商 | 来源 |
 | :--- | :--- |
-| Anthropic、OpenAI Codex、Antigravity | 先读 `orca account list --json` 里的全部账号；再用 Claude 的 OAuth 凭据、Codex app server 或 `agy -p /usage`。 |
+| Anthropic、OpenAI Codex、Antigravity | 先读 `orca account list --json` 里的全部账号。再用 Claude 的 OAuth 凭据、Codex app server 或 `agy -p /usage`。 |
 | Command Code | Jev 配置里每个 Command Code 判官的额度。 |
 | OpenCode Go | `OPENCODE_API_KEY`、OpenCode 的 `auth.json`，或 Pi `models.json` 中的 `opencode-go` 密钥。 |
 
@@ -158,12 +154,12 @@ bun test
 npm run test:node
 ```
 
-两者各跑 **316 个测试**，零网络调用，使用临时 home 目录，覆盖判官配置与密钥命令、假判官下的 `pick` 和 `tier`、额度适配器与共用缓存、回执判定、接力计划及其席位来源，以及 Pi 扩展的 429 与拒答路径。
+两者各跑 **346 个测试**，零网络调用，使用临时 home 目录。测试覆盖判官配置与密钥命令、假判官下的 `pick` 和 `tier`、额度适配器与共用缓存，以及 Pi redroute 扩展的 settle 判定、报错优先级、受管工人让位、429、断链与拒答路径。
 
 ## 致谢
 
 - **[TypeSafe](https://typesafe.ai)** 打造了 Jev 和 System One API，让亚秒级、不到一分钱的任务路由成为现实。
-- **[Lauren Tan](https://github.com/poteto)**：她在 [pstack](https://github.com/cursor/plugins/tree/main/pstack) 中按角色分工的工作流，是我做按任务选模型的起因。
+- **[Lauren Tan](https://github.com/poteto)** 在 [pstack](https://github.com/cursor/plugins/tree/main/pstack) 中按角色分工的工作流，是按任务选模型的起因。
 
 ---
 
