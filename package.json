@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Standalone Jev seat advice, failover planning, and quota reading, plus the Pi redroute extension.",
+  "description": "Standalone Jev seat advice and quota reading, plus the Pi redroute extension.",
   "license": "MIT",
   "scripts": {
     "test": "bun test",

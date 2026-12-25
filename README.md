@@ -5,26 +5,23 @@
 **English** · [日本語](README.ja.md) · [中文](README.zh-CN.md)
 
 [![TypeSafe Jev](https://img.shields.io/badge/classifier-jev--1.14.0-059669?style=flat-square&labelColor=27272A)](https://typesafe.ai)
-[![Tests](https://img.shields.io/badge/tests-316_passing-0284C7?style=flat-square&labelColor=27272A)](package.json)
+[![Tests](https://img.shields.io/badge/tests-341_passing-0284C7?style=flat-square&labelColor=27272A)](package.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-B45309?style=flat-square&labelColor=27272A)](LICENSE)
 
-[Setup](#setup) · [Pick a Seat](#pick-a-seat-pick-and-tier) · [Failover](#failover-judge-receipt-and-failover-plan) · [Pi Redroute](#pi-redroute) · [Quota](#quota-and-health)
+[Setup](#setup) · [Pick a seat](#pick-a-seat-pick-and-tier) · [Pi redroute](#pi-redroute) · [Quota](#quota-and-health)
 
 </div>
 
 ---
 
-`jev-route` is a small CLI that asks [**TypeSafe's Jev**](https://typesafe.ai) System One classifier closed questions about a task or a worker's reply. It does two jobs for Orca workers, and it only advises: you launch the worker.
+`jev-route` is a small CLI that asks [**TypeSafe's Jev**](https://typesafe.ai) System One classifier closed questions about a task brief. It advises on Orca worker seat selection (`pick` and `tier`) and reads account quota (`quota` and `health`). You launch the worker yourself.
 
-- **Seat advice:** `pick` chooses one seat from the list you pass, weighing the brief and every account's quota.
-- **Failover:** `judge-receipt` tells a refusal, a 429 or dropped stream, and a real blocker apart; `failover-plan` names the next hop.
-
-`extensions/pi-redroute.ts` brings the same failover into a Pi session, and hot-switches the model on a 429.
+`extensions/pi-redroute.ts` adds automatic refusal, rate-limit, and disconnect relay to standalone Pi sessions, plus the `/rr` command and `redroute` tool.
 
 > [!TIP]
 > Jev answers multiple-choice questions with calibrated probabilities in about a second, for roughly **$0.00008 per call** with zero output tokens.
 
-The earlier OMP extensions (`jev-subagent-router`, `jev-context`) and the `route` and `mode` commands were retired; they remain in the git history.
+The earlier OMP extensions (`jev-subagent-router`, `jev-context`) and the `route`, `mode`, `judge-receipt`, and `failover-plan` commands were retired. They remain in git history.
 
 ## Setup
 
@@ -41,13 +38,13 @@ Judges live in `~/.config/jev/config.json` (`JEV_CONFIG_PATH`). An `apiKey` neve
 | `apiKey` | Read from |
 | :--- | :--- |
 | `"${COMMANDCODE_API_KEY}"` | The environment. |
-| `"!security find-generic-password -s commandcode -w"` | The output of a shell command, as in Pi. The key is read once per process; a failing command counts as a missing key. |
+| `"!security find-generic-password -s commandcode -w"` | The output of a shell command, as in Pi. The key is read once per process. A failing command counts as a missing key. |
 
 Without a config file, `COMMANDCODE_API_KEY`, `TYPESAFE_API_KEY`, or `JEV_URL` with `JEV_API_KEY` configure the judges.
 
-## Pick a Seat: `pick` and `tier`
+## Pick a seat: `pick` and `tier`
 
-`pick` recommends one seat from your list. `tier` says whether a direct worker only reads (`explore`) or also changes things (`complex`). Neither reads a profile or starts a worker.
+`pick` recommends one seat from your list. `tier` says whether a direct worker only reads (`explore`) or also changes files (`complex`). Neither reads a profile or starts a worker.
 
 ```sh
 jev-route pick --brief "Add CSV export to the settings page" --json --seats '[
@@ -69,44 +66,42 @@ jev-route pick --brief "Find where quota adapters are registered" --json --tiers
 | `{"index":null,"reason":"no_judgement","detail":"timeout"}` | Use your first seat. |
 | `{"tier":"explore","index":1}` and other `pick --tiers` results | Same as the rows above, within that tier's list. On `quota_exhausted`, stop and report instead of switching tiers. |
 | `{"tier":null,"index":null,"reason":"no_judgement","detail":"..."}` | No tier was judged. Choose one and call `pick` again with `--tier`. |
-| `{"tier":"explore","reason":"..."}` from `tier` | Use your read-only seats, or with `complex`, your seats for work that changes things. `unknown` means decide yourself. |
+| `{"tier":"explore","reason":"..."}` from `tier` | Use your read-only seats, or with `complex`, your seats for work that changes files. `unknown` means decide yourself. |
 | Command missing, or a non-zero exit | Treat it as no judgement. |
 
-- **Order:** without a judgement, the first seat wins unless its quota is known to be spent. `pick` then returns the next open seat.
-- **Retries:** if a seat fails at launch, remove it and call `pick` again with the rest of the same list. The new index refers to the shorter list.
-- **Tiers:** `--tiers` replaces `--seats`. `--tier <name>` picks inside that tier. Without it, the judge first chooses `explore` or `complex`, so both lists must be present and the wait can reach twice `--timeout-ms`.
-- **Privacy:** the brief goes to your judge provider, so remove secrets and private data first. Seats are not sent.
+- **Order.** Without a judgement, the first seat wins unless its quota is spent. `pick` then returns the next open seat.
+- **Retries.** If a seat fails at launch, remove it and call `pick` again with the rest of the list. The new index refers to the shorter list.
+- **Tiers.** `--tiers` replaces `--seats`. `--tier <name>` picks inside that tier. Without it, the judge first chooses `explore` or `complex`, so both lists must be present and the wait can reach twice `--timeout-ms`.
+- **Privacy.** The brief goes to your judge provider, so remove secrets and private data first. Seats are not sent.
 
-## Failover: `judge-receipt` and `failover-plan`
+## Pi redroute
 
-`judge-receipt` judges a worker's reply as `deliverable`, `policy_refusal`, `transport_or_empty`, or `legitimate_blocker`. `failover-plan` takes a verdict and returns the next hop: up to two cloud hops that skip tried seats and, on hop 2, tried vendors, then one uncensored hop for refusals only.
+`extensions/pi-redroute.ts` is on by default in standalone Pi chat sessions. Set `REDROUTE_AUTO=0` or `"modelFallback": false` to turn automatic settle relay off while keeping `/rr` and the `redroute` tool.
 
-```sh
-jev-route failover-plan --verdict policy_refusal --tried pi:commandcode/meta/muse-ember-1.1 --json
-# {"action":"failover_cloud","hop":1,...,"chain":["pi:commandcode/deepseek/deepseek-v4.1-flash"],
-#  "seatSource":{"cloud":"profile","profile":{"profile":"daily","list":"explore"},"uncensored":"default"}}
-echo '{"receipt":{"body":"...","error":"HTTP 429"},"tried":[{"agent":"claude","model":"opus"}]}' | jev-route judge-receipt
-```
+### Managed Orca workers yield automatically
 
-Seats come from the first source that names any, and `seatSource` in the JSON output says which:
+When `ORCA_TERMINAL_HANDLE` starts with `structworker_`, the extension registers nothing (no settle hook, no `redroute` tool, and no `/rr` command). This overrides `REDROUTE_AUTO` and every config file so the dispatcher handles model switches outside Pi. Sessions with a `term_` handle, no handle, or `ORCA_STRUCTURED_SESSION=1` alone are standalone chat sessions and keep full behavior.
 
-| Hop | Sources, in order |
-| :--- | :--- |
-| Cloud (1–2) | `--seats` → `--tier-policy` → the first profile in `~/.config/orca-worker-profile/profiles.json` (`JEV_PROFILES_PATH`): the tier holding the first tried seat, else `complex`, or its `workers` list. With none, `cloud` is `none` and a cloud hop stops with `no_cloud_seat`; no built-in seats are made up. |
-| Uncensored (3) | `--uncensored` → the tier policy's `uncensoredFallback` → `localChain` in `~/.config/jev/pi-fallback.json` → the two built-in local seats. |
+### What triggers a relay
 
-`--input <path|->` takes `{ "verdict", "tried", "seats"?, "tierPolicy"?, "uncensored"?, "unavailable"?, "pureBackend"? }`; flags override its fields one by one. `--tried` is a JSON array or a comma list of seat keys (`agent:model`). `--seats`, `--tier-policy`, and `--uncensored` take inline JSON or a file. A `judge-receipt` envelope (`{ "receipt", "tried", ... }`) accepts the same fields and returns the judgement with `nextHop`.
+After Pi's own retries and Command Code account rotation finish, the extension inspects the settled reply and error metadata:
 
-## Pi Redroute
+- **Rate limits, quota, and overload errors (`429`, `529`, quota, overload, capacity).** Skip the judge, relay through the model's `fallbackChains` entry (or up to two derived cloud hops if unmatched), and switch the session to the cloud model that answered. `[]` turns fallback off for that model. Rate limits never reach a local model.
+- **Refusals.** Both refusal replies on `stop` (including short refusals such as `"I can't help with that."` or `"抱歉，我不能帮你。"`, judged by Jev or by degraded refusal phrases when no judge is configured) and refusal errors (`safeguards flagged`, `model_refusal_no_fallback`, content or usage policy). Relays across up to two cloud hops on other vendors, then `localChain`, then decompose-and-merge through `powerModel`.
+- **Disconnects and truly empty replies.** Provider transport errors (`ECONNRESET`, timeouts, `5xx`, or unknown provider errors) or a truly empty `stop` reply with zero tool calls. Relays across up to two cloud hops and never reaches a local model unless a cloud hop refuses.
 
-`extensions/pi-redroute.ts` is on by default; `REDROUTE_AUTO=0` or `"modelFallback": false` turns it off. After Pi's own retries, and after the Command Code scheduler has rotated accounts, it acts on the settled reply:
+### What never triggers a relay
 
-- **429, quota, overload, or capacity error:** no judge call. It relays the question through the model's `fallbackChains` entry, then switches the session to the cloud model that answered. A model without an entry gets up to two cloud hops. `[]` means no fallback. Rate limits never reach a local model.
-- **Refusal:** two cloud hops on other vendors, then the local uncensored chain, then a decompose-and-merge pass.
+- **Short normal replies.** Succeeded `stop` replies under 40 UTF-8 bytes without refusal or blocker cues (such as `"OK"`, `"好的"`, `"收到"`, `"Done."`, or `"42"`) skip the judge and stay as is.
+- **Normal replies mentioning error words.** Reply text on `stop` is never treated as disconnect evidence, even when it mentions `429`, `rate limit`, `timed out`, or `ETIMEDOUT`.
+- **Auth, permission, and bad-request errors.** Provider errors with `401`, `403`, invalid API key, expired token, not logged in, `400`, `invalid_argument`, or `invalid_request` stay with the user without relaying.
+- **Chosen silence.** A succeeded reply that is exactly `NO_REPLY` is neither judged nor relayed.
 
-A reply that is exactly `NO_REPLY` is an Orca Bot choosing silence; it is neither judged nor relayed.
+When one error message matches multiple categories, one ordered rule table decides: auth and permission first, then refusal, then rate limit, then invalid request, then transport. For example, a `401` error that mentions quota stays an auth error and does not relay, while a `400` error that mentions `safeguards flagged` relays as a refusal.
 
-`PI_FALLBACK_CONFIG` or `~/.config/jev/pi-fallback.json` replaces the built-in chains, which cover `commandcode/meta/muse-ember-1.1` and `commandcode/deepseek/deepseek-v4.1-flash` (both to `opencode-go/deepseek-v4.1-flash`) and the Claude and GLM models. Keys are `provider/model` or prefix wildcards (`provider/prefix*` / `provider/*`), while target models use full Pi `provider/model` IDs; thinking suffixes such as `:high` are ignored. `/rr <question>` and the `redroute` tool run the refusal path on demand.
+### Configuration
+
+`PI_FALLBACK_CONFIG` or `~/.config/jev/pi-fallback.json` replaces the built-in chains, which cover `commandcode/meta/muse-ember-1.1` and `commandcode/deepseek/deepseek-v4.1-flash` (both to `opencode-go/deepseek-v4.1-flash`) and the Claude and GLM models. Keys are `provider/model` or prefix wildcards (`provider/prefix*` or `provider/*`), while targets use full Pi `provider/model` IDs. Thinking suffixes such as `:high` are ignored. `/rr <question>` and the `redroute` tool run the refusal path on demand.
 
 ```json
 {
@@ -122,7 +117,7 @@ A reply that is exactly `NO_REPLY` is an Orca Bot choosing silence; it is neithe
 
 ### Per-directory overrides
 
-`<cwd>/.pi/redroute.json` overrides the global file for sessions in that directory, such as one Bot's home. Every field is optional: `cloudChain`, `localChain`, `powerModel`, `modelFallback`, `fallbackChains`, `refusalThreshold`. Each field resolves on its own: `REDROUTE_*` environment variables, then this file, then `pi-fallback.json`, then the built-in defaults. Malformed fields, or a malformed file, are ignored.
+`<cwd>/.pi/redroute.json` overrides the global file for sessions in that directory, such as one Bot's home. Every field is optional: `cloudChain`, `localChain`, `powerModel`, `modelFallback`, `fallbackChains`, and `refusalThreshold`. Each field resolves on its own: `REDROUTE_*` environment variables, then this file, then `pi-fallback.json`, then built-in defaults. Malformed fields or a malformed file are ignored.
 
 ```json
 {
@@ -133,23 +128,23 @@ A reply that is exactly `NO_REPLY` is an Orca Bot choosing silence; it is neithe
 }
 ```
 
-`cloudChain` (or `REDROUTE_CLOUD`) is an allowlist for refusals, 429s, and disconnects alike. At most two of its models are tried, other vendors first, and the global `fallbackChains` no longer apply; only `fallbackChains` in the same `.pi/redroute.json` can still route a 429 elsewhere. `[]` turns cloud hops off, and omitting it or using `null` keeps registry discovery. `powerModel` is separate: it runs the decompose-and-merge pass even when it is not in `cloudChain`.
+`cloudChain` (or `REDROUTE_CLOUD`) is an allowlist for refusals, 429s, and disconnects alike. At most two of its models are tried, other vendors first, and global `fallbackChains` no longer apply. Only `fallbackChains` in the same `.pi/redroute.json` can still route a 429 elsewhere. `[]` turns cloud hops off, and omitting it or using `null` keeps registry discovery. `powerModel` is separate and runs decompose-and-merge even when it is not in `cloudChain`.
 
-## Quota and Health
+## Quota and health
 
 `pick`, `quota`, and `health` read quota the same way and share one cache, `~/.local/state/jev/quota-accounts.json` (`XDG_STATE_HOME`), so `jev-route quota` shows what `pick` sees.
 
 | Provider | Read from |
 | :--- | :--- |
-| Anthropic, OpenAI Codex, Antigravity | Every account in `orca account list --json` first; then Claude's OAuth credentials, the Codex app server, or `agy -p /usage`. |
+| Anthropic, OpenAI Codex, Antigravity | Every account in `orca account list --json` first. Then Claude's OAuth credentials, the Codex app server, or `agy -p /usage`. |
 | Command Code | The credits of each Command Code judge in your Jev config. |
 | OpenCode Go | `OPENCODE_API_KEY`, OpenCode's `auth.json`, or the `opencode-go` key in Pi's `models.json`. |
 
 `jev-route quota --refresh` reads again now. The first read can take over ten seconds. A seat whose quota cannot be read counts as available.
 
-## Release Layout
+## Release layout
 
-`npm pack` builds the deployable set from `files` in `package.json`: `bin/jev-route.mjs`, `lib/jev-router/`, `lib/pi-redroute/`, and `extensions/pi-redroute.ts`, without tests. Unpack it, link `bin/jev-route.mjs` as `jev-route`, and link `extensions/pi-redroute.ts` into `~/.pi/agent/extensions/`. Pi resolves the relative imports through the symlink.
+`npm pack` builds the deployable set from `files` in `package.json`: `bin/jev-route.mjs`, `lib/jev-router/`, `lib/pi-redroute/`, and `extensions/pi-redroute.ts`, without tests. Unpack it, link `bin/jev-route.mjs` as `jev-route`, and link `extensions/pi-redroute.ts` into `~/.pi/agent/extensions/`. Pi resolves relative imports through the symlink.
 
 ## Testing
 
@@ -158,12 +153,12 @@ bun test
 npm run test:node
 ```
 
-Both run **316 tests** with zero network calls and a throwaway home directory, covering judge config and key commands, fake-judge `pick` and `tier` advice, quota adapters and the shared cache, receipt judging, failover plans and their seat sources, and the Pi extension's 429 and refusal paths.
+Both run **341 tests** with zero network calls and a throwaway home directory. They cover judge config and key commands, fake-judge `pick` and `tier` advice, quota adapters and the shared cache, and the Pi redroute extension's settle classification, error precedence, managed-worker yield, 429, transport, and refusal paths.
 
-## Thank You
+## Thank you
 
 - **[TypeSafe](https://typesafe.ai)** built Jev and the System One API, which make sub-second, sub-cent task routing practical.
-- **[Lauren Tan](https://github.com/poteto)**: her role-based workflow in [pstack](https://github.com/cursor/plugins/tree/main/pstack) is why I built per-task model routing.
+- **[Lauren Tan](https://github.com/poteto)** created the role-based workflow in [pstack](https://github.com/cursor/plugins/tree/main/pstack) that motivated per-task model routing.
 
 ---
 

@@ -5,26 +5,23 @@
 [English](README.md) · **日本語** · [中文](README.zh-CN.md)
 
 [![TypeSafe Jev](https://img.shields.io/badge/classifier-jev--1.14.0-059669?style=flat-square&labelColor=27272A)](https://typesafe.ai)
-[![Tests](https://img.shields.io/badge/tests-316_passing-0284C7?style=flat-square&labelColor=27272A)](package.json)
+[![Tests](https://img.shields.io/badge/tests-341_passing-0284C7?style=flat-square&labelColor=27272A)](package.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-B45309?style=flat-square&labelColor=27272A)](LICENSE)
 
-[セットアップ](#セットアップ) · [席の選択](#席の選択pick-と-tier) · [フェイルオーバー](#フェイルオーバーjudge-receipt-と-failover-plan) · [Pi Redroute](#pi-redroute) · [クォータ](#クォータとヘルスチェック)
+[セットアップ](#セットアップ) · [席の選択](#席の選択pick-と-tier) · [Pi Redroute](#pi-redroute) · [クォータ](#クォータとヘルスチェック)
 
 </div>
 
 ---
 
-`jev-route` は、[**TypeSafe の Jev**](https://typesafe.ai) System One 分類器にタスクや Worker の返答について選択式の質問をする小さな CLI です。Orca Worker のために二つの仕事をしますが、助言だけで、Worker を起動するのはあなたです。
+`jev-route` は、[**TypeSafe の Jev**](https://typesafe.ai) System One 分類器にタスクの概要について選択式の質問をする小さな CLI です。Orca Worker の席選び（`pick` と `tier`）と残枠読み取り（`quota` と `health`）だけを担当し、Worker を起動するのは呼び出し側です。
 
-- **席の助言：** `pick` は渡されたリストから席を一つ選びます。タスクの概要と各アカウントの残枠を見ます。
-- **フェイルオーバー：** `judge-receipt` は拒否、429 や切断、本当のブロッカーを見分け、`failover-plan` は次のホップを示します。
-
-`extensions/pi-redroute.ts` は同じフェイルオーバーを Pi セッションに持ち込み、429 ではモデルをその場で切り替えます。
+`extensions/pi-redroute.ts` は独立した Pi チャットセッションに自動フォールバック（拒否、レート制限、切断）と手動の `/rr` コマンド、`redroute` ツールを追加します。
 
 > [!TIP]
 > Jev は選択式の質問に約 1 秒で較正済みの確率付きで答えます。1 回約 **$0.00008**、出力トークンはゼロです。
 
-以前の OMP 拡張（`jev-subagent-router`、`jev-context`）と `route`、`mode` コマンドは廃止しました。git の履歴に残っています。
+以前の OMP 拡張（`jev-subagent-router`、`jev-context`）と `route`、`mode`、`judge-receipt`、`failover-plan` コマンドは廃止しました。git の履歴に残っています。
 
 ## セットアップ
 
@@ -72,41 +69,39 @@ jev-route pick --brief "Find where quota adapters are registered" --json --tiers
 | `tier` が返す `{"tier":"explore","reason":"..."}` | 読むだけの席を使います。`complex` なら変更用の席です。`unknown` は自分で決めます。 |
 | コマンドがない、または終了コードが 0 以外 | 判断なしとして扱います。 |
 
-- **順序：** 判断がなければ最初の席が選ばれます。ただし枠切れと分かっている場合、`pick` は次に空いている席を返します。
-- **再試行：** 起動に失敗した席は外し、同じリストの残りで `pick` を呼び直します。新しい番号は短くなったリストを指します。
-- **層：** `--tiers` は `--seats` の代わりです。`--tier <名前>` はその層の中で選びます。付けない場合はジャッジがまず `explore` か `complex` を選ぶので両方の層が必要で、待ち時間は最大で `--timeout-ms` の 2 倍になります。
-- **プライバシー：** 概要はジャッジの提供元に送られるので、秘密情報や個人データは先に除いてください。席は送られません。
-
-## フェイルオーバー：`judge-receipt` と `failover-plan`
-
-`judge-receipt` は Worker の返答を `deliverable`、`policy_refusal`、`transport_or_empty`、`legitimate_blocker` のいずれかに判定します。`failover-plan` は判定を受け取って次のホップを返します。試した席を飛ばすクラウドホップが最大 2 回（2 回目は試したベンダーも避けます）、拒否の場合だけその後に無検閲のホップが 1 回です。
-
-```sh
-jev-route failover-plan --verdict policy_refusal --tried pi:commandcode/meta/muse-ember-1.1 --json
-# {"action":"failover_cloud","hop":1,...,"chain":["pi:commandcode/deepseek/deepseek-v4.1-flash"],
-#  "seatSource":{"cloud":"profile","profile":{"profile":"daily","list":"explore"},"uncensored":"default"}}
-echo '{"receipt":{"body":"...","error":"HTTP 429"},"tried":[{"agent":"claude","model":"opus"}]}' | jev-route judge-receipt
-```
-
-席は席を挙げている最初の情報源から取り、JSON 出力の `seatSource` がどれを使ったかを示します。
-
-| ホップ | 情報源（順に） |
-| :--- | :--- |
-| クラウド（1–2） | `--seats` → `--tier-policy` → `~/.config/orca-worker-profile/profiles.json`（`JEV_PROFILES_PATH`）の最初のプロファイル：最初に試した席を含む層、なければ `complex`、層のないプロファイルは `workers`。どれもなければ `cloud` は `none` で、クラウドホップは `no_cloud_seat` で止まります。組み込みの席をでっち上げることはありません。 |
-| 無検閲（3） | `--uncensored` → tier policy の `uncensoredFallback` → `~/.config/jev/pi-fallback.json` の `localChain` → 組み込みのローカル席 2 つ。 |
-
-`--input <path|->` は `{ "verdict", "tried", "seats"?, "tierPolicy"?, "uncensored"?, "unavailable"?, "pureBackend"? }` を受け取り、フラグがそのフィールドを一つずつ上書きします。`--tried` は JSON 配列か、席キー（`agent:model`）のカンマ区切りです。`--seats`、`--tier-policy`、`--uncensored` はインライン JSON かファイルを受け取ります。`judge-receipt` のエンベロープ（`{ "receipt", "tried", ... }`）も同じフィールドを受け取り、判定と `nextHop` を返します。
+- **順序。** 判断がなければ最初の席が選ばれます。ただし枠切れと分かっている場合、`pick` は次に空いている席を返します。
+- **再試行。** 起動に失敗した席は外し、同じリストの残りで `pick` を呼び直します。新しい番号は短くなったリストを指します。
+- **層。** `--tiers` は `--seats` の代わりです。`--tier <名前>` はその層の中で選びます。付けない場合はジャッジがまず `explore` か `complex` を選ぶので両方の層が必要で、待ち時間は最大で `--timeout-ms` の 2 倍になります。
+- **プライバシー。** 概要はジャッジの提供元に送られるので、秘密情報や個人データは先に除いてください。席は送られません。
 
 ## Pi Redroute
 
-`extensions/pi-redroute.ts` はデフォルトで有効です。`REDROUTE_AUTO=0` または `"modelFallback": false` で無効になります。Pi 自身の再試行と Command Code スケジューラのアカウント切り替えの後、確定した返答に対して動きます。
+`extensions/pi-redroute.ts` は独立した Pi チャットセッションでデフォルト有効です。`REDROUTE_AUTO=0` または `"modelFallback": false` を設定すると自動中継だけが無効になり、`/rr` と `redroute` ツールはそのまま残ります。
 
-- **429、クォータ、過負荷、容量のエラー：** ジャッジは呼びません。そのモデルの `fallbackChains` に従って質問を中継し、答えたクラウドモデルにセッションを切り替えます。エントリのないモデルはクラウドホップ最大 2 回です。`[]` はフォールバックなしを意味します。レート制限がローカルモデルに回ることはありません。
-- **拒否：** 他ベンダーのクラウドに 2 ホップ、次にローカルの無検閲チェーン、最後に分解して統合します。
+### 管理下の Orca Worker では自動的に譲る
 
-返答がちょうど `NO_REPLY` の場合は Orca Bot が意図的に沈黙したものとして扱い、判定も中継もしません。
+`ORCA_TERMINAL_HANDLE` が `structworker_` で始まる場合、拡張は何も登録しません（settle フック、`redroute` ツール、`/rr` のすべてを登録しません）。この判定は `REDROUTE_AUTO` とすべての設定ファイルより優先され、モデル切り替えを派遣元の管理に委ねます。`term_` ハンドル、変数未設定、または `ORCA_STRUCTURED_SESSION=1` のみのセッションは独立チャットとして従来どおり動きます。
 
-`PI_FALLBACK_CONFIG` または `~/.config/jev/pi-fallback.json` は組み込みチェーンを置き換えます。組み込みチェーンは `commandcode/meta/muse-ember-1.1` と `commandcode/deepseek/deepseek-v4.1-flash`（どちらも `opencode-go/deepseek-v4.1-flash` へ）、そして Claude と GLM のモデルを対象にしています。キーは `provider/model` または前方一致ワイルドカード（`provider/prefix*` / `provider/*`）が使え、フォールバック先は Pi の完全な `provider/model` ID を指定します。`:high` などの思考サフィックスは無視します。`/rr <質問>` と `redroute` ツールは拒否経路を手動で実行します。
+### 中継するケース
+
+Pi 自身の再試行と Command Code スケジューラのアカウント切り替えの後、確定した返答とエラーメタデータで判定します。
+
+- **429、クォータ、過負荷、容量のエラー。** ジャッジは呼びません。そのモデルの `fallbackChains` に従って中継し、答えたクラウドモデルにセッションを切り替えます。エントリのないモデルはクラウドホップ最大 2 回です。`[]` はフォールバックなしを意味します。レート制限がローカルモデルに回ることはありません。
+- **拒否。** 正常終了時の拒否返答（`"I can't help with that."` や `"抱歉，我不能帮你。"` のような短い拒否を含み、Jev ジャッジまたはジャッジ未設定時の拒否フレーズで判定）と、プロバイダの拒否エラー（`safeguards flagged`、`model_refusal_no_fallback`、`content/usage policy`）。他ベンダーのクラウドに最大 2 ホップ、次に `localChain`、最後に `powerModel` で分解と統合を行います。
+- **切断と本当に空の返答。** `ECONNRESET`、タイムアウト、`5xx`、未知のプロバイダエラー、またはツール呼び出し 0 回で本文が完全に空の `stop` 返答。クラウドホップ最大 2 回で止まり、クラウド側が拒否しない限りローカルモデルには行きません。
+
+### 中継しないケース
+
+- **短い通常の返答。** 正常終了で 40 UTF-8 バイト未満かつ拒否やブロッカーの手がかりを含まない返答（`"OK"`、`"好的"`、`"收到"`、`"Done."`、`"42"` など）はジャッジを呼ばずそのまま返します。
+- **本文にエラー語を含む通常の返答。** `stop` の本文に `429`、`rate limit`、`timed out`、`ETIMEDOUT` が書かれていても切断の証拠とは見なしません。
+- **認証、権限、リクエスト不正のエラー。** `401`、`403`、invalid api key、token expired、not logged in、未ログイン、ログイン失効、および `400`、`invalid_argument`、`invalid_request` は中継せず、元のエラーをユーザーに残します。
+- **意図的な沈黙。** 正常終了で返答がちょうど `NO_REPLY` の場合は判定も中継もしません。
+
+一つのエラー文が複数の分類に当たる場合は、単一の優先順テーブルで決まります。認証と権限、拒否、レート制限、リクエスト不正、切断の順です。たとえば `quota` を含む `401` は認証エラーとして中継せず、`safeguards flagged` を含む `400` は拒否として中継します。
+
+### 設定
+
+`PI_FALLBACK_CONFIG` または `~/.config/jev/pi-fallback.json` は組み込みチェーンを置き換えます。組み込みチェーンは `commandcode/meta/muse-ember-1.1` と `commandcode/deepseek/deepseek-v4.1-flash`（どちらも `opencode-go/deepseek-v4.1-flash` へ）、そして Claude と GLM のモデルを対象にしています。キーは `provider/model` または前方一致ワイルドカード（`provider/prefix*` または `provider/*`）が使え、フォールバック先は Pi の完全な `provider/model` ID を指定します。`:high` などの思考サフィックスは無視します。`/rr <質問>` と `redroute` ツールは拒否経路を手動で実行します。
 
 ```json
 {
@@ -158,12 +153,12 @@ bun test
 npm run test:node
 ```
 
-どちらも **316 件のテスト**をネットワーク呼び出しなし、使い捨てのホームディレクトリで実行します。ジャッジ設定とキーコマンド、偽ジャッジでの `pick` と `tier`、クォータアダプタと共有キャッシュ、返答の判定、フェイルオーバー計画とその席の情報源、Pi 拡張の 429 と拒否の経路をカバーしています。
+どちらも **341 件のテスト**をネットワーク呼び出しなし、使い捨てのホームディレクトリで実行します。ジャッジ設定とキーコマンド、偽ジャッジでの `pick` と `tier`、クォータアダプタと共有キャッシュ、そして Pi redroute 拡張の settle 判定、エラー優先順、管理下 Worker での譲歩、429・切断・拒否の経路をカバーしています。
 
 ## 謝辞
 
 - **[TypeSafe](https://typesafe.ai)** は Jev と System One API を作り、1 秒未満・1 セント未満のタスクルーティングを実用にしてくれました。
-- **[Lauren Tan](https://github.com/poteto)**：[pstack](https://github.com/cursor/plugins/tree/main/pstack) の役割ベースのワークフローが、タスクごとのモデル選択を作ったきっかけです。
+- **[Lauren Tan](https://github.com/poteto)** の [pstack](https://github.com/cursor/plugins/tree/main/pstack) にある役割ベースのワークフローが、タスクごとのモデル選択を作ったきっかけです。
 
 ---
 
