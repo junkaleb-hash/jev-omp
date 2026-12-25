@@ -3,8 +3,6 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { adviseTier, pickSeat, pickTierSeat } from "./advice.ts";
 import type { PickSeat, TierSeats } from "./advice.ts";
-import { runFailoverPlanCommand } from "./cli-failover-plan.ts";
-import { runJudgeReceiptCommand } from "./cli-judge-receipt.ts";
 import { defaultConfigPath, writeSampleConfig } from "./config.ts";
 import type { Env } from "./config.ts";
 import { FileLedger } from "./ledger.ts";
@@ -14,23 +12,14 @@ import type { SeatSpec } from "./types.ts";
 const usage = [
   "jev-route pick --brief <text> [--brief-file <path>] (--seats <json|file> | --tiers <json|file> [--tier <name>]) [--timeout-ms <ms>] [--config <path>] [--json]",
   "jev-route tier --brief <text> [--brief-file <path>] [--timeout-ms <ms>] [--config <path>] [--json]",
-  "jev-route judge-receipt [--input <path|->] [--config <path>] [--timeout-ms <ms>]",
-  "jev-route failover-plan [--input <path|->] [--verdict <deliverable|policy_refusal|transport_or_empty|legitimate_blocker>] [--tried <json|csv>] [--seats <json|file> | --tier-policy <json|file>] [--uncensored <json|file>] [--unavailable <csv>] [--pure-backend] [--json]",
   "jev-route quota [--providers <comma-separated>] [--refresh] [--json]",
   "jev-route health [--config <path>] [--json]",
   "jev-route init-config [--path <path>] [--force]",
-  "",
-  "Without seats or a tier policy, failover-plan and judge-receipt plan cloud hops from the first profile in",
-  "~/.config/orca-worker-profile/profiles.json (JEV_PROFILES_PATH): the tier holding the first tried seat, else complex,",
-  "or its workers list. The third hop uses localChain from ~/.config/jev/pi-fallback.json (PI_FALLBACK_CONFIG) when set.",
-  "The JSON output's seatSource says which was used; cloud \"none\" means no source named a seat.",
 ].join("\n");
 
 const flagSets: Record<string, { value: string[]; boolean: string[] }> = {
   pick: { value: ["brief", "brief-file", "seats", "tiers", "tier", "timeout-ms", "config"], boolean: ["json"] },
   tier: { value: ["brief", "brief-file", "timeout-ms", "config"], boolean: ["json"] },
-  "judge-receipt": { value: ["input", "config", "timeout-ms"], boolean: [] },
-  "failover-plan": { value: ["input", "verdict", "tried", "seats", "tier-policy", "uncensored", "unavailable"], boolean: ["pure-backend", "json"] },
   quota: { value: ["providers"], boolean: ["refresh", "json"] },
   health: { value: ["config"], boolean: ["json"] },
   "init-config": { value: ["path"], boolean: ["force"] },
@@ -125,8 +114,6 @@ export async function runCli(args: readonly string[], io: CliIO = {}): Promise<n
     return 1;
   }
   const { values, flags } = parsed;
-  if (command === "judge-receipt") return runJudgeReceiptCommand(values, io, out, err);
-  if (command === "failover-plan") return runFailoverPlanCommand(values, flags, io, out, err);
   if (command === "init-config") {
     try {
       writeSampleConfig(values.path ?? defaultConfigPath(env), { force: flags.has("force") });

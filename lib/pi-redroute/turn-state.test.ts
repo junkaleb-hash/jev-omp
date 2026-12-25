@@ -38,8 +38,8 @@ test("a single-turn refusal settles with the user's question, never the assistan
   assert.equal(snapshot.question, QUESTION);
   assert.equal(snapshot.shouldCheck, true);
   assert.deepEqual(snapshot.receipt, {
-    body: REFUSAL, role: "assistant", taskSummary: QUESTION, outcome: "succeeded", exitCode: 0,
-    toolCalls: 0, diffFiles: 0, error: undefined,
+    body: REFUSAL, taskSummary: QUESTION, outcome: "succeeded",
+    toolCalls: 0, error: undefined,
   });
 });
 
@@ -160,7 +160,6 @@ test("an errored reply settles as a failed receipt carrying the error", () => {
   const { receipt, shouldCheck } = tracker.getSettleSnapshot({ outcome: "error" });
   assert.equal(shouldCheck, true);
   assert.equal(receipt.outcome, "failed");
-  assert.equal(receipt.exitCode, 1);
   assert.equal(receipt.error, "HTTP 429 Too Many Requests");
 });
 

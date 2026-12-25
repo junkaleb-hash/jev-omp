@@ -108,7 +108,7 @@ export interface RankingPolicy {
 
 export type JevMode = "on" | "off" | "shadow";
 
-/** The seat order `failover-plan` walks: cloud hops through the main tier, then the uncensored seats. */
+/** Normalized tier seat lists accepted by `parseTierPolicy`. */
 export interface TierPolicy {
   mainTier: {
     /** Cloud seats in failover order. */

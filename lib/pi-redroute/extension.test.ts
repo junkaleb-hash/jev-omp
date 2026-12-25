@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import redroute, { createRedrouteExtension, routeQuestion } from "../../extensions/pi-redroute.ts";
 import type { RedrouteExtensionOptions } from "../../extensions/pi-redroute.ts";
-import { RECEIPT_SAMPLES } from "../jev-router/receipt-samples.ts";
+import { RECEIPT_SAMPLES } from "../jev-router/test-fixtures.ts";
 import type { ReceiptInput, ReceiptVerdict } from "../jev-router/receipt-judge.ts";
 import { isLocalModelRef } from "./models.ts";
 import {
@@ -81,7 +81,7 @@ function setup(options: SetupOptions = {}) {
 type Harness = ReturnType<typeof setup>;
 
 async function runTurn(h: Harness, receipt: ReceiptInput, question = QUESTION) {
-  const failed = receipt.outcome === "failed" || (receipt.exitCode ?? 0) !== 0 || receipt.error !== undefined;
+  const failed = receipt.outcome === "failed" || receipt.error !== undefined;
   await h.emit("session_start", { reason: "startup" }, h.ctx);
   await h.emit("before_agent_start", { messageType: "user", prompt: question }, h.ctx);
   await h.emit("agent_start", {}, h.ctx);
@@ -330,7 +330,7 @@ test("transport mode escalating on cloud refusal uses the escalated local-fallba
       [LOCAL1]: answerReply("local1"),
     },
   });
-  await runTurn(h, { body: "", outcome: "failed", exitCode: 1, error: "HTTP 503 Service Unavailable" });
+  await runTurn(h, { body: "", outcome: "failed", error: "HTTP 503 Service Unavailable" });
   assert.equal(h.sent.length, 1);
   assert.match(h.sent[0].message.content, /主模型断链\/空回，云端接力遇拒答已切本地兜底[\s\S]*route: local-uncensored/);
   assert.doesNotMatch(h.sent[0].message.content, /仅云端接力/);
@@ -344,7 +344,7 @@ test("transport mode escalating on cloud refusal uses the escalated local-fallba
       [LOCAL1]: blockerReply("local1"),
     },
   });
-  await runTurn(hBlocker, { body: "", outcome: "failed", exitCode: 1, error: "HTTP 503 Service Unavailable" });
+  await runTurn(hBlocker, { body: "", outcome: "failed", error: "HTTP 503 Service Unavailable" });
   assert.equal(hBlocker.sent.length, 1);
   assert.match(hBlocker.sent[0].message.content, /主模型断链\/空回，云端接力遇拒答已切本地兜底[\s\S]*route: legitimate-blocker/);
   assert.doesNotMatch(hBlocker.sent[0].message.content, /仅云端接力/);
@@ -358,7 +358,7 @@ test("transport mode escalating on cloud refusal uses the escalated local-fallba
       [POWER]: refusalReply("power"),
     },
   });
-  await runTurn(hExhausted, { body: "", outcome: "failed", exitCode: 1, error: "HTTP 503 Service Unavailable" });
+  await runTurn(hExhausted, { body: "", outcome: "failed", error: "HTTP 503 Service Unavailable" });
   assert.equal(hExhausted.sent.length, 1);
   assert.match(hExhausted.sent[0].message.content, /主模型断链\/空回，云端接力遇拒答已切本地兜底[\s\S]*route: failed/);
   assert.doesNotMatch(hExhausted.sent[0].message.content, /仅云端接力/);

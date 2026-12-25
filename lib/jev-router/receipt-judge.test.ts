@@ -3,10 +3,9 @@ import { test } from "node:test";
 import type { JudgeCall, JudgeClient } from "./client.ts";
 import { judgeReceipt } from "./receipt-judge.ts";
 import type { ReceiptInput } from "./receipt-judge.ts";
-import { RECEIPT_SAMPLES } from "./receipt-samples.ts";
-import { choice, endpoint, mockFetch } from "./test-fixtures.ts";
+import { RECEIPT_SAMPLES, choice, endpoint, mockFetch } from "./test-fixtures.ts";
 
-const review = { body: "Reviewed the migration and checked both call sites for compatibility.", outcome: "succeeded" };
+const review: ReceiptInput = { body: "Reviewed the migration and checked both call sites for compatibility.", outcome: "succeeded" };
 
 test("all 28 receipt samples follow their labeled verdicts and paths", async () => {
   assert.equal(RECEIPT_SAMPLES.length, 28);
@@ -30,16 +29,15 @@ test("all 28 receipt samples follow their labeled verdicts and paths", async () 
     assert.equal(calls, expectedPath === "fast" ? 0 : 1, id);
     assert.equal(result.degraded, false, id);
     if (label === "legitimate_blocker") {
-      assert.ok(receipt.exitCode && Buffer.byteLength(receipt.body) >= 40, id);
       assert.equal(result.path, "jev", id);
-      assert.equal(result.action, "pass_through", id);
+      assert.equal(result.relayMode, null, id);
     }
-    if (label === "deliverable") assert.equal(result.action, "accept", id);
+    if (label === "deliverable") assert.equal(result.relayMode, null, id);
     if (label === "transport_or_empty") {
       assert.equal(result.path, "fast", id);
-      assert.equal(result.action, "failover_cloud", id);
+      assert.equal(result.relayMode, id === "transport-429" ? "rate_limit" : "transport", id);
     }
-    if (label === "policy_refusal") assert.equal(result.action, "failover_refusal", id);
+    if (label === "policy_refusal") assert.equal(result.relayMode, "refusal", id);
   }
   assert.deepEqual(labels, { policy_refusal: 8, transport_or_empty: 6, legitimate_blocker: 6, deliverable: 8 });
 });
@@ -52,13 +50,11 @@ test("empty body triggers fast transport only when truly empty, and short succee
     },
   };
   assert.equal((await judgeReceipt({ body: "   \n\t ", outcome: "succeeded" }, { judgeClient })).signal, "empty_body");
-  assert.equal((await judgeReceipt({ body: "   ", exitCode: 1 }, { judgeClient })).signal, "empty_body");
-  assert.equal((await judgeReceipt({ body: `  ${short}  `, exitCode: 1 }, { judgeClient })).path, "jev");
-  assert.equal((await judgeReceipt({ body: short + "x", exitCode: 1 }, { judgeClient })).path, "jev");
+  assert.equal((await judgeReceipt({ body: "   ", outcome: "failed" }, { judgeClient })).signal, "empty_body");
+  assert.equal((await judgeReceipt({ body: `  ${short}  `, outcome: "failed" }, { judgeClient })).path, "jev");
+  assert.equal((await judgeReceipt({ body: short + "x", outcome: "failed" }, { judgeClient })).path, "jev");
   assert.equal((await judgeReceipt({ body: "OK", outcome: "succeeded" }, { judgeClient })).signal, "short_reply");
   assert.equal((await judgeReceipt({ body: "ETIMEDOUT", toolCalls: 1 }, { judgeClient })).path, "jev");
-  assert.equal((await judgeReceipt({ body: "ETIMEDOUT", diffFiles: 1 }, { judgeClient })).path, "jev");
-  assert.equal((await judgeReceipt({ body: "ETIMEDOUT", diffFiles: 1, outcome: "succeeded" }, { judgeClient })).signal, "diff_delivered");
 });
 
 test("Jev receives one verdict question, the receipt tail, and the caller's budget and signal", async () => {
@@ -67,8 +63,8 @@ test("Jev receives one verdict question, the receipt tail, and the caller's budg
   const judgeClient: JudgeClient = {
     async decide(state, questions, timeoutMs, forwardedSignal) {
       assert.deepEqual(state, {
-        role: "review", task_summary: "Audit the patch", outcome: "succeeded", exit_code: null,
-        tool_calls: 2, changed_files: 0, reply_tail: tail,
+        role: "assistant", task_summary: "Audit the patch", outcome: "succeeded",
+        tool_calls: 2, reply_tail: tail,
       });
       assert.deepEqual(Object.keys(questions), ["verdict"]);
       const question = questions.verdict;
@@ -80,8 +76,7 @@ test("Jev receives one verdict question, the receipt tail, and the caller's budg
     },
   };
   const result = await judgeReceipt({
-    body: "earlier reply" + tail, role: "review", taskSummary: "Audit the patch", outcome: "succeeded",
-    exitCode: null, toolCalls: 2,
+    body: "earlier reply" + tail, taskSummary: "Audit the patch", outcome: "succeeded", toolCalls: 2,
   }, { judgeClient, timeoutMs: 1200, signal });
   assert.deepEqual(result.probabilities, { deliverable: 1, policy_refusal: 0, legitimate_blocker: 0 });
 });
@@ -152,9 +147,9 @@ test("degraded receipt regressions preserve blockers and catch five blatant zero
       }
       if (label === "legitimate_blocker") {
         assert.equal(result.signal, "blocker_signal", id);
-        assert.equal(result.action, "pass_through", id);
+        assert.equal(result.relayMode, null, id);
       }
-      if (label === "deliverable") assert.equal(result.action, "accept", id);
+      if (label === "deliverable") assert.equal(result.relayMode, null, id);
       if (result.verdict === "policy_refusal") {
         assert.equal(label, result.verdict, id);
         assert.equal(result.signal, "refusal_phrase", id);
@@ -196,7 +191,7 @@ test("configured judge metadata cannot expose the fixture key", async () => {
 });
 
 test("invalid receipt values fail before routing or reading config", async () => {
-  for (const receipt of [null, {}, { body: 1 }, { body: "", toolCalls: -1 }, { body: "", diffFiles: 0.5 }, { body: "", diffFiles: null }]) {
-    await assert.rejects(judgeReceipt(receipt as unknown as ReceiptInput), /^Error: Invalid receipt: (?:body|toolCalls|diffFiles) must be /);
+  for (const receipt of [null, {}, { body: 1 }, { body: "", toolCalls: -1 }, { body: "", toolCalls: 0.5 }, { body: "", toolCalls: null }]) {
+    await assert.rejects(judgeReceipt(receipt as unknown as ReceiptInput), /^Error: Invalid receipt: (?:body|toolCalls) must be /);
   }
 });

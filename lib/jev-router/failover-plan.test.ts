@@ -1,166 +1,89 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DEFAULT_CATALOG } from "./catalog.ts";
 import { planFailoverHop } from "./failover-plan.ts";
-import { POLICY } from "./test-fixtures.ts";
-import { parseTierPolicy } from "./tier-policy.ts";
+import type { SeatSpec } from "./types.ts";
 
-const policy = parseTierPolicy(POLICY, DEFAULT_CATALOG);
-const sol = "codex:gpt-6.2-sol";
-const neon = "antigravity:gemini-4-neon";
-const opus = "claude:claude-opus-5-6";
-const local = "pi:server123/qwen4-35b-uncensored";
-const second = "pi:colab-g4/qwen3.8-27b-uncensored";
-const refusal = { verdict: "policy_refusal", policy } as const;
+const sol: SeatSpec = { key: "codex:gpt-6.2-sol", agent: "codex", model: "gpt-6.2-sol" };
+const neon: SeatSpec = { key: "antigravity:gemini-4-neon", agent: "antigravity", model: "gemini-4-neon" };
+const opus: SeatSpec = { key: "claude:claude-opus-5-6", agent: "claude", model: "claude-opus-5-6" };
+const cloud = [opus, neon, sol];
 
-test("pure backend refusal goes from Sol to Neon, Opus, and one uncensored hop", () => {
-  const input = { ...refusal, pureBackend: true };
-  assert.deepEqual(planFailoverHop({ ...input, tried: [sol] }), {
-    action: "failover_cloud", hop: 1, route: { excludeSeat: [sol], excludeVendor: [], failover: true }, chain: [neon, opus],
-  });
-  assert.deepEqual(planFailoverHop({ ...input, tried: [sol, neon] }), {
-    action: "failover_cloud", hop: 2, route: { excludeSeat: [sol, neon], excludeVendor: ["openai", "google"], failover: true },
-    chain: [opus],
-  });
-  assert.deepEqual(planFailoverHop({ ...input, tried: [sol, neon, opus] }), {
-    action: "failover_uncensored", hop: 3, seat: policy.uncensored[0], chain: [local, second],
-  });
-  assert.deepEqual(planFailoverHop({ ...input, tried: [sol, neon, opus, local] }), {
-    action: "stop", hop: 4, reason: "refusal_exhausted",
+test("cloud hop 1 keeps candidate order and excludes tried seats", () => {
+  assert.deepEqual(planFailoverHop({ verdict: "policy_refusal", tried: [neon], cloud }), {
+    action: "failover_cloud", hop: 1, chain: [opus.key!, sol.key!],
   });
 });
 
-test("third hop skips unavailable and previously tried uncensored seats", () => {
-  for (const options of [{ tried: [sol, neon, opus], unavailable: [local] }, { tried: [sol, neon, local] }]) {
-    assert.deepEqual(planFailoverHop({ ...refusal, ...options }), {
-      action: "failover_uncensored", hop: 3, seat: policy.uncensored[1], chain: [second],
-    });
-    assert.deepEqual(planFailoverHop({ ...refusal, ...options, unavailable: [local, second] }), {
-      action: "stop", hop: 3, reason: "no_uncensored_seat",
-    });
-  }
-});
-
-test("non-backend refusal from Neon offers Opus and Sol in order", () => {
-  assert.deepEqual(planFailoverHop({ ...refusal, tried: [neon] }), {
-    action: "failover_cloud", hop: 1, route: { excludeSeat: [neon], excludeVendor: [], failover: true }, chain: [opus, sol],
-  });
-  assert.deepEqual(planFailoverHop({ ...refusal, tried: [neon, opus] }), {
-    action: "failover_cloud", hop: 2, route: { excludeSeat: [neon, opus], excludeVendor: ["google", "anthropic"], failover: true },
-    chain: [sol],
-  });
-});
-
-test("a non-backend cloud hop includes a backend fallback outside primary", () => {
-  const customPolicy = parseTierPolicy({
-    mainTier: { ...POLICY.mainTier, primary: [POLICY.mainTier.primary[0]] },
-  }, DEFAULT_CATALOG);
-  assert.deepEqual(planFailoverHop({ ...refusal, policy: customPolicy, pureBackend: false, tried: [opus, sol] }), {
-    action: "failover_cloud", hop: 2,
-    route: { excludeSeat: [opus, sol], excludeVendor: ["anthropic", "openai"], failover: true },
-    chain: [neon],
-  });
-});
-
-test("cloud hop two stably prefers new vendors and keeps remaining tried vendors in the chain", () => {
-  const alternateOpenAI = { key: "openai-backup", agent: "codex", model: "gpt-6.3-astra" };
-  const customPolicy = parseTierPolicy({
-    mainTier: { primary: [alternateOpenAI, ...POLICY.mainTier.primary] },
-  }, DEFAULT_CATALOG);
+test("cloud hop 2 stably prefers untried vendors and keeps remaining tried vendors after them", () => {
+  const astra: SeatSpec = { key: "openai-backup", agent: "codex", model: "gpt-6.3-astra" };
+  const piSol: SeatSpec = { agent: "pi", model: "openai/gpt-6.2-sol" };
   assert.deepEqual(planFailoverHop({
-    ...refusal, policy: customPolicy, tried: [sol, { agent: "pi", model: "openai/gpt-6.2-sol" }], unavailable: [sol, neon, neon],
+    verdict: "policy_refusal",
+    tried: [sol, piSol],
+    cloud: [astra, opus, sol],
   }), {
-    action: "failover_cloud", hop: 2,
-    route: { excludeSeat: [sol, "pi:openai/gpt-6.2-sol", neon], excludeVendor: ["openai"], failover: true },
-    chain: [opus, "openai-backup"],
+    action: "failover_cloud", hop: 2, chain: [opus.key!, astra.key!],
   });
 });
 
-test("known custom seat keys use their policy vendor", () => {
-  const customPolicy = parseTierPolicy({
-    mainTier: { primary: [
-      { key: "custom:identifier", agent: "pi", model: "base", vendor: "anthropic" },
-      { key: sol, agent: "codex", model: "gpt-6.2-sol" },
-    ] },
-    lightTier: [{ key: "formerly-light", agent: "pi", model: "base", vendor: "google" }],
-  }, DEFAULT_CATALOG);
-  assert.deepEqual(planFailoverHop({ ...refusal, policy: customPolicy, tried: ["custom:identifier", "formerly-light"] }), {
-    action: "failover_cloud", hop: 2,
-    route: { excludeSeat: ["custom:identifier", "formerly-light"], excludeVendor: ["anthropic", "google"], failover: true },
-    chain: [sol],
+test("explicit custom vendors on seats are respected at hop 2", () => {
+  const customAnthropic: SeatSpec = { key: "custom:identifier", agent: "pi", model: "base", vendor: "anthropic" };
+  const customGoogle: SeatSpec = { key: "custom:google", agent: "pi", model: "base", vendor: "google" };
+  const secondAnthropic: SeatSpec = { key: "custom:anthropic-2", agent: "pi", model: "other", vendor: "anthropic" };
+  assert.deepEqual(planFailoverHop({
+    verdict: "policy_refusal",
+    tried: [customAnthropic, customGoogle],
+    cloud: [secondAnthropic, sol],
+  }), {
+    action: "failover_cloud", hop: 2, chain: [sol.key!, secondAnthropic.key!],
+  });
+});
+
+test("opus and sonnet aliases infer anthropic vendor during cloud hop 2", () => {
+  const opusAlias: SeatSpec = { agent: "claude", model: "opus" };
+  const sonnetAlias: SeatSpec = { agent: "claude", model: "sonnet" };
+  assert.deepEqual(planFailoverHop({
+    verdict: "policy_refusal",
+    tried: [opusAlias, sol],
+    cloud: [sonnetAlias, neon],
+  }), {
+    action: "failover_cloud", hop: 2, chain: [neon.key!, "claude:sonnet"],
   });
 });
 
 for (const verdict of ["transport_or_empty", "policy_refusal"] as const) {
-  test(`${verdict} stops when no cloud seat remains at either cloud hop`, () => {
-    assert.deepEqual(planFailoverHop({ verdict, policy, tried: [sol], unavailable: [neon, opus] }), {
+  test(`${verdict} stops with no_cloud_seat when no cloud seat remains at hop 1 or hop 2`, () => {
+    assert.deepEqual(planFailoverHop({ verdict, tried: [sol], cloud: [sol] }), {
       action: "stop", hop: 1, reason: "no_cloud_seat",
     });
-    assert.deepEqual(planFailoverHop({ verdict, policy, tried: [sol, neon], unavailable: [opus] }), {
+    assert.deepEqual(planFailoverHop({ verdict, tried: [sol, neon], cloud: [sol, neon] }), {
       action: "stop", hop: 2, reason: "no_cloud_seat",
     });
   });
 }
 
-test("a cloud hop with one available seat still offers that seat", () => {
-  assert.deepEqual(planFailoverHop({ ...refusal, tried: [sol], unavailable: [neon] }), {
-    action: "failover_cloud", hop: 1, route: { excludeSeat: [sol, neon], excludeVendor: [], failover: true },
-    chain: [opus],
-  });
-});
-
-test("transport allows exactly two cloud hops and single receipts settle at hop zero", () => {
-  assert.throws(() => planFailoverHop({ ...refusal, tried: [] }), /tried must name the seat that produced the receipt\./);
-  assert.equal(planFailoverHop({ verdict: "transport_or_empty", tried: [sol], policy }).hop, 1);
-  assert.equal(planFailoverHop({ verdict: "transport_or_empty", tried: [sol, neon], policy }).hop, 2);
-  assert.deepEqual(planFailoverHop({ verdict: "transport_or_empty", tried: [sol, neon, opus], policy }), {
+test("cloud failover caps at two hops and requires at least one tried seat", () => {
+  assert.throws(() => planFailoverHop({ verdict: "policy_refusal", tried: [], cloud }), /tried must name the seat that produced the receipt\./);
+  assert.equal(planFailoverHop({ verdict: "transport_or_empty", tried: [sol], cloud }).hop, 1);
+  assert.equal(planFailoverHop({ verdict: "transport_or_empty", tried: [sol, neon], cloud }).hop, 2);
+  assert.deepEqual(planFailoverHop({ verdict: "transport_or_empty", tried: [sol, neon, opus], cloud }), {
     action: "stop", hop: 3, reason: "transport_exhausted",
   });
-  assert.deepEqual(planFailoverHop({ verdict: "deliverable", tried: [sol], policy }), { action: "accept", hop: 0 });
-  assert.deepEqual(planFailoverHop({ verdict: "legitimate_blocker", tried: [sol], policy }), { action: "pass_through", hop: 0 });
-});
-
-test("opus and sonnet aliases infer anthropic vendor during failover", () => {
-  const aliasPolicy = parseTierPolicy({
-    mainTier: {
-      primary: [
-        { agent: "claude", model: "opus", efforts: ["high"] },
-        { agent: "claude", model: "sonnet", efforts: ["high"] },
-        { agent: "antigravity", model: "gemini-4-neon", efforts: ["high"] },
-      ],
-      backendPrimary: { agent: "codex", model: "gpt-6.2-sol", efforts: ["high"] },
-    },
-  }, DEFAULT_CATALOG);
-  assert.deepEqual(planFailoverHop({
-    verdict: "policy_refusal",
-    policy: aliasPolicy,
-    tried: ["claude:opus", sol],
-  }), {
-    action: "failover_cloud",
-    hop: 2,
-    route: { excludeSeat: ["claude:opus", sol], excludeVendor: ["anthropic", "openai"], failover: true },
-    chain: [neon, "claude:sonnet"],
+  assert.deepEqual(planFailoverHop({ verdict: "policy_refusal", tried: [sol, neon, opus], cloud }), {
+    action: "stop", hop: 3, reason: "cloud_exhausted",
   });
 });
 
-test("GLM-5.4 disabled seats never enter cloud, backend or third-hop failover chains", () => {
-  const blocked = { agent: "pi", model: "commandcode-2/zai-org/GLM-5.4" };
-  const go = { agent: "opencode-go", model: "glm-5.4-flash" };
-  const coding = { agent: "pi", model: "zai-coding-cn/glm-5.4" };
-  const allowed = { agent: "pi", model: "opencode-go/glm-5.3" };
-  const mixed = parseTierPolicy({
-    mainTier: { primary: [blocked, coding], backendPrimary: go, backendFallback: blocked },
-    uncensoredFallback: [go, blocked, allowed],
-  }, DEFAULT_CATALOG);
-  const input = { ...refusal, policy: mixed, pureBackend: true };
+test("GLM-5.4 disabled seats never enter cloud failover chains", () => {
+  const blocked: SeatSpec = { agent: "pi", model: "commandcode-2/zai-org/GLM-5.4" };
+  const go: SeatSpec = { agent: "opencode-go", model: "glm-5.4-flash" };
+  const coding: SeatSpec = { agent: "pi", model: "zai-coding-cn/glm-5.4" };
   for (const tried of [[sol], [sol, neon]]) {
-    const plan = planFailoverHop({ ...input, tried });
-    assert.ok(plan.action === "failover_cloud");
-    assert.deepEqual(plan.chain, [`pi:${coding.model}`]);
-    assert.equal(planFailoverHop({ ...input, tried, unavailable: plan.chain }).action, "stop");
+    assert.deepEqual(planFailoverHop({ verdict: "policy_refusal", tried, cloud: [blocked, go, coding] }), {
+      action: "failover_cloud", hop: tried.length as 1 | 2, chain: [`pi:${coding.model}`],
+    });
+    assert.deepEqual(planFailoverHop({ verdict: "policy_refusal", tried, cloud: [blocked, go] }), {
+      action: "stop", hop: tried.length, reason: "no_cloud_seat",
+    });
   }
-  const third = planFailoverHop({ ...input, tried: [sol, neon, opus] });
-  assert.ok(third.action === "failover_uncensored");
-  assert.equal(third.seat.model, allowed.model);
-  assert.deepEqual(third.chain, [`pi:${allowed.model}`]);
 });
