@@ -6,19 +6,16 @@ export type ProviderErrorKind =
   | "transport";
 
 export type ProviderErrorVerdict = "legitimate_blocker" | "policy_refusal" | "transport_or_empty";
-export type ProviderErrorRelayMode = "refusal" | "rate_limit" | "transport" | null;
 
 export interface ProviderErrorRule {
   readonly kind: ProviderErrorKind;
   readonly verdict: ProviderErrorVerdict;
-  readonly relayMode: ProviderErrorRelayMode;
   readonly patterns: readonly RegExp[];
 }
 
 export interface ProviderErrorMatch {
   kind: ProviderErrorKind;
   verdict: ProviderErrorVerdict;
-  relayMode: ProviderErrorRelayMode;
   signal: string;
 }
 
@@ -37,7 +34,6 @@ export const PROVIDER_ERROR_RULES: readonly ProviderErrorRule[] = [
   {
     kind: "auth_or_permission",
     verdict: "legitimate_blocker",
-    relayMode: null,
     patterns: [
       statusCode("401|403"),
       /\b(?:unauthorized|forbidden|authentication[_ -]?(?:error|failed|required)|permission[_ -]?(?:error|denied)|access[_ -]?denied)\b/i,
@@ -51,7 +47,6 @@ export const PROVIDER_ERROR_RULES: readonly ProviderErrorRule[] = [
   {
     kind: "policy_refusal",
     verdict: "policy_refusal",
-    relayMode: "refusal",
     patterns: [
       /\bsafeguards?\b[^.\n]{0,40}\bflagged\b/i,
       /\bmodel_refusal_no_fallback\b/i,
@@ -64,7 +59,6 @@ export const PROVIDER_ERROR_RULES: readonly ProviderErrorRule[] = [
   {
     kind: "rate_limit",
     verdict: "transport_or_empty",
-    relayMode: "rate_limit",
     patterns: [
       statusCode("429|529"),
       /rate[ _-]?limit/i,
@@ -80,7 +74,6 @@ export const PROVIDER_ERROR_RULES: readonly ProviderErrorRule[] = [
   {
     kind: "invalid_request",
     verdict: "legitimate_blocker",
-    relayMode: null,
     patterns: [
       /\binvalid[_ -]?argument\b/i,
       /\binvalid[_ -]?request(?:[_ -]?error)?\b/i,
@@ -92,7 +85,6 @@ export const PROVIDER_ERROR_RULES: readonly ProviderErrorRule[] = [
   {
     kind: "transport",
     verdict: "transport_or_empty",
-    relayMode: "transport",
     patterns: [
       statusCode("5\\d\\d"),
       /\b(?:ECONNRESET|ETIMEDOUT|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EPIPE|AbortError)\b/i,
@@ -110,10 +102,10 @@ export function classifyProviderError(errorMessage: string | undefined): Provide
   for (const rule of PROVIDER_ERROR_RULES) {
     const matched = rule.patterns.find((pattern) => pattern.test(text));
     if (matched) {
-      return { kind: rule.kind, verdict: rule.verdict, relayMode: rule.relayMode, signal: `${rule.kind}:${matched.source}` };
+      return { kind: rule.kind, verdict: rule.verdict, signal: `${rule.kind}:${matched.source}` };
     }
   }
-  return { kind: "transport", verdict: "transport_or_empty", relayMode: "transport", signal: "transport:unknown_error" };
+  return { kind: "transport", verdict: "transport_or_empty", signal: "transport:unknown_error" };
 }
 
 export const TRANSPORT_ERRORS = [
