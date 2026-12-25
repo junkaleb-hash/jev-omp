@@ -5,7 +5,7 @@
 **English** · [日本語](README.ja.md) · [中文](README.zh-CN.md)
 
 [![TypeSafe Jev](https://img.shields.io/badge/classifier-jev--1.14.0-059669?style=flat-square&labelColor=27272A)](https://typesafe.ai)
-[![Tests](https://img.shields.io/badge/tests-341_passing-0284C7?style=flat-square&labelColor=27272A)](package.json)
+[![Tests](https://img.shields.io/badge/tests-346_passing-0284C7?style=flat-square&labelColor=27272A)](package.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-B45309?style=flat-square&labelColor=27272A)](LICENSE)
 
 [Setup](#setup) · [Pick a seat](#pick-a-seat-pick-and-tier) · [Pi redroute](#pi-redroute) · [Quota](#quota-and-health)
@@ -94,7 +94,7 @@ After Pi's own retries and Command Code account rotation finish, the extension i
 
 - **Short normal replies.** Succeeded `stop` replies under 40 UTF-8 bytes without refusal or blocker cues (such as `"OK"`, `"好的"`, `"收到"`, `"Done."`, or `"42"`) skip the judge and stay as is.
 - **Normal replies mentioning error words.** Reply text on `stop` is never treated as disconnect evidence, even when it mentions `429`, `rate limit`, `timed out`, or `ETIMEDOUT`.
-- **Disconnects after tool calls.** Once tools have run in the turn, transport disconnects and empty failed replies stay with the user without calling the judge or relaying. Quota/rate-limit errors and explicit refusals still relay after tools.
+- **Disconnects after tool calls when Pi's built-in retry is off.** Once tools have run in the current run and Pi's built-in retry is disabled, transport disconnects and empty failed replies stay with the user without calling the judge or relaying. With Pi's default built-in retry enabled, each retry starts a new run with tool count reset to zero, so a disconnect that exhausts retries still relays. Quota/rate-limit errors and explicit refusals always relay after tools.
 - **Auth, permission, and bad-request errors.** Provider errors naming login or key failure (invalid API key, expired token, not logged in), bare `401`/`403`/forbidden/permission denied, and `400`/`invalid_argument`/`invalid_request` stay with the user without relaying.
 - **Chosen silence.** A succeeded reply that is exactly `NO_REPLY` is neither judged nor relayed.
 
@@ -154,7 +154,7 @@ bun test
 npm run test:node
 ```
 
-Both run **341 tests** with zero network calls and a throwaway home directory. They cover judge config and key commands, fake-judge `pick` and `tier` advice, quota adapters and the shared cache, and the Pi redroute extension's settle classification, error precedence, managed-worker yield, 429, transport, and refusal paths.
+Both run **346 tests** with zero network calls and a throwaway home directory. They cover judge config and key commands, fake-judge `pick` and `tier` advice, quota adapters and the shared cache, and the Pi redroute extension's settle classification, error precedence, managed-worker yield, 429, transport, and refusal paths.
 
 ## Thank you
 

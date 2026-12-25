@@ -5,7 +5,7 @@
 [English](README.md) · [日本語](README.ja.md) · **中文**
 
 [![TypeSafe Jev](https://img.shields.io/badge/classifier-jev--1.14.0-059669?style=flat-square&labelColor=27272A)](https://typesafe.ai)
-[![Tests](https://img.shields.io/badge/tests-341_passing-0284C7?style=flat-square&labelColor=27272A)](package.json)
+[![Tests](https://img.shields.io/badge/tests-346_passing-0284C7?style=flat-square&labelColor=27272A)](package.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-B45309?style=flat-square&labelColor=27272A)](LICENSE)
 
 [配置](#配置) · [挑席位](#挑席位pick-与-tier) · [Pi Redroute](#pi-redroute) · [额度](#额度与健康检查)
@@ -94,7 +94,7 @@ jev-route pick --brief "Find where quota adapters are registered" --json --tiers
 
 - **正常短回复。** 正常结束且不足 40 字节、不含拒答或阻塞线索的正文（如 `"OK"`、`"好的"`、`"收到"`、`"Done."`、`"42"`）直接放行，不接力也不调判官。
 - **正文里提到报错词。** 正常结束的正文里出现 `429`、`rate limit`、`timed out`、`ETIMEDOUT`，不当作断线证据。
-- **用过工具后的断链。** 本轮调用过工具之后再断网或空失败，直接不接力也不调判官，把原报错留给用户。用过工具后遇到额度/限流或明确拒答，仍照旧接力。
+- **关闭 Pi 自带重试时，动过工具后的断链。** 仅在关闭 Pi 自带重试时，本轮调用过工具之后再断网或空失败，才直接不接力也不调判官。Pi 默认开启自带重试，每次重试会作为新的一次运行把工具计数清零，重试用尽后仍断线会照常接力。用过工具后遇到额度/限流或明确拒答，一律照旧接力。
 - **登录、权限或参数错误。** 明说密钥或登录失效（invalid api key、token expired、not logged in、未登录、登录失效），裸 `401`/`403`、forbidden、permission denied，以及 `400`、`invalid_argument`、`invalid_request` 不接力，原报错留给用户。
 - **主动静默。** 正常结束且正文恰好是 `NO_REPLY` 时，不判定也不接力。
 
@@ -154,7 +154,7 @@ bun test
 npm run test:node
 ```
 
-两者各跑 **341 个测试**，零网络调用，使用临时 home 目录。测试覆盖判官配置与密钥命令、假判官下的 `pick` 和 `tier`、额度适配器与共用缓存，以及 Pi redroute 扩展的 settle 判定、报错优先级、受管工人让位、429、断链与拒答路径。
+两者各跑 **346 个测试**，零网络调用，使用临时 home 目录。测试覆盖判官配置与密钥命令、假判官下的 `pick` 和 `tier`、额度适配器与共用缓存，以及 Pi redroute 扩展的 settle 判定、报错优先级、受管工人让位、429、断链与拒答路径。
 
 ## 致谢
 

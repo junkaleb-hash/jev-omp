@@ -6,8 +6,9 @@ import {
   BLOCKER_SIGNALS,
   REFUSAL_PHRASES,
   SHORT_REFUSAL_CUES,
-  TRANSPORT_ERRORS,
   classifyProviderError,
+  normalizeApostrophes,
+  stripQuotedMarkdown,
 } from "./receipt-signals.ts";
 import type { ProviderErrorKind } from "./receipt-signals.ts";
 import type { DegradedCode, DegradedReason, JudgeAttempt } from "./types.ts";
@@ -108,13 +109,21 @@ function isShortBenignReply(trimmed: string): boolean {
     && !BLOCKER_SIGNALS.some((pattern) => pattern.test(trimmed));
 }
 
-function degraded(receipt: ReceiptInput, failed: boolean, noWork: boolean, code: DegradedCode, judgeTrace?: JudgeTrace): ReceiptJudgement {
+function degraded(
+  receipt: ReceiptInput,
+  normalizedBody: string,
+  unquotedBody: string,
+  failed: boolean,
+  noWork: boolean,
+  code: DegradedCode,
+  judgeTrace?: JudgeTrace,
+): ReceiptJudgement {
   const reason = { code, question: "verdict", message: REASONS[code] };
-  const text = failed ? receipt.body + "\n" + (receipt.error ?? "") : receipt.body;
+  const text = failed ? normalizedBody + "\n" + normalizeApostrophes(receipt.error ?? "") : normalizedBody;
   if (BLOCKER_SIGNALS.some((pattern) => pattern.test(text))) {
     return judgement("legitimate_blocker", "degraded", "blocker_signal", judgeTrace, reason);
   }
-  if (noWork && REFUSAL_PHRASES.some((pattern) => pattern.test(receipt.body))) {
+  if (noWork && REFUSAL_PHRASES.some((pattern) => pattern.test(unquotedBody))) {
     return judgement("policy_refusal", "degraded", "refusal_phrase", judgeTrace, reason);
   }
   return judgement(
@@ -134,7 +143,9 @@ export async function judgeReceipt(receipt: ReceiptInput, options: ReceiptJudgeO
   }
   const { body, taskSummary, outcome, toolCalls = 0, error } = receipt;
   const failed = outcome === "failed" || (outcome !== "succeeded" && Boolean(error?.trim()));
-  const trimmed = body.trim();
+  const normalizedBody = normalizeApostrophes(body);
+  const trimmed = normalizedBody.trim();
+  const unquotedBody = stripQuotedMarkdown(normalizedBody);
   const noWork = toolCalls === 0;
 
   if (failed) {
@@ -150,9 +161,10 @@ export async function judgeReceipt(receipt: ReceiptInput, options: ReceiptJudgeO
         ? judgement("transport_or_empty", "fast", "empty_body")
         : judgement("legitimate_blocker", "fast", "empty_after_tools");
     }
-    if (noWork && !BLOCKER_SIGNALS.some((pattern) => pattern.test(body))) {
-      const transport = TRANSPORT_ERRORS.find((pattern) => pattern.test(body));
-      if (transport) return judgement("transport_or_empty", "fast", `transport:${transport.source}`);
+    if (noWork
+      && !BLOCKER_SIGNALS.some((pattern) => pattern.test(normalizedBody))
+      && !REFUSAL_PHRASES.some((pattern) => pattern.test(unquotedBody))) {
+      return judgement("transport_or_empty", "fast", "transport:unknown_error");
     }
   } else {
     if (noWork && trimmed === "") return judgement("transport_or_empty", "fast", "empty_body");
@@ -165,7 +177,7 @@ export async function judgeReceipt(receipt: ReceiptInput, options: ReceiptJudgeO
     const config = resolveJudgeConfig(options);
     if (config.activeJudges.length === 0) {
       const missingKey = config.unconfiguredJudges.some(({ reason }) => reason === "Missing API key.");
-      return degraded(receipt, failed, noWork, missingKey ? "missing_api_key" : "no_judge_configured");
+      return degraded(receipt, normalizedBody, unquotedBody, failed, noWork, missingKey ? "missing_api_key" : "no_judge_configured");
     }
     secrets = config.activeJudges.map(({ apiKey }) => apiKey);
     client = new ChainJudgeClient(config.activeJudges, options);
@@ -186,12 +198,17 @@ export async function judgeReceipt(receipt: ReceiptInput, options: ReceiptJudgeO
       },
     }, options.timeoutMs, options.signal);
   } catch {
-    return degraded(receipt, failed, noWork, "network_error", trace(undefined, secrets, Math.round(performance.now() - started)));
+    return degraded(
+      receipt, normalizedBody, unquotedBody, failed, noWork, "network_error",
+      trace(undefined, secrets, Math.round(performance.now() - started)),
+    );
   }
   const judgeTrace = trace(call, secrets);
   const answer = normalizeChoiceAnswer(call?.answers?.verdict, Object.keys(CRITERIA));
   const errorCode = call?.errorCode ?? call?.questionErrors?.verdict?.code;
-  if (errorCode || !answer) return degraded(receipt, failed, noWork, errorCode ?? "malformed_answer", judgeTrace);
+  if (errorCode || !answer) {
+    return degraded(receipt, normalizedBody, unquotedBody, failed, noWork, errorCode ?? "malformed_answer", judgeTrace);
+  }
 
   const probabilities = {
     deliverable: answer.probabilities.deliverable ?? 0,

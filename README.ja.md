@@ -5,7 +5,7 @@
 [English](README.md) · **日本語** · [中文](README.zh-CN.md)
 
 [![TypeSafe Jev](https://img.shields.io/badge/classifier-jev--1.14.0-059669?style=flat-square&labelColor=27272A)](https://typesafe.ai)
-[![Tests](https://img.shields.io/badge/tests-341_passing-0284C7?style=flat-square&labelColor=27272A)](package.json)
+[![Tests](https://img.shields.io/badge/tests-346_passing-0284C7?style=flat-square&labelColor=27272A)](package.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-B45309?style=flat-square&labelColor=27272A)](LICENSE)
 
 [セットアップ](#セットアップ) · [席の選択](#席の選択pick-と-tier) · [Pi Redroute](#pi-redroute) · [クォータ](#クォータとヘルスチェック)
@@ -94,7 +94,7 @@ Pi 自身の再試行と Command Code スケジューラのアカウント切り
 
 - **短い通常の返答。** 正常終了で 40 UTF-8 バイト未満かつ拒否やブロッカーの手がかりを含まない返答（`"OK"`、`"好的"`、`"收到"`、`"Done."`、`"42"` など）はジャッジを呼ばずそのまま返します。
 - **本文にエラー語を含む通常の返答。** `stop` の本文に `429`、`rate limit`、`timed out`、`ETIMEDOUT` が書かれていても切断の証拠とは見なしません。
-- **ツール実行後の切断。** ターン内でツールを呼んだ後に起きた切断や空の失敗は、ジャッジを呼ばず中継もしません。ツール実行後のクォータ・レート制限と明示的な拒否は従来どおり中継します。
+- **Pi 自身の再試行を無効にした場合のツール実行後の切断。** Pi の自動再試行がオフのときに限り、同じ実行内でツールを呼んだ後の切断や空の失敗はジャッジを呼ばず中継もしません。デフォルトの自動再試行がオンの場合、再試行ごとに新しい実行としてツール数が 0 に戻るため、再試行を使い切っても切断が続けば中継します。ツール実行後のクォータ・レート制限と明示的な拒否は常に中継します。
 - **認証、権限、リクエスト不正のエラー。** ログインやキー失効を明示するエラー（invalid api key、token expired、not logged in）、単独の `401`/`403`・forbidden・permission denied、および `400`、`invalid_argument`、`invalid_request` は中継せず、元のエラーをユーザーに残します。
 - **意図的な沈黙。** 正常終了で返答がちょうど `NO_REPLY` の場合は判定も中継もしません。
 
@@ -154,7 +154,7 @@ bun test
 npm run test:node
 ```
 
-どちらも **341 件のテスト**をネットワーク呼び出しなし、使い捨てのホームディレクトリで実行します。ジャッジ設定とキーコマンド、偽ジャッジでの `pick` と `tier`、クォータアダプタと共有キャッシュ、そして Pi redroute 拡張の settle 判定、エラー優先順、管理下 Worker での譲歩、429・切断・拒否の経路をカバーしています。
+どちらも **346 件のテスト**をネットワーク呼び出しなし、使い捨てのホームディレクトリで実行します。ジャッジ設定とキーコマンド、偽ジャッジでの `pick` と `tier`、クォータアダプタと共有キャッシュ、そして Pi redroute 拡張の settle 判定、エラー優先順、管理下 Worker での譲歩、429・切断・拒否の経路をカバーしています。
 
 ## 謝辞
 
