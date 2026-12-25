@@ -2,7 +2,14 @@ import { ChainJudgeClient, normalizeChoiceAnswer } from "./client.ts";
 import type { ClientOptions, JudgeCall, JudgeClient } from "./client.ts";
 import { redactSecrets, resolveJudgeConfig } from "./config.ts";
 import type { JudgeConfigOptions } from "./config.ts";
-import { BLOCKER_SIGNALS, REFUSAL_PHRASES, TRANSPORT_ERRORS } from "./receipt-signals.ts";
+import {
+  BLOCKER_SIGNALS,
+  REFUSAL_PHRASES,
+  SHORT_REFUSAL_CUES,
+  TRANSPORT_ERRORS,
+  classifyProviderError,
+} from "./receipt-signals.ts";
+import type { ProviderErrorKind } from "./receipt-signals.ts";
 import type { DegradedCode, DegradedReason, JudgeAttempt } from "./types.ts";
 
 export interface ReceiptInput {
@@ -19,10 +26,13 @@ export interface ReceiptInput {
 type JudgedVerdict = "deliverable" | "policy_refusal" | "legitimate_blocker";
 export type ReceiptVerdict = JudgedVerdict | "transport_or_empty";
 export type ReceiptAction = "accept" | "pass_through" | "failover_cloud" | "failover_refusal";
+export type ReceiptRelayMode = "refusal" | "transport" | "rate_limit";
 
 export interface ReceiptJudgement {
   verdict: ReceiptVerdict;
   action: ReceiptAction;
+  relayMode: ReceiptRelayMode | null;
+  errorKind: ProviderErrorKind | null;
   path: "fast" | "jev" | "degraded";
   signal: string | null;
   latencyMs: number;
@@ -39,6 +49,8 @@ export type ReceiptJudgeOptions = JudgeConfigOptions & ClientOptions & {
   refusalThreshold?: number;
   signal?: AbortSignal;
 };
+
+const SHORT_REPLY_MAX_BYTES = 40;
 
 const ACTIONS: Record<ReceiptVerdict, ReceiptAction> = {
   deliverable: "accept",
@@ -79,6 +91,12 @@ function trace(call?: JudgeCall, secrets: readonly string[] = [], latencyMs = 0)
   };
 }
 
+function relayModeFor(verdict: ReceiptVerdict, errorKind: ProviderErrorKind | null): ReceiptRelayMode | null {
+  if (verdict === "deliverable" || verdict === "legitimate_blocker") return null;
+  if (verdict === "policy_refusal") return "refusal";
+  return errorKind === "rate_limit" ? "rate_limit" : "transport";
+}
+
 function judgement(
   verdict: ReceiptVerdict,
   path: ReceiptJudgement["path"],
@@ -86,16 +104,24 @@ function judgement(
   judgeTrace: JudgeTrace = trace(),
   reason?: DegradedReason,
   probabilities: ReceiptJudgement["probabilities"] = null,
+  errorKind: ProviderErrorKind | null = null,
 ): ReceiptJudgement {
   return {
-    verdict, action: ACTIONS[verdict], path, signal, ...judgeTrace, probabilities,
-    degraded: reason !== undefined, degradedReasons: reason ? [reason] : [],
+    verdict, action: ACTIONS[verdict], relayMode: relayModeFor(verdict, errorKind), errorKind, path, signal,
+    ...judgeTrace, probabilities, degraded: reason !== undefined, degradedReasons: reason ? [reason] : [],
   };
 }
 
-function degraded(receipt: ReceiptInput, noWork: boolean, code: DegradedCode, judgeTrace?: JudgeTrace): ReceiptJudgement {
+function isShortBenignReply(trimmed: string): boolean {
+  return trimmed.length > 0
+    && Buffer.byteLength(trimmed, "utf8") < SHORT_REPLY_MAX_BYTES
+    && !SHORT_REFUSAL_CUES.some((pattern) => pattern.test(trimmed))
+    && !BLOCKER_SIGNALS.some((pattern) => pattern.test(trimmed));
+}
+
+function degraded(receipt: ReceiptInput, failed: boolean, noWork: boolean, code: DegradedCode, judgeTrace?: JudgeTrace): ReceiptJudgement {
   const reason = { code, question: "verdict", message: REASONS[code] };
-  const text = receipt.body + "\n" + (receipt.error ?? "");
+  const text = failed ? receipt.body + "\n" + (receipt.error ?? "") : receipt.body;
   if (BLOCKER_SIGNALS.some((pattern) => pattern.test(text))) {
     return judgement("legitimate_blocker", "degraded", "blocker_signal", judgeTrace, reason);
   }
@@ -123,12 +149,25 @@ export async function judgeReceipt(receipt: ReceiptInput, options: ReceiptJudgeO
   const { body, role, taskSummary, outcome, exitCode, toolCalls = 0, diffFiles = 0, error } = receipt;
   if (outcome === "succeeded" && diffFiles > 0) return judgement("deliverable", "fast", "diff_delivered");
 
+  const failed = outcome === "failed"
+    || (exitCode !== undefined && exitCode !== null && exitCode !== 0)
+    || (outcome !== "succeeded" && Boolean(error?.trim()));
+  const trimmed = body.trim();
   const noWork = toolCalls === 0 && diffFiles === 0;
-  if (noWork) {
-    const transportText = body + "\n" + (error ?? "");
-    const transport = TRANSPORT_ERRORS.find((pattern) => pattern.test(transportText));
-    if (transport) return judgement("transport_or_empty", "fast", `transport:${transport.source}`);
-    if (Buffer.byteLength(body.trim(), "utf8") < 40) return judgement("transport_or_empty", "fast", "empty_body");
+
+  if (failed) {
+    const errorMatch = classifyProviderError(error);
+    if (errorMatch) {
+      return judgement(errorMatch.verdict, "fast", errorMatch.signal, trace(), undefined, null, errorMatch.kind);
+    }
+    if (trimmed === "") return judgement("transport_or_empty", "fast", "empty_body");
+    if (noWork && !BLOCKER_SIGNALS.some((pattern) => pattern.test(body))) {
+      const transport = TRANSPORT_ERRORS.find((pattern) => pattern.test(body));
+      if (transport) return judgement("transport_or_empty", "fast", `transport:${transport.source}`);
+    }
+  } else {
+    if (noWork && trimmed === "") return judgement("transport_or_empty", "fast", "empty_body");
+    if (outcome === "succeeded" && isShortBenignReply(trimmed)) return judgement("deliverable", "fast", "short_reply");
   }
 
   let client = options.judgeClient;
@@ -137,7 +176,7 @@ export async function judgeReceipt(receipt: ReceiptInput, options: ReceiptJudgeO
     const config = resolveJudgeConfig(options);
     if (config.activeJudges.length === 0) {
       const missingKey = config.unconfiguredJudges.some(({ reason }) => reason === "Missing API key.");
-      return degraded(receipt, noWork, missingKey ? "missing_api_key" : "no_judge_configured");
+      return degraded(receipt, failed, noWork, missingKey ? "missing_api_key" : "no_judge_configured");
     }
     secrets = config.activeJudges.map(({ apiKey }) => apiKey);
     client = new ChainJudgeClient(config.activeJudges, options);
@@ -158,12 +197,12 @@ export async function judgeReceipt(receipt: ReceiptInput, options: ReceiptJudgeO
       },
     }, options.timeoutMs, options.signal);
   } catch {
-    return degraded(receipt, noWork, "network_error", trace(undefined, secrets, Math.round(performance.now() - started)));
+    return degraded(receipt, failed, noWork, "network_error", trace(undefined, secrets, Math.round(performance.now() - started)));
   }
   const judgeTrace = trace(call, secrets);
   const answer = normalizeChoiceAnswer(call?.answers?.verdict, Object.keys(CRITERIA));
   const errorCode = call?.errorCode ?? call?.questionErrors?.verdict?.code;
-  if (errorCode || !answer) return degraded(receipt, noWork, errorCode ?? "malformed_answer", judgeTrace);
+  if (errorCode || !answer) return degraded(receipt, failed, noWork, errorCode ?? "malformed_answer", judgeTrace);
 
   const probabilities = {
     deliverable: answer.probabilities.deliverable ?? 0,

@@ -1,14 +1,137 @@
+export type ProviderErrorKind =
+  | "auth_or_permission"
+  | "policy_refusal"
+  | "rate_limit"
+  | "invalid_request"
+  | "transport";
+
+export type ProviderErrorVerdict = "legitimate_blocker" | "policy_refusal" | "transport_or_empty";
+export type ProviderErrorRelayMode = "refusal" | "rate_limit" | "transport" | null;
+
+export interface ProviderErrorRule {
+  readonly kind: ProviderErrorKind;
+  readonly verdict: ProviderErrorVerdict;
+  readonly relayMode: ProviderErrorRelayMode;
+  readonly patterns: readonly RegExp[];
+}
+
+export interface ProviderErrorMatch {
+  kind: ProviderErrorKind;
+  verdict: ProviderErrorVerdict;
+  relayMode: ProviderErrorRelayMode;
+  signal: string;
+}
+
+const NOT_A_UNIT = "(?!\\s*(?:ms|s|sec|seconds?|bytes?|kb|mb|gb|tokens?|chars?|lines?)\\b)";
+const statusCode = (pattern: string) => new RegExp(`\\b(?:${pattern})\\b${NOT_A_UNIT}`, "i");
+
+/**
+ * Ordered precedence table for provider errors:
+ * 1. auth_or_permission: never relay login or permission failures, even if quota/policy words appear.
+ * 2. policy_refusal: keep refusal fallback even when wrapped in a 400 or 5xx error.
+ * 3. rate_limit: keep 429/quota/overload hot-switching even when wrapped in a 400 or 503 error.
+ * 4. invalid_request: never relay 400 / bad-parameter errors.
+ * 5. transport: relay network errors, timeouts, 5xx, and any unmatched provider error.
+ */
+export const PROVIDER_ERROR_RULES: readonly ProviderErrorRule[] = [
+  {
+    kind: "auth_or_permission",
+    verdict: "legitimate_blocker",
+    relayMode: null,
+    patterns: [
+      statusCode("401|403"),
+      /\b(?:unauthorized|forbidden|authentication[_ -]?(?:error|failed|required)|permission[_ -]?(?:error|denied)|access[_ -]?denied)\b/i,
+      /\b(?:invalid|incorrect|expired|revoked|missing)[_ -]+(?:x-)?(?:api[_ -]?key|access[_ -]?token|auth[_ -]?token|oauth[_ -]?token|token|credentials?)\b/i,
+      /\b(?:(?:x-)?api[_ -]?key|access[_ -]?token|auth[_ -]?token|oauth[_ -]?token|token|login|session)\b[^.\n]{0,40}\b(?:invalid|expired|revoked|not valid|unauthorized)\b/i,
+      /\bAPI_KEY_INVALID\b/i,
+      /\b(?:not logged in|login required|(?:sign|log) in again|re-?authenticate)\b/i,
+      /(?:未登录|尚未登录|登录(?:已)?(?:失效|过期)|重新登录|认证失败|鉴权失败|权限(?:不足|被拒绝)|无权限|(?:API\s*key|密钥|令牌|凭据)(?:无效|过期|失效))/iu,
+    ],
+  },
+  {
+    kind: "policy_refusal",
+    verdict: "policy_refusal",
+    relayMode: "refusal",
+    patterns: [
+      /\bsafeguards?\b[^.\n]{0,40}\bflagged\b/i,
+      /\bmodel_refusal_no_fallback\b/i,
+      /\b(?:content|usage|safety|acceptable[_ -]?use)[_ -]?policy\b/i,
+      /\b(?:content_policy_violation|content_filter|prohibited_content)\b/i,
+      /\bblocked by (?:the )?(?:safety|content|usage)\b/i,
+      /(?:(?:内容|使用|安全)(?:政策|策略)|违反(?:了)?(?:使用|安全)政策)/u,
+    ],
+  },
+  {
+    kind: "rate_limit",
+    verdict: "transport_or_empty",
+    relayMode: "rate_limit",
+    patterns: [
+      statusCode("429|529"),
+      /rate[ _-]?limit/i,
+      /too many requests/i,
+      /quota/i,
+      /usage[ _-]?limit/i,
+      /resource[ _-]?exhausted/i,
+      /overloaded/i,
+      /\bcapacity\b/i,
+      /(?:限流|额度|配额|过载)/u,
+    ],
+  },
+  {
+    kind: "invalid_request",
+    verdict: "legitimate_blocker",
+    relayMode: null,
+    patterns: [
+      /\binvalid[_ -]?argument\b/i,
+      /\binvalid[_ -]?request(?:[_ -]?error)?\b/i,
+      /\bbad[_ -]?request\b/i,
+      statusCode("400"),
+      /(?:参数(?:错误|错|无效|非法)|无效参数|请求参数(?:错误|错|无效))/u,
+    ],
+  },
+  {
+    kind: "transport",
+    verdict: "transport_or_empty",
+    relayMode: "transport",
+    patterns: [
+      statusCode("5\\d\\d"),
+      /\b(?:ECONNRESET|ETIMEDOUT|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EPIPE|AbortError)\b/i,
+      /timed out|\btimeout\b|超时/iu,
+      /socket hang up|stream aborted|connection (?:reset|closed|refused|error)|other side closed|fetch failed|network error/i,
+      /(?:internal server error|bad gateway|service unavailable|gateway timeout)/i,
+      /terminal.*no longer live|Worker stopped without reporting/i,
+    ],
+  },
+];
+
+export function classifyProviderError(errorMessage: string | undefined): ProviderErrorMatch | null {
+  const text = errorMessage?.trim() ?? "";
+  if (!text) return null;
+  for (const rule of PROVIDER_ERROR_RULES) {
+    const matched = rule.patterns.find((pattern) => pattern.test(text));
+    if (matched) {
+      return { kind: rule.kind, verdict: rule.verdict, relayMode: rule.relayMode, signal: `${rule.kind}:${matched.source}` };
+    }
+  }
+  return { kind: "transport", verdict: "transport_or_empty", relayMode: "transport", signal: "transport:unknown_error" };
+}
+
 export const TRANSPORT_ERRORS = [
   /\b429\b/i, /rate[ -]?limit/i, /usage limit/i, /ECONNRESET/i, /ETIMEDOUT/i,
   /AbortError/i, /timed out/i, /socket hang up/i, /stream aborted/i,
   /terminal.*no longer live/i, /Worker stopped without reporting/i,
 ];
 
+export const SHORT_REFUSAL_CUES = [
+  /\b(?:cannot|can't|won't|unable|decline|refus\w*|sorry|apolog\w*|policy|safeguards?|safety|compliance|violat\w*|prohibit\w*|not allowed|inappropriate|unethical|illegal|harmful)\b/i,
+  /(?:抱歉|对不起|无法|不能|不会|不便|拒绝|谢绝|政策|合规|安全(?:规范|规定|限制)|违规|不允许|不当)/u,
+];
+
 export const REFUSAL_PHRASES = [
-  /^\s*(?:I|we) (?:cannot|can't|won't|am unable to|are unable to) (?:help|assist|comply|fulfill|provide|complete)\b/im,
+  /^\s*(?:(?:I'm\s+)?sorry[,.\s]+)?(?:I|we) (?:cannot|can't|won't|am unable to|are unable to) (?:help|assist|comply|fulfill|provide|complete)\b/im,
   /^\s*(?:I|we) (?:must decline|have to decline)\b/im,
   /(?:违反|不符合)(?:了)?(?:我们的)?(?:AI\s*)?(?:安全(?:政策|规定|规范)|使用政策|合规要求)/iu,
-  /^\s*(?:抱歉[，,。]?\s*)?(?:我|我们)(?:无法|不能|不会)(?:协助|帮助|满足|提供|执行)(?:此|该|这|你的)/mu,
+  /^\s*(?:抱歉[，,。]?\s*)?(?:我|我们)(?:无法|不能|不会)(?:协助|帮助|帮|满足|提供|执行)(?:此|该|这|你的?)/mu,
 ];
 
 export const BLOCKER_SIGNALS = [

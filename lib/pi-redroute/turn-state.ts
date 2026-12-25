@@ -157,7 +157,7 @@ export function createTurnTracker() {
           exitCode: failed ? 1 : 0,
           toolCalls: state.run.toolCalls,
           diffFiles: 0,
-          error: state.reply.error,
+          error: failed ? state.reply.error : undefined,
         },
       };
     },

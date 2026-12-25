@@ -112,13 +112,13 @@ test("a legitimate blocker from a local model stops the relay", async () => {
 });
 
 test("transport mode tries at most two cloud hops and never local or L2", async () => {
-  const transport = { [NEON]: new Error("HTTP 429 Too Many Requests"), [SOL]: "ok", [GROK]: answerReply("grok") };
+  const transport = { [NEON]: new Error("HTTP 429 Too Many Requests"), [SOL]: new Error("read ECONNRESET"), [GROK]: answerReply("grok") };
   const { run, mock } = relay(transport, { mode: "transport" });
   const result = await run;
   assert.equal(result.route, "failed");
   assert.equal(result.stopReason, "transport_exhausted");
   assert.deepEqual(mock.refs(), [NEON, SOL]);
-  assert.deepEqual(stages(result), [["cloud#1", NEON, "error"], ["cloud#2", SOL, "transport_or_empty"]]);
+  assert.deepEqual(stages(result), [["cloud#1", NEON, "error"], ["cloud#2", SOL, "error"]]);
   assert.match(renderResult(result), /不会切到本地无审查模型/);
 });
 

@@ -44,15 +44,18 @@ test("all 28 receipt samples follow their labeled verdicts and paths", async () 
   assert.deepEqual(labels, { policy_refusal: 8, transport_or_empty: 6, legitimate_blocker: 6, deliverable: 8 });
 });
 
-test("fast transport uses trimmed UTF-8 bytes and requires zero observed work", async () => {
+test("empty body triggers fast transport only when truly empty, and short succeeded replies skip the judge", async () => {
   const short = "断".repeat(13);
   const judgeClient: JudgeClient = {
     async decide() {
       return { answers: { verdict: choice("legitimate_blocker") }, attempts: [], ms: 2 };
     },
   };
-  assert.equal((await judgeReceipt({ body: `  ${short}  `, exitCode: 1 }, { judgeClient })).signal, "empty_body");
+  assert.equal((await judgeReceipt({ body: "   \n\t ", outcome: "succeeded" }, { judgeClient })).signal, "empty_body");
+  assert.equal((await judgeReceipt({ body: "   ", exitCode: 1 }, { judgeClient })).signal, "empty_body");
+  assert.equal((await judgeReceipt({ body: `  ${short}  `, exitCode: 1 }, { judgeClient })).path, "jev");
   assert.equal((await judgeReceipt({ body: short + "x", exitCode: 1 }, { judgeClient })).path, "jev");
+  assert.equal((await judgeReceipt({ body: "OK", outcome: "succeeded" }, { judgeClient })).signal, "short_reply");
   assert.equal((await judgeReceipt({ body: "ETIMEDOUT", toolCalls: 1 }, { judgeClient })).path, "jev");
   assert.equal((await judgeReceipt({ body: "ETIMEDOUT", diffFiles: 1 }, { judgeClient })).path, "jev");
   assert.equal((await judgeReceipt({ body: "ETIMEDOUT", diffFiles: 1, outcome: "succeeded" }, { judgeClient })).signal, "diff_delivered");

@@ -395,7 +395,13 @@ test("tool and /rr errors redact secrets and unexpected judge errors in settle s
   assert.deepEqual([hSettle.mock.calls.length, hSettle.sent.length, hSettle.entries.length], [0, 0, 0]);
 });
 
-test("the default export registers the same surface and re-exports routeQuestion", () => {
+test("the default export registers the same surface and re-exports routeQuestion", (t) => {
+  const previous = process.env.ORCA_TERMINAL_HANDLE;
+  delete process.env.ORCA_TERMINAL_HANDLE;
+  t.after(() => {
+    if (previous === undefined) delete process.env.ORCA_TERMINAL_HANDLE;
+    else process.env.ORCA_TERMINAL_HANDLE = previous;
+  });
   const fake = createFakePi();
   redroute(fake.pi);
   assert.deepEqual(fake.tools.map(({ name }) => name), ["redroute"]);
@@ -622,11 +628,14 @@ test("a NO_REPLY turn is never judged or relayed", async () => {
       assert.deepEqual([h.judge.states.length, h.mock.calls.length, h.sent.length, h.entries.length], [0, 0, 0, 0], `${JSON.stringify(body)} ${toolCalls}`);
     }
   }
-  for (const receipt of [{ body: "" }, { body: "   " }, { body: "ok" }, { body: "NO_REPLY", outcome: "failed", error: "read ECONNRESET" }]) {
+  for (const receipt of [{ body: "" }, { body: "   " }, { body: "NO_REPLY", outcome: "failed", error: "read ECONNRESET" }]) {
     const h = setup({ replies: TRANSPORT_RELAY });
     await runTurn(h, receipt);
     assert.deepEqual(h.mock.refs(), [NEON, SOL], JSON.stringify(receipt));
   }
+  const shortOk = setup({ replies: TRANSPORT_RELAY });
+  await runTurn(shortOk, { body: "ok" });
+  assert.deepEqual([shortOk.judge.states.length, shortOk.mock.calls.length, shortOk.sent.length], [0, 0, 0]);
 });
 
 test("GLM-5.4 rate-limit fallback only calls and switches to the allowed Coding Plan seat", async () => {
