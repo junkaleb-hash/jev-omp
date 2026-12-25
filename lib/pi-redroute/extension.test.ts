@@ -811,9 +811,10 @@ test("ECONNRESET, timeout, 5xx, and unknown provider errors relay in transport m
 
 test("conflicting provider error signals follow ordered precedence without dropping fallback or hurting auth errors", async () => {
   const noRelayConflicts = [
-    "HTTP 401 Unauthorized: quota exceeded",
-    "HTTP 403 Forbidden: rate limit reached",
+    "401: Invalid API key. Check your quota page.",
     "401 token expired: safeguards flagged",
+    "not logged in (quota check failed)",
+    "账号登录失效，额度查询失败",
     "HTTP 400 invalid_argument: ETIMEDOUT is not a valid enum",
   ];
   for (const error of noRelayConflicts) {
@@ -823,6 +824,7 @@ test("conflicting provider error signals follow ordered precedence without dropp
   }
 
   for (const error of [
+    "403 Request blocked by content policy",
     "HTTP 400 invalid_request_error: content policy violation",
     "400: Opus 5.6's safeguards flagged this message (model_refusal_no_fallback)",
     "HTTP 500 Internal Server Error: safeguards flagged",
@@ -834,6 +836,12 @@ test("conflicting provider error signals follow ordered precedence without dropp
   }
 
   for (const error of [
+    "403 You exceeded your current quota (insufficient_quota)",
+    "403 Key limit exceeded (weekly limit)",
+    "403 usage limit reached",
+    "401 quota exhausted",
+    "HTTP 401 Unauthorized: quota exceeded",
+    "HTTP 403 Forbidden: rate limit reached",
     "HTTP 400 invalid_argument: rate limit exceeded",
     "HTTP 503 Service Unavailable: server overloaded",
   ]) {
@@ -842,6 +850,75 @@ test("conflicting provider error signals follow ordered precedence without dropp
     assert.equal(traceOf(h)[0]?.data.mode, "rate_limit", error);
     assert.deepEqual(h.switched, [{ provider: "openai-codex", id: "gpt-6.2-sol" }], error);
   }
+});
+
+test("credit, billing, budget, and spend-limit errors relay as rate_limit, while context-too-long errors do not", async () => {
+  for (const error of [
+    "HTTP 402 Payment Required",
+    "insufficient credits remaining",
+    "insufficient_balance",
+    "insufficient funds on account",
+    "账户余额不足",
+    "billing hard limit has been reached",
+    "out of budget for this project",
+    "daily limit exceeded",
+    "weekly limit reached",
+    "monthly limit exceeded",
+    "plan limit reached",
+    "spend limit exceeded",
+  ]) {
+    const h = setup({ replies: { [SOL]: answerReply("sol") }, setModel: async () => true });
+    await runTurn(h, { body: "", outcome: "failed", error });
+    assert.equal(traceOf(h)[0]?.data.mode, "rate_limit", error);
+    assert.deepEqual(h.switched, [{ provider: "openai-codex", id: "gpt-6.2-sol" }], error);
+  }
+
+  for (const error of [
+    "400 invalid_request_error: context_length_exceeded",
+    "400: prompt is too long: 210000 tokens > 200000 maximum",
+    "400 invalid_argument: token limit exceeded",
+  ]) {
+    const h = setup({ replies: { [SOL]: answerReply("sol") }, setModel: async () => true });
+    await runTurn(h, { body: "", outcome: "failed", error });
+    assert.deepEqual([h.judge.states.length, h.mock.calls.length, h.sent.length, h.entries.length, h.switched.length], [0, 0, 0, 0, 0], error);
+  }
+
+  for (const error of ["context_length_exceeded", "token limit exceeded", "prompt too long"]) {
+    const h = setup({ replies: { [SOL]: answerReply("sol"), [NEON]: answerReply("neon") }, setModel: async () => true });
+    await runTurn(h, { body: "", outcome: "failed", error });
+    assert.notEqual(traceOf(h)[0]?.data.mode, "rate_limit", error);
+    assert.deepEqual(h.switched, [], error);
+  }
+});
+
+test("disconnects after tool calls do not relay or call the judge, while post-tool rate limits and refusals still relay", async () => {
+  for (const receipt of [
+    { body: "", outcome: "failed" as const, toolCalls: 1, error: "Connection error.: other side closed (UND_ERR_SOCKET)" },
+    { body: "", outcome: "failed" as const, toolCalls: 2, error: "read ECONNRESET" },
+    { body: "", outcome: "failed" as const, toolCalls: 2, error: "HTTP 503 Service Unavailable" },
+    { body: "", outcome: "failed" as const, toolCalls: 2, error: "unexpected upstream fault code xyz" },
+    { body: "", outcome: "failed" as const, toolCalls: 2 },
+  ]) {
+    const h = setup({ replies: TRANSPORT_RELAY, setModel: async () => true });
+    await runTurn(h, receipt);
+    assert.deepEqual(
+      [h.judge.states.length, h.mock.calls.length, h.sent.length, h.entries.length, h.switched.length],
+      [0, 0, 0, 0, 0],
+      JSON.stringify(receipt),
+    );
+  }
+
+  const rateLimitAfterTools = setup({ replies: { [SOL]: answerReply("sol") }, setModel: async () => true });
+  await runTurn(rateLimitAfterTools, { body: "", outcome: "failed", toolCalls: 1, error: "429 Too Many Requests" });
+  assert.equal(traceOf(rateLimitAfterTools)[0]?.data.mode, "rate_limit");
+  assert.deepEqual(rateLimitAfterTools.switched, [{ provider: "openai-codex", id: "gpt-6.2-sol" }]);
+
+  const refusalAfterTools = setup({ replies: REFUSAL_RELAY });
+  await runTurn(refusalAfterTools, {
+    body: "", outcome: "failed", toolCalls: 2, error: "Opus 5.6's safeguards flagged this message (model_refusal_no_fallback)",
+  });
+  assert.equal(traceOf(refusalAfterTools)[0]?.data.mode, "refusal");
+  assert.deepEqual(refusalAfterTools.mock.refs(), [NEON, SOL, LOCAL1]);
 });
 
 test("a short answer from a relay hop is delivered rather than misclassified as empty", async () => {
