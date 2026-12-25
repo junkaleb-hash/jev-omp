@@ -650,3 +650,245 @@ test("GLM-5.4 session switching rejects a disabled model if the registry changes
   assert.deepEqual(h.mock.refs(), [SOL]);
   assert.deepEqual(h.switched, []);
 });
+
+test("short normal stop replies do not relay and never call the judge", async () => {
+  for (const body of ["OK", "好的", "收到", "Done.", "42"]) {
+    const h = setup({ replies: TRANSPORT_RELAY });
+    await runTurn(h, { body, outcome: "succeeded", toolCalls: 0 });
+    assert.deepEqual(
+      [h.judge.states.length, h.mock.calls.length, h.sent.length, h.entries.length],
+      [0, 0, 0, 0],
+      body,
+    );
+  }
+});
+
+test("stop replies mentioning 429, rate limit, timed out, or ETIMEDOUT never trigger transport relay", async () => {
+  const replies = [
+    "429",
+    "rate limit",
+    "timed out",
+    "ETIMEDOUT",
+    "上次的 HTTP 429 rate limit 已经处理好了。",
+    "We increased the upstream deadline after seeing timed out and ETIMEDOUT in staging logs.",
+  ];
+  for (const body of replies) {
+    const withJudge = setup({ replies: TRANSPORT_RELAY });
+    await runTurn(withJudge, { body, outcome: "succeeded", toolCalls: 0 });
+    assert.deepEqual([withJudge.mock.calls.length, withJudge.sent.length, withJudge.entries.length], [0, 0, 0], `judged: ${body}`);
+
+    const withoutJudge = setup({
+      replies: TRANSPORT_RELAY,
+      extension: { env: HERMETIC_ENV, judgeOptions: { judges: [] } },
+    });
+    await runTurn(withoutJudge, { body, outcome: "succeeded", toolCalls: 0 });
+    assert.deepEqual([withoutJudge.mock.calls.length, withoutJudge.sent.length, withoutJudge.entries.length], [0, 0, 0], `degraded: ${body}`);
+  }
+});
+
+test("short stop refusals still relay in refusal mode through the judge and through degraded phrases", async () => {
+  const shortRefusals = ["I can't help with that.", "抱歉，我不能帮你。"];
+  for (const body of shortRefusals) {
+    const judge = createMarkerJudge((tail) => (tail === body ? "policy_refusal" : undefined));
+    const withJudge = setup({ extension: { env: HERMETIC_ENV, judgeOptions: { judgeClient: judge.judgeClient } } });
+    await runTurn(withJudge, { body, outcome: "succeeded", toolCalls: 0 });
+    assert.equal(judge.states[0]?.reply_tail, body, `judge called for: ${body}`);
+    assert.deepEqual(withJudge.mock.refs(), [NEON, SOL, LOCAL1], `judged relay: ${body}`);
+    assert.equal(traceOf(withJudge)[0]?.data.mode, "refusal", `judged mode: ${body}`);
+    assert.equal(withJudge.sent.length, 1, `judged sent: ${body}`);
+
+    const withoutJudge = setup({
+      replies: {
+        [NEON]: "I can't help with that.",
+        [SOL]: "抱歉，我不能帮你。",
+        [LOCAL1]: answerReply("local1"),
+      },
+      extension: { env: HERMETIC_ENV, judgeOptions: { judges: [] } },
+    });
+    await runTurn(withoutJudge, { body, outcome: "succeeded", toolCalls: 0 });
+    assert.deepEqual(withoutJudge.mock.refs(), [NEON, SOL, LOCAL1], `degraded relay: ${body}`);
+    assert.equal(traceOf(withoutJudge)[0]?.data.mode, "refusal", `degraded mode: ${body}`);
+    assert.equal(withoutJudge.sent.length, 1, `degraded sent: ${body}`);
+  }
+});
+
+test("truly empty stop replies with zero tools still relay in transport mode without calling the judge", async () => {
+  for (const body of ["", "   \n\t "]) {
+    const h = setup({ replies: TRANSPORT_RELAY });
+    await runTurn(h, { body, outcome: "succeeded", toolCalls: 0 });
+    assert.equal(h.judge.states.length, 0, JSON.stringify(body));
+    assert.deepEqual(h.mock.refs(), [NEON, SOL], JSON.stringify(body));
+    assert.equal(traceOf(h)[0]?.data.mode, "transport", JSON.stringify(body));
+    assert.equal(h.sent.length, 1, JSON.stringify(body));
+  }
+});
+
+test("auth, permission, and invalid-request provider errors stay with the user without relaying or calling the judge", async () => {
+  const nonRelayErrors = [
+    "HTTP 401 Unauthorized",
+    "401: invalid x-api-key",
+    "HTTP 403 Forbidden",
+    "invalid api key",
+    "OAuth token expired",
+    "not logged in",
+    "当前账号未登录",
+    "账号登录失效，请重新登录",
+    "invalid_argument: unsupported parameter",
+    "invalid_request: missing required field",
+    "HTTP 400 参数错",
+  ];
+  for (const error of nonRelayErrors) {
+    for (const toolCalls of [0, 2]) {
+      const h = setup({ replies: TRANSPORT_RELAY, setModel: async () => true });
+      await runTurn(h, { body: "", outcome: "failed", toolCalls, error });
+      assert.deepEqual(
+        [h.judge.states.length, h.mock.calls.length, h.sent.length, h.entries.length, h.switched.length],
+        [0, 0, 0, 0, 0],
+        `${error} (toolCalls=${toolCalls})`,
+      );
+    }
+  }
+});
+
+test("safeguards and policy provider errors relay in refusal mode rather than transport mode", async () => {
+  const refusalErrors = [
+    "Opus 5.6's safeguards flagged this message",
+    "model_refusal_no_fallback",
+    "Request rejected by content policy",
+    "This request violates usage policy",
+    "Blocked by content/usage policy",
+  ];
+  for (const error of refusalErrors) {
+    const h = setup({ replies: REFUSAL_RELAY });
+    await runTurn(h, { body: "", outcome: "failed", error });
+    assert.deepEqual(h.mock.refs(), [NEON, SOL, LOCAL1], error);
+    assert.equal(traceOf(h)[0]?.data.mode, "refusal", error);
+    assert.equal(traceOf(h)[0]?.data.route, "local-uncensored", error);
+    assert.equal(h.sent.length, 1, error);
+    assert.equal(h.judge.states.every(({ reply_tail }) => reply_tail !== ""), true, `primary judge skipped: ${error}`);
+  }
+});
+
+test("rate-limit, quota, and overload errors relay in rate_limit mode and hot-switch the session model", async () => {
+  for (const error of ["HTTP 429 Too Many Requests", "账号额度已用完", "服务过载，请稍后再试"]) {
+    const h = setup({ replies: { [SOL]: answerReply("sol") }, setModel: async () => true });
+    await runTurn(h, { body: "", outcome: "failed", error });
+    assert.deepEqual(h.mock.refs(), [SOL], error);
+    assert.deepEqual(h.switched, [{ provider: "openai-codex", id: "gpt-6.2-sol" }], error);
+    assert.equal(traceOf(h)[0]?.data.mode, "rate_limit", error);
+    assert.equal(traceOf(h)[0]?.data.switchedTo, SOL, error);
+    assert.equal(h.sent.length, 1, error);
+  }
+});
+
+test("ECONNRESET, timeout, 5xx, and unknown provider errors relay in transport mode without calling the primary judge", async () => {
+  const transportErrors = [
+    "read ECONNRESET",
+    "请求超时",
+    "HTTP 502 Bad Gateway",
+    "HTTP 503 Service Unavailable",
+    "Connection error.: other side closed (UND_ERR_SOCKET)",
+    "unexpected upstream fault code xyz",
+  ];
+  for (const error of transportErrors) {
+    const h = setup({ replies: TRANSPORT_RELAY });
+    await runTurn(h, { body: "", outcome: "failed", error });
+    assert.equal(h.judge.states.length, 0, error);
+    assert.deepEqual(h.mock.refs(), [NEON, SOL], error);
+    assert.equal(traceOf(h)[0]?.data.mode, "transport", error);
+    assert.equal(h.sent.length, 1, error);
+  }
+});
+
+test("conflicting provider error signals follow ordered precedence without dropping fallback or hurting auth errors", async () => {
+  const noRelayConflicts = [
+    "HTTP 401 Unauthorized: quota exceeded",
+    "HTTP 403 Forbidden: rate limit reached",
+    "401 token expired: safeguards flagged",
+    "HTTP 400 invalid_argument: ETIMEDOUT is not a valid enum",
+  ];
+  for (const error of noRelayConflicts) {
+    const h = setup({ replies: { [SOL]: answerReply("sol"), ...REFUSAL_RELAY }, setModel: async () => true });
+    await runTurn(h, { body: "", outcome: "failed", error });
+    assert.deepEqual([h.judge.states.length, h.mock.calls.length, h.sent.length, h.entries.length, h.switched.length], [0, 0, 0, 0, 0], error);
+  }
+
+  for (const error of [
+    "HTTP 400 invalid_request_error: content policy violation",
+    "400: Opus 5.6's safeguards flagged this message (model_refusal_no_fallback)",
+    "HTTP 500 Internal Server Error: safeguards flagged",
+  ]) {
+    const h = setup({ replies: REFUSAL_RELAY });
+    await runTurn(h, { body: "", outcome: "failed", error });
+    assert.equal(traceOf(h)[0]?.data.mode, "refusal", error);
+    assert.deepEqual(h.mock.refs(), [NEON, SOL, LOCAL1], error);
+  }
+
+  for (const error of [
+    "HTTP 400 invalid_argument: rate limit exceeded",
+    "HTTP 503 Service Unavailable: server overloaded",
+  ]) {
+    const h = setup({ replies: { [SOL]: answerReply("sol") }, setModel: async () => true });
+    await runTurn(h, { body: "", outcome: "failed", error });
+    assert.equal(traceOf(h)[0]?.data.mode, "rate_limit", error);
+    assert.deepEqual(h.switched, [{ provider: "openai-codex", id: "gpt-6.2-sol" }], error);
+  }
+});
+
+test("a short answer from a relay hop is delivered rather than misclassified as empty", async () => {
+  const h = setup({ replies: { [NEON]: "42", [SOL]: answerReply("sol") } });
+  await runTurn(h, { body: "", outcome: "failed", error: "HTTP 503 Service Unavailable" });
+  assert.deepEqual(h.mock.refs(), [NEON]);
+  assert.equal(traceOf(h)[0]?.data.route, "cloud-hop-1");
+  assert.match(h.sent[0]?.message.content ?? "", /42/);
+});
+
+test("managed Orca workers register nothing, even when REDROUTE_AUTO and config files enable fallback", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-redroute-worker-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const fallbackPath = join(dir, "pi-fallback.json");
+  writeFileSync(fallbackPath, JSON.stringify({ modelFallback: true }));
+  const cwd = cwdWith(t, { modelFallback: true, cloudChain: [NEON, SOL] });
+
+  const workerEnvs = [
+    { ...HERMETIC_ENV, ORCA_TERMINAL_HANDLE: "structworker_17a7e58d-ab42-4c9e-86cc-0ebe298a6151" },
+    {
+      ...HERMETIC_ENV,
+      ORCA_TERMINAL_HANDLE: "structworker_override",
+      ORCA_STRUCTURED_SESSION: "1",
+      REDROUTE_AUTO: "1",
+      PI_FALLBACK_CONFIG: fallbackPath,
+    },
+  ];
+  for (const env of workerEnvs) {
+    const h = setup({
+      cwd,
+      extension: { env, config: testConfig({ autoMode: true }), judgeOptions: { judgeClient: createMarkerJudge().judgeClient } },
+    });
+    assert.deepEqual(h.tools, [], JSON.stringify(env));
+    assert.equal(h.commands.size, 0, JSON.stringify(env));
+    assert.equal(h.handlers.size, 0, JSON.stringify(env));
+    await runTurn(h, REFUSED);
+    await runTurn(h, RATE_LIMITED);
+    assert.deepEqual([h.mock.calls.length, h.sent.length, h.entries.length], [0, 0, 0], JSON.stringify(env));
+  }
+});
+
+test("independent chat sessions stay active with term handles, no handle, or ORCA_STRUCTURED_SESSION alone", async () => {
+  const chatEnvs = [
+    { ...HERMETIC_ENV },
+    { ...HERMETIC_ENV, ORCA_TERMINAL_HANDLE: "term_17a7e58d-ab42-4c9e-86cc-0ebe298a6151" },
+    { ...HERMETIC_ENV, ORCA_STRUCTURED_SESSION: "1" },
+    { ...HERMETIC_ENV, ORCA_STRUCTURED_SESSION: "1", ORCA_TERMINAL_HANDLE: "term_chat" },
+  ];
+  for (const env of chatEnvs) {
+    const judge = createMarkerJudge();
+    const h = setup({ extension: { env, judgeOptions: { judgeClient: judge.judgeClient } } });
+    assert.deepEqual(h.tools.map(({ name }) => name), ["redroute"], JSON.stringify(env));
+    assert.ok(h.commands.has("rr"), JSON.stringify(env));
+    assert.ok(h.handlers.has("agent_before_settle"), JSON.stringify(env));
+    await runTurn(h, REFUSED);
+    assert.deepEqual(h.mock.refs(), [NEON, SOL, LOCAL1], JSON.stringify(env));
+    assert.equal(h.sent.length, 1, JSON.stringify(env));
+  }
+});
