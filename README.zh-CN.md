@@ -86,18 +86,19 @@ jev-route pick --brief "Find where quota adapters are registered" --json --tiers
 
 在 Pi 自身重试、Command Code 调度器轮换账号之后，扩展按结构化的回复状态和报错决定是否接力：
 
-- **429、额度、过载或容量错误。** 不调判官。按该模型的 `fallbackChains` 接力提问，再把会话热切到答出的云端模型。没有条目的模型最多两跳云端。`[]` 表示不回退。限流永不落到本地模型。
+- **429、额度、余额、计费限额、过载或容量错误（`429`、`529`、`402`、quota、insufficient credits/balance/funds、余额不足、billing、out of budget、key/daily/weekly/monthly/plan/spend limit、过载）。** 不调判官。按该模型的 `fallbackChains` 接力提问，再把会话热切到答出的云端模型。没有条目的模型最多两跳云端。`[]` 表示不回退。限流永不落到本地模型。
 - **拒答。** 包含正常结束里的拒答（包括 `"I can't help with that."`、`"抱歉，我不能帮你。"` 这类短拒答，先走 Jev 判官，无判官时走降级短语）以及服务商拒答报错（`safeguards flagged`、`model_refusal_no_fallback`、`content/usage policy`）。最多两跳其他厂商云端，再走 `localChain`，最后由 `powerModel` 拆解汇总。
-- **断链和真正为空的回复。** `ECONNRESET`、超时、`5xx`、未知服务商报错，或 0 工具调用且正文真为空的 `stop` 回复。最多两跳云端，除非云端跳本身拒答，否则不切本地模型。
+- **断链和真正为空的回复（仅 0 工具调用）。** 0 工具调用时的 `ECONNRESET`、超时、`5xx`、未知服务商报错，或 0 工具调用且正文真为空的 `stop` 回复。最多两跳云端，除非云端跳本身拒答，否则不切本地模型。
 
 ### 哪些情况不会接力
 
 - **正常短回复。** 正常结束且不足 40 字节、不含拒答或阻塞线索的正文（如 `"OK"`、`"好的"`、`"收到"`、`"Done."`、`"42"`）直接放行，不接力也不调判官。
 - **正文里提到报错词。** 正常结束的正文里出现 `429`、`rate limit`、`timed out`、`ETIMEDOUT`，不当作断线证据。
-- **登录、权限或参数错误。** `401`、`403`、invalid api key、token expired、not logged in、未登录、登录失效，以及 `400`、`invalid_argument`、`invalid_request` 不接力，原报错留给用户。
+- **用过工具后的断链。** 本轮调用过工具之后再断网或空失败，直接不接力也不调判官，把原报错留给用户。用过工具后遇到额度/限流或明确拒答，仍照旧接力。
+- **登录、权限或参数错误。** 明说密钥或登录失效（invalid api key、token expired、not logged in、未登录、登录失效），裸 `401`/`403`、forbidden、permission denied，以及 `400`、`invalid_argument`、`invalid_request` 不接力，原报错留给用户。
 - **主动静默。** 正常结束且正文恰好是 `NO_REPLY` 时，不判定也不接力。
 
-一条报错同时命中多类时，按固定顺序表判定：登录与权限优先于拒答，拒答优先于限流，限流优先于参数错，参数错优先于断链。比如带 `quota` 字样的 `401` 仍按登录失效处理不接力，带 `safeguards flagged` 的 `400` 仍按拒答接力。
+一条报错同时命中多类时，按 6 级顺序表判定：明说登录或密钥失效优先，其次拒答，其次额度与限流，其次裸 `401`/`403` 与权限不足，其次参数错，最后断链。比如带 `quota` 提示的 `Invalid API key` 仍按密钥失效处理不接力，`403 insufficient_quota` 或 `403 Key limit exceeded` 走限流接力并热切，`403 content policy` 或带 `safeguards flagged` 的 `400` 走拒答接力。
 
 ### 配置
 

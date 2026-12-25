@@ -86,18 +86,19 @@ When `ORCA_TERMINAL_HANDLE` starts with `structworker_`, the extension registers
 
 After Pi's own retries and Command Code account rotation finish, the extension inspects the settled reply and error metadata:
 
-- **Rate limits, quota, and overload errors (`429`, `529`, quota, overload, capacity).** Skip the judge, relay through the model's `fallbackChains` entry (or up to two derived cloud hops if unmatched), and switch the session to the cloud model that answered. `[]` turns fallback off for that model. Rate limits never reach a local model.
+- **Rate limits, quota, billing, and overload errors (`429`, `529`, `402`, quota, insufficient credits/balance/funds, billing, out of budget, key/daily/weekly/monthly/plan/spend limits, overload, capacity).** Skip the judge, relay through the model's `fallbackChains` entry (or up to two derived cloud hops if unmatched), and switch the session to the cloud model that answered. `[]` turns fallback off for that model. Rate limits never reach a local model.
 - **Refusals.** Both refusal replies on `stop` (including short refusals such as `"I can't help with that."` or `"抱歉，我不能帮你。"`, judged by Jev or by degraded refusal phrases when no judge is configured) and refusal errors (`safeguards flagged`, `model_refusal_no_fallback`, content or usage policy). Relays across up to two cloud hops on other vendors, then `localChain`, then decompose-and-merge through `powerModel`.
-- **Disconnects and truly empty replies.** Provider transport errors (`ECONNRESET`, timeouts, `5xx`, or unknown provider errors) or a truly empty `stop` reply with zero tool calls. Relays across up to two cloud hops and never reaches a local model unless a cloud hop refuses.
+- **Disconnects and truly empty replies (zero tool calls only).** Provider transport errors (`ECONNRESET`, timeouts, `5xx`, or unknown provider errors) or a truly empty `stop` reply when zero tools have run. Relays across up to two cloud hops and never reaches a local model unless a cloud hop refuses.
 
 ### What never triggers a relay
 
 - **Short normal replies.** Succeeded `stop` replies under 40 UTF-8 bytes without refusal or blocker cues (such as `"OK"`, `"好的"`, `"收到"`, `"Done."`, or `"42"`) skip the judge and stay as is.
 - **Normal replies mentioning error words.** Reply text on `stop` is never treated as disconnect evidence, even when it mentions `429`, `rate limit`, `timed out`, or `ETIMEDOUT`.
-- **Auth, permission, and bad-request errors.** Provider errors with `401`, `403`, invalid API key, expired token, not logged in, `400`, `invalid_argument`, or `invalid_request` stay with the user without relaying.
+- **Disconnects after tool calls.** Once tools have run in the turn, transport disconnects and empty failed replies stay with the user without calling the judge or relaying. Quota/rate-limit errors and explicit refusals still relay after tools.
+- **Auth, permission, and bad-request errors.** Provider errors naming login or key failure (invalid API key, expired token, not logged in), bare `401`/`403`/forbidden/permission denied, and `400`/`invalid_argument`/`invalid_request` stay with the user without relaying.
 - **Chosen silence.** A succeeded reply that is exactly `NO_REPLY` is neither judged nor relayed.
 
-When one error message matches multiple categories, one ordered rule table decides: auth and permission first, then refusal, then rate limit, then invalid request, then transport. For example, a `401` error that mentions quota stays an auth error and does not relay, while a `400` error that mentions `safeguards flagged` relays as a refusal.
+When one error message matches multiple categories, one ordered rule table decides: explicit login or key failure first, then refusal, then quota and rate limit, then bare `401`/`403` or permission denied, then invalid request, then transport. For example, a `401` naming an invalid API key with a quota hint stays an auth error and does not relay; a `403` naming `insufficient_quota` or `Key limit exceeded` relays as `rate_limit`; a `403` naming content policy or a `400` naming `safeguards flagged` relays as `refusal`.
 
 ### Configuration
 
