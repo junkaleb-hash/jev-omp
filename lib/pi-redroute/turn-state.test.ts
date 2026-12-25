@@ -260,20 +260,6 @@ test("new, resume, and fork sessions clear the stale question; reload and startu
   }
 });
 
-test("only a failed reply's error message marks the run rate-limited, never reply text", () => {
-  const settle = (reply: ReturnType<typeof assistant>) => {
-    const tracker = createTurnTracker();
-    tracker.onBeforeAgentStart({ messageType: "user", prompt: QUESTION });
-    tracker.onTurnStart();
-    tracker.onMessageEnd(reply);
-    return tracker.getSettleSnapshot({ outcome: "completed" }).rateLimited;
-  };
-  assert.equal(settle(assistant("", { stopReason: "error", errorMessage: "429 Too Many Requests" })), true);
-  assert.equal(settle(assistant("Retry with backoff when the API returns 429 or a rate limit error.")), false);
-  assert.equal(settle(assistant("", { stopReason: "error", errorMessage: "read ECONNRESET" })), false);
-  assert.equal(settle(assistant("partial", { stopReason: "aborted", errorMessage: "429 Too Many Requests" })), false);
-});
-
 test("a settled NO_REPLY is chosen silence, while empty, short, and failed replies are still checked", () => {
   const check = (text: string, extra: { stopReason?: string; toolCalls?: number; outcome?: "completed" | "error" } = {}) => {
     const tracker = createTurnTracker();

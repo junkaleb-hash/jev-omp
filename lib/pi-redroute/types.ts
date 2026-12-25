@@ -135,8 +135,6 @@ export interface SettleSnapshot {
   question: string | null;
   aborted: boolean;
   shouldCheck: boolean;
-  /** The settled reply failed with a 429, quota, or overload error, so no judge call is needed. */
-  rateLimited: boolean;
   receipt: ReceiptInput;
 }
 

@@ -3,7 +3,6 @@ import { join } from "node:path";
 import { isAllowedModelSeat, stripThinkingSuffix } from "../jev-router/catalog.ts";
 import type { Env } from "../jev-router/config.ts";
 import { piFallbackPath, selectorList } from "../jev-router/configured-seats.ts";
-import { classifyProviderError } from "../jev-router/receipt-signals.ts";
 
 /**
  * Keys are `provider/model` selectors or trailing-`*` prefix wildcards (`provider/*`, `provider/prefix*`), values are
@@ -23,11 +22,6 @@ export const DEFAULT_FALLBACK_CHAINS: FallbackChains = {
   "zhipu/glm-5.3-flash": ["zhipu-2/glm-5.3-flash"],
   "openai-codex/*": [],
 };
-
-/** A provider error that another account or model could serve: 429, quota, overload, or capacity. */
-export function isRateLimitError(errorMessage: string | undefined): boolean {
-  return classifyProviderError(errorMessage)?.kind === "rate_limit";
-}
 
 export { stripThinkingSuffix };
 

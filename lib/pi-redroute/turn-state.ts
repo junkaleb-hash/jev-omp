@@ -1,4 +1,3 @@
-import { isRateLimitError } from "./model-fallback.ts";
 import type {
   PiAgentBeforeSettleEvent,
   PiBeforeAgentStartEvent,
@@ -148,7 +147,6 @@ export function createTurnTracker() {
         question,
         aborted,
         shouldCheck: !state.run.autoRouted && !aborted && !silent && state.reply.received && Boolean(question),
-        rateLimited: state.reply.stopReason === "error" && isRateLimitError(state.reply.error),
         receipt: {
           body: state.reply.text,
           taskSummary: (question ?? "").slice(0, 500),

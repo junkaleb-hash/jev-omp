@@ -141,9 +141,16 @@ export async function judgeReceipt(receipt: ReceiptInput, options: ReceiptJudgeO
   if (failed) {
     const errorMatch = classifyProviderError(error);
     if (errorMatch) {
+      if (errorMatch.kind === "transport" && !noWork) {
+        return judgement("legitimate_blocker", "fast", "transport_after_tools", trace(), undefined, null, "transport");
+      }
       return judgement(errorMatch.verdict, "fast", errorMatch.signal, trace(), undefined, null, errorMatch.kind);
     }
-    if (trimmed === "") return judgement("transport_or_empty", "fast", "empty_body");
+    if (trimmed === "") {
+      return noWork
+        ? judgement("transport_or_empty", "fast", "empty_body")
+        : judgement("legitimate_blocker", "fast", "empty_after_tools");
+    }
     if (noWork && !BLOCKER_SIGNALS.some((pattern) => pattern.test(body))) {
       const transport = TRANSPORT_ERRORS.find((pattern) => pattern.test(body));
       if (transport) return judgement("transport_or_empty", "fast", `transport:${transport.source}`);

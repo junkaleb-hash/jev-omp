@@ -1,7 +1,8 @@
 export type ProviderErrorKind =
-  | "auth_or_permission"
+  | "auth_explicit"
   | "policy_refusal"
   | "rate_limit"
+  | "auth_or_permission"
   | "invalid_request"
   | "transport";
 
@@ -24,24 +25,24 @@ const statusCode = (pattern: string) => new RegExp(`\\b(?:${pattern})\\b${NOT_A_
 
 /**
  * Ordered precedence table for provider errors:
- * 1. auth_or_permission: never relay login or permission failures, even if quota/policy words appear.
- * 2. policy_refusal: keep refusal fallback even when wrapped in a 400 or 5xx error.
- * 3. rate_limit: keep 429/quota/overload hot-switching even when wrapped in a 400 or 503 error.
- * 4. invalid_request: never relay 400 / bad-parameter errors.
- * 5. transport: relay network errors, timeouts, 5xx, and any unmatched provider error.
+ * 1. auth_explicit: explicit login or credential failure never relays, even if the message mentions quota.
+ * 2. policy_refusal: keep refusal fallback even when wrapped in 400, 403, or 5xx.
+ * 3. rate_limit: keep quota, billing, spend-limit, and overload fallback even when wrapped in 401, 403, 400, or 503.
+ * 4. auth_or_permission: bare 401/403, unauthorized, forbidden, or permission denied stays with the user.
+ * 5. invalid_request: 400 and bad-parameter errors stay with the user.
+ * 6. transport: network errors, timeouts, 5xx, and any unmatched provider error.
  */
 export const PROVIDER_ERROR_RULES: readonly ProviderErrorRule[] = [
   {
-    kind: "auth_or_permission",
+    kind: "auth_explicit",
     verdict: "legitimate_blocker",
     patterns: [
-      statusCode("401|403"),
-      /\b(?:unauthorized|forbidden|authentication[_ -]?(?:error|failed|required)|permission[_ -]?(?:error|denied)|access[_ -]?denied)\b/i,
+      /\bauthentication[_ -]?(?:error|failed|required)\b/i,
       /\b(?:invalid|incorrect|expired|revoked|missing)[_ -]+(?:x-)?(?:api[_ -]?key|access[_ -]?token|auth[_ -]?token|oauth[_ -]?token|token|credentials?)\b/i,
       /\b(?:(?:x-)?api[_ -]?key|access[_ -]?token|auth[_ -]?token|oauth[_ -]?token|token|login|session)\b[^.\n]{0,40}\b(?:invalid|expired|revoked|not valid|unauthorized)\b/i,
       /\bAPI_KEY_INVALID\b/i,
       /\b(?:not logged in|login required|(?:sign|log) in again|re-?authenticate)\b/i,
-      /(?:未登录|尚未登录|登录(?:已)?(?:失效|过期)|重新登录|认证失败|鉴权失败|权限(?:不足|被拒绝)|无权限|(?:API\s*key|密钥|令牌|凭据)(?:无效|过期|失效))/iu,
+      /(?:未登录|尚未登录|登录(?:已)?(?:失效|过期)|重新登录|认证失败|鉴权失败|(?:API\s*key|密钥|令牌|凭据)(?:无效|过期|失效))/iu,
     ],
   },
   {
@@ -60,7 +61,7 @@ export const PROVIDER_ERROR_RULES: readonly ProviderErrorRule[] = [
     kind: "rate_limit",
     verdict: "transport_or_empty",
     patterns: [
-      statusCode("429|529"),
+      statusCode("429|529|402"),
       /rate[ _-]?limit/i,
       /too many requests/i,
       /quota/i,
@@ -68,7 +69,21 @@ export const PROVIDER_ERROR_RULES: readonly ProviderErrorRule[] = [
       /resource[ _-]?exhausted/i,
       /overloaded/i,
       /\bcapacity\b/i,
-      /(?:限流|额度|配额|过载)/u,
+      /\binsufficient[_ -]+(?:credits?|balance|funds)\b/i,
+      /\bbilling\b/i,
+      /\bout of budget\b/i,
+      /\b(?:key|daily|weekly|monthly|plan|spend|credit)[_ -]+limit\b[^.\n]{0,30}\b(?:exceeded|reached)\b/i,
+      /\b(?:exceeded|reached)\b[^.\n]{0,30}\b(?:key|daily|weekly|monthly|plan|spend|credit)[_ -]+limit\b/i,
+      /(?:限流|额度|配额|过载|余额不足)/u,
+    ],
+  },
+  {
+    kind: "auth_or_permission",
+    verdict: "legitimate_blocker",
+    patterns: [
+      statusCode("401|403"),
+      /\b(?:unauthorized|forbidden|permission[_ -]?(?:error|denied)|access[_ -]?denied)\b/i,
+      /(?:权限(?:不足|被拒绝)|无权限)/u,
     ],
   },
   {
